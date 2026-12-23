@@ -191,7 +191,7 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
     }
 
 /** The class and the code alone: a message often names the server. */
-private fun describe(cause: Throwable): String {
+internal fun describe(cause: Throwable): String {
     val failed = cause as? BridgeFailed
     return listOfNotNull(
         cause.javaClass.simpleName,

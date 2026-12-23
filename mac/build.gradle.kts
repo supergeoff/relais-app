@@ -5,6 +5,9 @@ plugins {
 
 dependencies {
     implementation(project(":relay"))
+    implementation("org.java-websocket:Java-WebSocket:1.6.1")
+    // The library logs through SLF4J, and its messages could quote what goes through it.
+    runtimeOnly("org.slf4j:slf4j-nop:2.0.13")
 
     testImplementation(testFixtures(project(":relay")))
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")

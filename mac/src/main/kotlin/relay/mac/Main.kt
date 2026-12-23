@@ -7,9 +7,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
@@ -29,6 +31,7 @@ import relay.webui.WebUi
 
 private const val HELP = """Usage: badge-relais <commande>
 
+  relais               relie la page du simulateur à Open WebUI ; c'est la commande sans argument
   connexion <adresse>  se connecte à Open WebUI avec le navigateur
   etat                 affiche le compte, l'expiration et la version du serveur
   deconnexion          révoque la session et l'efface
@@ -41,8 +44,20 @@ private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connex
 
 fun main(args: Array<String>) {
     val directory = Path.of(System.getProperty("user.home"), "Library", "Application Support", "badge-relais")
+    val relay = Relay(PORT, CompletableDeferred(), ::defaultLine)
+    val finished = CountDownLatch(1)
+    if (args.isEmpty() || args.toList() == listOf("relais")) {
+        // Ctrl-C: the relay closes its link, its call and its sound before the program ends.
+        Runtime.getRuntime().addShutdownHook(
+            Thread {
+                relay.stop.complete(Unit)
+                finished.await(10, TimeUnit.SECONDS)
+            },
+        )
+    }
     // The address is an argument of its own: no shell reads it.
-    val status = command(args.toList(), directory, ::println) { url -> succeeds(listOf("open", url)) }
+    val status = command(args.toList(), directory, ::println, relay) { url -> succeeds(listOf("open", url)) }
+    finished.countDown()
     exitProcess(status)
 }
 
@@ -53,8 +68,10 @@ internal fun succeeds(program: List<String>, seconds: Long = 5): Boolean = runCa
 }.getOrDefault(false)
 
 /** Runs one command and returns the exit status. [directory] holds the session and the lock. */
-internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, open: (String) -> Boolean): Int {
-    val known = when (args.firstOrNull()) {
+internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, relay: Relay? = null, open: (String) -> Boolean): Int {
+    val name = args.firstOrNull() ?: "relais"
+    val known = when (name) {
+        "relais" -> args.size <= 1
         "connexion" -> args.size == 2
         "etat", "deconnexion", "modeles" -> args.size == 1
         "essai" -> if (args.getOrNull(1) == "--modele") args.size > 3 else args.size > 1
@@ -62,14 +79,14 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
     }
     if (!known) {
         out(HELP)
-        return if (args.isEmpty() || args == listOf("--help")) 0 else 2
+        return if (args == listOf("--help")) 0 else 2
     }
     fun fail(text: String): Int {
         out(text)
         return 1
     }
-    val model = args.getOrNull(2).takeIf { args[0] == "essai" && args[1] == "--modele" }
-    val files = if (args[0] != "essai") {
+    val model = args.getOrNull(2).takeIf { name == "essai" && args[1] == "--modele" }
+    val files = if (name != "essai") {
         emptyList()
     } else {
         args.drop(if (model == null) 1 else 3).map { path ->
@@ -85,10 +102,10 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
         held.use {
             val store = FileStore(directory)
             val http = OkHttpClient()
-            val clock = Clock.systemUTC()
+            val clock = Clock.systemDefaultZone()
             val session = Session(store, http, clock)
             runBlocking {
-                when (args[0]) {
+                when (name) {
                     "connexion" -> {
                         val previous = store.load()
                         SignIn(http, clock).begin(args[1], "Relais du badge").use { attempt ->
@@ -120,6 +137,13 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                         }
                         0
                     }
+                    "relais" -> {
+                        if (store.load() == null) return@runBlocking fail(HOW_TO_SIGN_IN)
+                        val settings = settings(directory) ?: return@runBlocking fail(
+                            "Le fichier reglages.json du dossier de la session est invalide. Corrigez-le ou effacez-le.",
+                        )
+                        relay(relay ?: error("no relay"), store, http, clock, settings, out)
+                    }
                     "modeles", "essai" -> {
                         val server = store.load()?.server ?: return@runBlocking fail(HOW_TO_SIGN_IN)
                         // Renewed here when needed, as the call asks for the same margin.
@@ -135,7 +159,7 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                         val chosen = model ?: known.chosen ?: return@runBlocking fail(
                             "Aucun modèle utilisable sans machine sur ce compte. Choisissez-en un avec --modele <id>.",
                         )
-                        if (args[0] == "modeles") {
+                        if (name == "modeles") {
                             known.usable.forEach { out(if (it == chosen) "$it  (choix par défaut)" else it) }
                             return@runBlocking 0
                         }
