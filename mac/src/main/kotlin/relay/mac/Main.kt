@@ -1,10 +1,128 @@
 package relay.mac
 
-private const val HELP = """Usage: mac [--help]
+import java.nio.file.Path
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlin.system.exitProcess
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import relay.account.ServerError
+import relay.account.ServerUnreachable
+import relay.account.Session
+import relay.account.SessionExpired
+import relay.account.SignIn
+import relay.account.SignInFailed
 
-Relay between the badge simulator and Open WebUI.
-No command is available yet."""
+private const val HELP = """Usage: badge-relais <commande>
 
-fun main() {
-    println(HELP)
+  connexion <adresse>  se connecte à Open WebUI avec le navigateur
+  etat                 affiche le compte, l'expiration et la version du serveur
+  deconnexion          révoque la session et l'efface"""
+
+private const val SUPPORTED_VERSION = "0.14.2"
+private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connexion <adresse>"
+
+fun main(args: Array<String>) {
+    val directory = Path.of(System.getProperty("user.home"), "Library", "Application Support", "badge-relais")
+    val status = command(args.toList(), directory, ::println) { url ->
+        // The address is an argument of its own: no shell reads it.
+        runCatching { ProcessBuilder("open", url).start() }
+    }
+    exitProcess(status)
+}
+
+/** Runs one command and returns the exit status. [directory] holds the session and the lock. */
+internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, open: (String) -> Unit): Int {
+    val known = when (args.firstOrNull()) {
+        "connexion" -> args.size == 2
+        "etat", "deconnexion" -> args.size == 1
+        else -> false
+    }
+    if (!known) {
+        out(HELP)
+        return if (args.isEmpty() || args == listOf("--help")) 0 else 2
+    }
+    fun fail(text: String): Int {
+        out(text)
+        return 1
+    }
+    return try {
+        val held = lock(directory) ?: return fail("Un relais utilise déjà la session. Arrêtez-le, puis recommencez.")
+        held.use {
+            val store = FileStore(directory)
+            val http = OkHttpClient()
+            val clock = Clock.systemUTC()
+            val session = Session(store, http, clock)
+            runBlocking {
+                when (args[0]) {
+                    "connexion" -> {
+                        SignIn(http, clock).begin(args[1], "Relais du badge").use { attempt ->
+                            out("Approuvez la connexion dans le navigateur. Si rien ne s'ouvre, allez à :\n${attempt.url}")
+                            open(attempt.url)
+                            store.save(attempt.await())
+                        }
+                        out("Connecté au compte ${session.accountName()}.")
+                        0
+                    }
+                    "etat" -> {
+                        if (store.load() == null) return@runBlocking fail(HOW_TO_SIGN_IN)
+                        val name = session.accountName()
+                        val expiry = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss")
+                            .withZone(ZoneId.systemDefault())
+                            .format(Instant.ofEpochSecond(store.load()!!.expiresAt))
+                        val version = session.serverVersion()
+                        out("Compte : $name")
+                        out("Accès valable jusqu'au $expiry, puis renouvelé automatiquement.")
+                        out("Serveur : Open WebUI $version")
+                        if (isNewer(version)) {
+                            out("Attention : ce serveur est plus récent que $SUPPORTED_VERSION, la version prise en charge.")
+                        }
+                        0
+                    }
+                    else -> when {
+                        store.load() == null -> {
+                            store.clear()
+                            out("Aucune session à fermer.")
+                            0
+                        }
+                        session.signOut() -> {
+                            out("Session révoquée et effacée.")
+                            0
+                        }
+                        else -> fail("La session est effacée de ce Mac, mais le serveur n'a pas confirmé sa révocation.")
+                    }
+                }
+            }
+        }
+    } catch (failure: SignInFailed) {
+        fail(
+            when (failure.reason) {
+                SignInFailed.Reason.BAD_ADDRESS -> "Adresse refusée : elle doit être en HTTPS (HTTP seulement pour 127.0.0.1)."
+                SignInFailed.Reason.REFUSED -> "La connexion a été refusée. Recommencez avec la commande connexion."
+                SignInFailed.Reason.TIMED_OUT -> "Aucune approbation reçue en 10 minutes. Recommencez."
+            },
+        )
+    } catch (_: SessionExpired) {
+        fail("La session n'est plus valable. $HOW_TO_SIGN_IN")
+    } catch (_: ServerUnreachable) {
+        fail("Le serveur ne répond pas. Réessayez plus tard.")
+    } catch (failure: ServerError) {
+        fail("Le serveur a répondu de façon inattendue (HTTP ${failure.status}).")
+    } catch (failure: Exception) {
+        // The class alone: a message often names the server.
+        fail("Erreur inattendue (${failure.javaClass.simpleName}).")
+    }
+}
+
+internal fun isNewer(version: String): Boolean {
+    fun parts(text: String) = text.split('.').map { part -> part.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+    val given = parts(version)
+    val supported = parts(SUPPORTED_VERSION)
+    for (index in 0 until maxOf(given.size, supported.size)) {
+        val difference = given.getOrElse(index) { 0 } - supported.getOrElse(index) { 0 }
+        if (difference != 0) return difference > 0
+    }
+    return false
 }

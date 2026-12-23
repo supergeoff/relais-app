@@ -1,0 +1,136 @@
+package relay.account
+
+import java.time.Clock
+import java.util.UUID
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.Request
+
+/** The account session as kept on the device. [server] has no trailing slash, [expiresAt] is in epoch seconds. */
+data class Stored(
+    val server: String,
+    val sessionId: String,
+    val accessToken: String,
+    val expiresAt: Long,
+    val refreshToken: String,
+    /** Set while a refresh has no known reply: it must be replayed with the same identifier. */
+    val pendingRequestId: String? = null,
+) {
+    override fun toString() = "Stored(expiresAt=$expiresAt, pending=${pendingRequestId != null}, secrets hidden)"
+
+    fun toJson(): String = buildJsonObject {
+        put("server", server)
+        put("session_id", sessionId)
+        put("access_token", accessToken)
+        put("expires_at", expiresAt)
+        put("refresh_token", refreshToken)
+        pendingRequestId?.let { put("pending_request_id", it) }
+    }.toString()
+
+    companion object {
+        /** Null when the text is not a stored session. */
+        fun fromJson(text: String): Stored? = runCatching {
+            val json = Json.parseToJsonElement(text).jsonObject
+            Stored(
+                json.string("server")!!,
+                json.string("session_id")!!,
+                json.string("access_token")!!,
+                json.long("expires_at")!!,
+                json.string("refresh_token")!!,
+                json.string("pending_request_id"),
+            )
+        }.getOrNull()
+    }
+}
+
+/** [save] must be durable when it returns: the server revokes a session whose refresh token is lost. */
+interface SessionStore {
+    fun load(): Stored?
+    fun save(value: Stored)
+    fun clear()
+}
+
+/** There is no session, or the server no longer accepts it. */
+class SessionExpired : Exception("session expired")
+
+/**
+ * The only owner of the refresh token. One instance, in one process, per store: two of them would
+ * replay a token and get the session revoked.
+ */
+class Session(private val store: SessionStore, http: OkHttpClient, private val clock: Clock) {
+    private val http = http.forCredentials()
+    private val mutex = Mutex()
+
+    /** An access token still valid for [minValid], renewed first when needed. */
+    suspend fun token(minValid: Duration): String = mutex.withLock {
+        val stored = store.load() ?: throw SessionExpired()
+        if (stored.expiresAt - clock.instant().epochSecond >= minValid.inWholeSeconds) {
+            stored.accessToken
+        } else {
+            // Once sent, the reply holds the only valid refresh token: it is read and saved whatever happens.
+            withContext(NonCancellable + Dispatchers.IO) { refresh(stored).accessToken }
+        }
+    }
+
+    private fun refresh(stored: Stored): Stored {
+        val requestId = stored.pendingRequestId ?: UUID.randomUUID().toString()
+        store.save(stored.copy(pendingRequestId = requestId))
+        val reply = http.send(
+            post(
+                "${stored.server}/api/v1/auths/sessions/refresh",
+                buildJsonObject {
+                    put("refresh_token", stored.refreshToken)
+                    put("request_id", requestId)
+                },
+            ),
+        )
+        if (reply.first == 401) {
+            store.clear()
+            throw SessionExpired()
+        }
+        return reply.credentials(stored.server).also(store::save)
+    }
+
+    suspend fun accountName(): String = authorized { server, request ->
+        request.url("$server/api/v1/auths/")
+    }.json().string("name") ?: throw ServerError(200)
+
+    suspend fun serverVersion(): String {
+        val server = store.load()?.server ?: throw SessionExpired()
+        return withContext(Dispatchers.IO) {
+            http.send(Request.Builder().url("$server/api/version").build()).json().string("version")
+        } ?: throw ServerError(200)
+    }
+
+    /** Forgets the session in every case. False when the server did not confirm that it revoked it. */
+    suspend fun signOut(): Boolean = try {
+        val id = store.load()?.sessionId ?: throw SessionExpired()
+        val status = authorized { server, request -> request.url("$server/api/v1/auths/sessions/$id").delete() }.first
+        status == 200 || status == 404
+    } catch (_: SessionExpired) {
+        true
+    } catch (_: ServerError) {
+        false
+    } catch (_: ServerUnreachable) {
+        false
+    } finally {
+        mutex.withLock { store.clear() }
+    }
+
+    private suspend fun authorized(build: (String, Request.Builder) -> Request.Builder): Pair<Int, String> {
+        val token = token(30.seconds)
+        val server = store.load()?.server ?: throw SessionExpired()
+        val request = build(server, Request.Builder()).header("Authorization", "Bearer $token").build()
+        return withContext(Dispatchers.IO) { http.send(request) }
+    }
+}
