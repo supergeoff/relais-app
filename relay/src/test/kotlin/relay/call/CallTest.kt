@@ -8,6 +8,7 @@ import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -249,22 +250,6 @@ class CallTest {
     }
 
     @Test
-    fun aSegmentBelongsToTheTakeOpenWhenItStarts() = runTest {
-        val rig = Rig(this)
-        rig.start()
-        rig.server.started("a")
-        val first = rig.end()
-        rig.start()
-        rig.server.started("b")
-        rig.server.transcribed("b", "second take")
-        rig.server.transcribed("a", "first take")
-        val second = rig.end()
-        rig.pass(1000)
-        assertEquals("first take", assertIs<Take.Understood>(first.await()).text)
-        assertEquals("second take", assertIs<Take.Understood>(second.await()).text)
-    }
-
-    @Test
     fun discardDuringTranscriptionClosesTheCallAndTheNextOneIsNew() = runTest {
         val rig = Rig(this)
         rig.start()
@@ -420,5 +405,260 @@ class CallTest {
         delay(10_000)
         assertEquals(1, rig.bridges.size)
         assertIs<SessionExpired>(rig.events.filterIsInstance<CallEvent.Closed>().single().cause)
+    }
+
+    private fun FakeRealtime.bytesOf(value: Int) = received
+        .filter { it.kind() == "input_audio_buffer.append" }
+        .sumOf { command -> command.pcm().count { it == value.toByte() } }
+
+    private fun Rig.say(value: Int) {
+        call.audio(ByteArray(200 * 32) { value.toByte() })
+    }
+
+    @Test
+    fun onASlowOpeningTheSecondTakeWaitsForTheResultOfTheFirst() = runTest {
+        val rig = Rig(this)
+        val gate = CompletableDeferred<Unit>().also { rig.gate = it }
+        rig.call.startTake()
+        rig.say(1)
+        val first = rig.end()
+        rig.call.startTake()
+        rig.say(2)
+        val second = rig.end()
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(rig.server.bytesOf(1) > 0)
+        assertEquals(0, rig.server.bytesOf(2))
+        rig.server.hear("a", "first")
+        rig.pass(400)
+        assertEquals(3, rig.silences())
+        assertEquals(0, rig.server.bytesOf(2))
+        rig.pass(400)
+        assertEquals("first", assertIs<Take.Understood>(first.await()).text)
+        assertTrue(rig.server.bytesOf(2) > 0)
+        rig.server.hear("b", "second")
+        assertEquals("second", assertIs<Take.Understood>(second.await()).text)
+        rig.clean()
+    }
+
+    @Test
+    fun aTakeStartedDuringAnOpenSegmentIsHeldAndTheSegmentKeepsItsTake() = runTest {
+        val rig = Rig(this)
+        rig.call.startTake()
+        rig.say(1)
+        runCurrent()
+        rig.server.started("a")
+        val first = rig.end()
+        rig.call.startTake()
+        rig.say(2)
+        rig.pass(600)
+        assertEquals(0, rig.server.bytesOf(2))
+        assertEquals(4, rig.silences(), "the first take still needs its silence")
+        rig.server.stopped("a")
+        rig.server.transcribed("a", "first")
+        rig.pass(800)
+        assertEquals("first", assertIs<Take.Understood>(first.await()).text)
+        assertTrue(rig.server.bytesOf(2) > 0)
+        rig.server.hear("b", "second")
+        assertEquals("second", assertIs<Take.Understood>(rig.end().await()).text)
+    }
+
+    @Test
+    fun theSecondTakeHeldBehindTheFirstGetsNoSilenceOfItsOwn() = runTest {
+        val rig = Rig(this)
+        rig.start()
+        rig.server.started("a")
+        rig.end()
+        rig.call.startTake()
+        rig.say(2)
+        rig.end()
+        rig.pass(5000)
+        assertEquals(15, rig.silences())
+    }
+
+    @Test
+    fun noResponseIsAskedWhileATakeIsOpenOrAwaitsItsResult() = runTest {
+        val rig = Rig(this)
+        val take = rig.understood("a", "one")
+        rig.start()
+        rig.call.respond(take)
+        runCurrent()
+        assertTrue(rig.sent.isEmpty(), "a take is open")
+        val result = rig.end()
+        rig.pass(500)
+        assertTrue(rig.sent.isEmpty(), "a take awaits its result")
+        rig.pass(1000)
+        assertEquals(Take.NotUnderstood, result.await())
+        assertEquals(listOf("bridge.respond"), rig.sent.map { it.kind() })
+    }
+
+    @Test
+    fun aFunctionResultIsSpokenOnlyOnceTheTakeIsOver() = runTest {
+        val rig = Rig(this)
+        rig.call.respond(rig.understood("a", "question"))
+        runCurrent()
+        rig.server.created("r1", "input_item_id" to "a")
+        rig.server.delegate("r1", "call-1", "look it up")
+        rig.server.done("r1")
+        rig.start()
+        rig.call.result("call-1", "completed", "found")
+        runCurrent()
+        assertEquals(listOf("bridge.respond", "bridge.result"), rig.sent.map { it.kind() })
+        rig.call.discard()
+        rig.clean()
+    }
+
+    @Test
+    fun aResponseWaitsForASegmentStillBeingTranscribed() = runTest {
+        val rig = Rig(this)
+        val take = rig.understood("a", "one")
+        rig.server.started("noise")
+        runCurrent()
+        rig.call.respond(take)
+        runCurrent()
+        assertTrue(rig.sent.isEmpty())
+        rig.server.stopped("noise")
+        rig.server.transcribed("noise", "")
+        runCurrent()
+        assertEquals(listOf("bridge.respond"), rig.sent.map { it.kind() })
+        rig.clean()
+    }
+
+    @Test
+    fun aSegmentStartedAfterTheTakeGetsSilenceAndEndsTheCallIfItStaysOpen() = runTest {
+        val rig = Rig(this)
+        rig.understood("a", "one")
+        val before = rig.silences()
+        rig.server.started("late")
+        rig.pass(2900)
+        assertEquals(before + 15, rig.silences())
+        assertTrue(rig.events.none { it is CallEvent.Closed })
+        rig.pass(200)
+        assertIs<BridgeFailed>(rig.events.filterIsInstance<CallEvent.Closed>().single().cause)
+        assertEquals(before + 15, rig.silences())
+    }
+
+    @Test
+    fun noSilenceForALateSegmentUnderTheVoiceOfANewTake() = runTest {
+        val rig = Rig(this)
+        rig.understood("a", "one")
+        rig.server.started("late")
+        runCurrent()
+        rig.start()
+        val before = rig.silences()
+        rig.pass(5000)
+        assertEquals(before, rig.silences())
+        assertTrue(rig.events.none { it is CallEvent.Closed }, "the voice of the new take keeps the segment open")
+    }
+
+    @Test
+    fun twoRequestsForOneTakeSendOne() = runTest {
+        val rig = Rig(this)
+        val take = rig.understood("a", "one")
+        assertTrue(rig.call.respond(take))
+        assertTrue(rig.call.respond(take))
+        runCurrent()
+        rig.server.created("r1", "input_item_id" to "a")
+        rig.server.done("r1")
+        runCurrent()
+        assertEquals(1, rig.sent.size)
+        rig.clean()
+    }
+
+    @Test
+    fun respondSaysNoForAnUnknownTakeOrAClosedCall() = runTest {
+        val rig = Rig(this)
+        val take = rig.understood("a", "one")
+        assertFalse(rig.call.respond(Take.Understood("x", "never", listOf("never"))))
+        rig.call.close()
+        assertFalse(rig.call.respond(take))
+    }
+
+    @Test
+    fun aBlockOfAnOddSizeIsIgnored() = runTest {
+        val rig = Rig(this)
+        rig.start()
+        rig.call.audio(ByteArray(3))
+        runCurrent()
+        rig.server.hear("a", "still there")
+        assertIs<Take.Understood>(rig.end().await())
+        assertTrue(rig.events.none { it is CallEvent.Closed })
+    }
+
+    @Test
+    fun aFailureInsideTheCallClosesItAndNobodyWaits() = runTest {
+        val rig = Rig(this)
+        rig.start()
+        rig.server.onCommand = { error("broken") }
+        val result = rig.end()
+        rig.pass(1000)
+        assertTrue(result.isCompleted)
+        assertEquals(Take.Unavailable, result.await())
+        assertTrue(rig.bridges.single().closed)
+        rig.call.close()
+    }
+
+    @Test
+    fun aFatalErrorKeepsItsCategoryOnly() = runTest {
+        val sentences = mapOf(
+            "Voice provider rejected a request" to Refusal.REQUEST_REFUSED,
+            "Call authorization expired" to Refusal.EXPIRED,
+            "Call session expired. Start a new call." to Refusal.EXPIRED,
+            "Call permission revoked" to Refusal.EXPIRED,
+            "Voice provider connection closed" to Refusal.PROVIDER_LOST,
+            "something else" to Refusal.OTHER,
+        )
+        for ((sentence, refusal) in sentences) {
+            val rig = Rig(this)
+            rig.start()
+            rig.server.emit(event("bridge.error") { put("message", sentence) })
+            runCurrent()
+            val cause = assertIs<BridgeFailed>(rig.events.filterIsInstance<CallEvent.Closed>().single().cause)
+            assertEquals(refusal, cause.refusal, sentence)
+            assertTrue(sentence !in cause.message.orEmpty())
+        }
+    }
+
+    @Test
+    fun theConversationLeavesBeforeTheVoiceKeptDuringTheOpening() = runTest {
+        val rig = Rig(this)
+        rig.context = listOf(Line("user", "earlier"))
+        val gate = CompletableDeferred<Unit>().also { rig.gate = it }
+        rig.start()
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals("bridge.context", rig.server.received.first().kind())
+    }
+
+    @Test
+    fun aResultThatIsNotToBeSpokenAsksNothing() = runTest {
+        val rig = Rig(this)
+        rig.call.respond(rig.understood("a", "question"))
+        runCurrent()
+        rig.server.created("r1", "input_item_id" to "a")
+        rig.server.delegate("r1", "call-1", "look it up")
+        runCurrent()
+        rig.call.result("call-1", "completed", "found", speak = false)
+        rig.server.done("r1")
+        runCurrent()
+        assertEquals(listOf("bridge.respond", "bridge.result"), rig.sent.map { it.kind() })
+        rig.clean()
+    }
+
+    @Test
+    fun aGestureAloneIsFollowedByARequestToGoOn() = runTest {
+        val rig = Rig(this)
+        rig.call.respond(rig.understood("a", "wave"))
+        runCurrent()
+        rig.server.created("r1", "input_item_id" to "a")
+        rig.server.gesture("r1", "gesture-1")
+        rig.server.done("r1")
+        runCurrent()
+        assertEquals(
+            listOf("bridge.respond", "bridge.animation.result", "bridge.animation.respond"),
+            rig.sent.map { it.kind() },
+        )
+        assertTrue(rig.events.filterIsInstance<CallEvent.ResponseDone>().single().continues)
+        rig.clean()
     }
 }

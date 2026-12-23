@@ -9,6 +9,11 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
 import kotlin.test.Test
+import kotlinx.serialization.json.put
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import relay.call.event
+import relay.call.FakeRealtime
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -138,5 +143,148 @@ class TrialTest {
         val text = out.joinToString("\n")
         assertTrue("Appel fermé : BridgeFailed, code 403" in text, text)
         assertTrue("secret" !in text && "example.invalid" !in text)
+    }
+
+    private class Scene(val test: TestScope, val clock: Clock) {
+        val bridge = FakeBridge()
+        val server = bridge.server
+        val out = mutableListOf<String>()
+        val voiceAt = mutableListOf<Long>()
+        var heard: String? = "sentence"
+        var onRespond: FakeRealtime.() -> Unit = {}
+        var onGoOn: FakeRealtime.() -> Unit = {}
+        private var speaking = false
+        private var items = 0
+        val text get() = out.joinToString("\n")
+
+        init {
+            server.onCommand = { command ->
+                when (command.kind()) {
+                    "input_audio_buffer.append" -> {
+                        val voice = command.pcm().any { it != 0.toByte() }
+                        if (voice) voiceAt += test.testScheduler.currentTime
+                        if (voice && !speaking) server.started("item-${++items}")
+                        if (!voice && speaking) {
+                            server.stopped("item-$items")
+                            server.transcribed("item-$items", heard)
+                        }
+                        speaking = voice
+                    }
+                    "bridge.respond" -> server.onRespond()
+                    "bridge.animation.respond" -> server.onGoOn()
+                }
+            }
+        }
+
+        fun later(millis: Long, action: () -> Unit) {
+            test.backgroundScope.launch {
+                delay(millis)
+                action()
+            }
+        }
+
+        suspend fun run(): Int {
+            val auth = Auth("https://example.invalid", "secret", "m")
+            val call = Call(test.backgroundScope, clock, { bridge }, { auth })
+            return trial(call, listOf("a.wav" to ByteArray(32_000) { 1 }), clock, out::add)
+        }
+    }
+
+    private fun FakeRealtime.answer(id: String, text: String, status: String = "completed") {
+        created(id, "input_item_id" to "item-1")
+        speak(id, text)
+        done(id, status)
+    }
+
+    @Test
+    fun theFileIsSentAtTheRealPace() = runTest {
+        val scene = Scene(this, clock())
+        scene.onRespond = { answer("r1", "hello") }
+        assertEquals(0, scene.run())
+        assertTrue(scene.voiceAt.last() - scene.voiceAt.first() >= 900, "${scene.voiceAt}")
+    }
+
+    @Test
+    fun aGroupOfEventsShowsTheTimeOfItsFirstAndOfItsLast() = runTest {
+        val scene = Scene(this, clock())
+        scene.onRespond = {
+            created("r1", "input_item_id" to "item-1")
+            fun part() = emit(event("response.output_audio_transcript.delta") { put("response_id", "r1") })
+            part()
+            scene.later(3000) {
+                part()
+                done("r1")
+            }
+        }
+        scene.run()
+        val line = scene.out.single { "transcript.delta" in it }
+        val times = Regex("\\d+,\\d\\d").findAll(line).map { it.value.replace(',', '.').toDouble() }.toList()
+        assertEquals(2, times.size, line)
+        assertEquals(3.0, times[1] - times[0], 0.01, line)
+    }
+
+    @Test
+    fun aResponseToSomethingElseDoesNotFinishTheTake() = runTest {
+        val scene = Scene(this, clock())
+        scene.onRespond = {
+            created("other")
+            done("other")
+            scene.later(5000) { answer("r1", "the real answer") }
+        }
+        assertEquals(0, scene.run())
+        assertTrue("the real answer" in scene.text, scene.text)
+    }
+
+    @Test
+    fun aGestureAloneDoesNotFinishTheTake() = runTest {
+        val scene = Scene(this, clock())
+        scene.onRespond = {
+            created("r1", "input_item_id" to "item-1")
+            gesture("r1", "g1")
+            done("r1")
+        }
+        scene.onGoOn = { scene.later(5000) { answer("r2", "after the gesture") } }
+        assertEquals(0, scene.run())
+        assertTrue("after the gesture" in scene.text, scene.text)
+    }
+
+    @Test
+    fun aResponseNobodyAskedForIsReported() = runTest {
+        val scene = Scene(this, clock())
+        scene.onRespond = { answer("r1", "hello") }
+        scene.later(500) {
+            scene.server.created("auto")
+            scene.server.done("auto")
+        }
+        scene.run()
+        assertTrue("sans demande" in scene.text, scene.text)
+    }
+
+    @Test
+    fun aTakeThatIsNotUnderstoodFails() = runTest {
+        val scene = Scene(this, clock())
+        scene.heard = ""
+        assertEquals(1, scene.run())
+    }
+
+    @Test
+    fun aFailedResponseFails() = runTest {
+        val scene = Scene(this, clock())
+        scene.onRespond = { answer("r1", "hello", "failed") }
+        assertEquals(1, scene.run())
+    }
+
+    @Test
+    fun aTakeThatIsUnavailableFails() = runTest {
+        val scene = Scene(this, clock())
+        scene.heard = null
+        scene.server.onCommand = { if (it.kind() == "input_audio_buffer.append") scene.bridge.lose(BridgeFailed(1006)) }
+        assertEquals(1, scene.run())
+    }
+
+    @Test
+    fun agentModelsArePassedOver() {
+        assertEquals("plain", model("""{"ui":{"models":["agent:x:y:z","plain"]}}""", "{}"))
+        assertEquals("theirs", model("""{"ui":{"models":["agent:x:y:z"]}}""", """{"default_models":"agent:a:b:c,theirs"}"""))
     }
 }

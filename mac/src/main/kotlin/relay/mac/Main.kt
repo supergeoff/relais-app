@@ -120,7 +120,9 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                     "essai" -> {
                         val server = store.load()?.server ?: return@runBlocking fail(HOW_TO_SIGN_IN)
                         val chosen = model ?: defaultModel(http, server, session.token(5.minutes))
-                            ?: return@runBlocking fail("Aucun modèle disponible sur ce compte.")
+                            ?: return@runBlocking fail(
+                                "Aucun modèle utilisable sans machine sur ce compte. Choisissez-en un avec --modele <id>.",
+                            )
                         out("Modèle : $chosen")
                         val calls = Job(coroutineContext.job)
                         val call = Call(

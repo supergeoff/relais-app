@@ -51,7 +51,8 @@ sealed interface CallEvent {
     /** PCM 16 bit mono at 24 kHz. */
     class Audio(val responseId: String, val itemId: String, val contentIndex: Long, val pcm: ByteArray) : CallEvent
 
-    data class ResponseDone(val responseId: String, val status: String) : CallEvent
+    /** [continues]: a gesture alone answered nothing, and another response is asked for the same input. */
+    data class ResponseDone(val responseId: String, val status: String, val continues: Boolean = false) : CallEvent
 
     /** The voice delegates to the chat model. [Call.result] answers it. [itemId] is the input it comes from. */
     data class FunctionRequested(val responseId: String, val callId: String, val itemId: String?, val request: String) :
@@ -77,7 +78,7 @@ private const val PONG = 45_000L
 private const val OPENING = 45_000L
 private val RETRIES = listOf(2_000L, 4_000L)
 private const val VOICE_BLOCK = 1_920 // 40 ms at 24 kHz
-private const val MAX_WAITING = 30 * 48_000
+private const val MAX_HELD = 30 * 48_000
 
 /**
  * One voice call at a time with the server, opened by the first take and again after it closed.
@@ -108,6 +109,15 @@ class Call(
         var since: Long? = null
         var silences = 0
         var lastStart = 0L
+        /** Voice that waits for the call to be ready, or for the takes before this one. */
+        val held = ArrayDeque<ByteArray>()
+        var heldBytes = 0
+    }
+
+    /** A segment that no take waits for: it still needs silence to end. */
+    private class Late(val since: Long) {
+        var stopped = false
+        var silences = 0
     }
 
     private class Response(val inputId: String?, val callId: String?) {
@@ -123,8 +133,8 @@ class Call(
     private inner class Connection {
         var bridge: Bridge? = null
         val jobs = mutableListOf<Job>()
-        val waiting = ArrayDeque<ByteArray>()
-        var waitingBytes = 0
+        val late = mutableMapOf<String, Late>()
+        val asked = mutableSetOf<String>()
         val hearing = mutableSetOf<String>()
         val heard = mutableSetOf<String>()
         val responses = mutableMapOf<String, Response>()
@@ -146,7 +156,16 @@ class Call(
     private val ending = mutableListOf<OpenTake>()
 
     init {
-        scope.launch { for (action in inbox) action() }
+        scope.launch {
+            for (action in inbox) {
+                try {
+                    action()
+                } catch (failure: Exception) {
+                    // A broken state is not trusted: the call ends and whoever waits is answered.
+                    drop(failure)
+                }
+            }
+        }
     }
 
     private fun act(action: () -> Unit) {
@@ -160,6 +179,7 @@ class Call(
     }
 
     fun audio(pcm16k: ByteArray) {
+        if (pcm16k.size % 2 != 0) return
         val copy = pcm16k.copyOf()
         act {
             val open = take?.takeIf { !it.ended && !it.result.isCompleted } ?: return@act
@@ -176,32 +196,49 @@ class Call(
     suspend fun endTake(): Take {
         val result = CompletableDeferred<Deferred<Take>>()
         act {
-            val open = take
-            if (open == null || open.ended) {
-                result.complete(CompletableDeferred(Take.NotUnderstood))
-                return@act
+            try {
+                val open = take
+                if (open == null || open.ended) {
+                    result.complete(CompletableDeferred(Take.NotUnderstood))
+                } else {
+                    result.complete(open.result)
+                    if (open.block.isNotEmpty() && !open.result.isCompleted) voice(open, open.block)
+                    open.ended = true
+                    if (!open.result.isCompleted) {
+                        ending += open
+                        release()
+                        tick()
+                    }
+                }
+            } finally {
+                result.complete(CompletableDeferred(Take.Unavailable))
             }
-            if (open.block.isNotEmpty() && !open.result.isCompleted) voice(open, open.block)
-            open.ended = true
-            if (!open.result.isCompleted) {
-                if (connection?.bridge != null) open.since = clock.millis()
-                ending += open
-                tick()
-            }
-            result.complete(open.result)
         }
         return result.await().await()
     }
 
-    /** Asks the voice to answer a take, once no other response is under way. */
-    fun respond(take: Take.Understood) = act {
-        val open = connection ?: return@act
-        // An item of an earlier call is unknown to the server, which would end this one.
-        if (take.lastItemId !in open.heard) return@act
-        // The newest reply hears every transcript: older unsent ones are redundant.
-        open.queue.removeAll { it is Command.RespondInput }
-        open.queue.addFirst(Command.RespondInput(take.lastItemId))
-        flush()
+    /**
+     * Asks the voice to answer a take, once no take is under way and no other response is.
+     * False when the call that heard the take is gone: nothing will be answered.
+     */
+    suspend fun respond(take: Take.Understood): Boolean {
+        val accepted = CompletableDeferred<Boolean>()
+        act {
+            try {
+                val open = connection
+                // An item of an earlier call is unknown to the server, which would end this one.
+                if (open == null || take.lastItemId !in open.heard) return@act
+                accepted.complete(true)
+                if (!open.asked.add(take.lastItemId)) return@act
+                // The newest reply hears every transcript: older unsent ones are redundant.
+                open.queue.removeAll { it is Command.RespondInput }
+                open.queue.addFirst(Command.RespondInput(take.lastItemId))
+                flush()
+            } finally {
+                accepted.complete(false)
+            }
+        }
+        return accepted.await()
     }
 
     /** Answers [CallEvent.FunctionRequested]. [status] is `completed`, `failed`, `cancelled` or `deferred`. */
@@ -225,10 +262,13 @@ class Call(
     suspend fun close() {
         val closed = CompletableDeferred<Unit>()
         act {
-            take?.result?.complete(Take.Unavailable)
-            take = null
-            drop(null)
-            closed.complete(Unit)
+            try {
+                take?.result?.complete(Take.Unavailable)
+                take = null
+                drop(null)
+            } finally {
+                closed.complete(Unit)
+            }
         }
         closed.await()
     }
@@ -284,23 +324,32 @@ class Call(
         }
         out.trySend(CallEvent.Opened(ready.model, ready.voice))
         syncContext(open)
-        while (open.waiting.isNotEmpty()) bridge.send(Command.Append(open.waiting.removeFirst()))
-        open.waitingBytes = 0
-        ending.forEach { it.since = now }
+        release()
         tick()
     }
 
+    /** The take whose voice is being sent: the oldest one without a result. */
+    private fun head(): OpenTake? = ending.firstOrNull() ?: take?.takeIf { !it.result.isCompleted }
+
     private fun voice(of: OpenTake, block: ByteArray) {
-        val open = connection ?: return
-        val bridge = open.bridge
-        if (bridge != null) {
+        val bridge = connection?.bridge
+        if (bridge != null && of === head()) {
             bridge.send(Command.Append(block))
-        } else if (open.waitingBytes + block.size <= MAX_WAITING) {
-            open.waiting.add(block)
-            open.waitingBytes += block.size
+        } else if (of.heldBytes + block.size <= MAX_HELD) {
+            of.held.add(block)
+            of.heldBytes += block.size
         } else {
             of.partial = true
         }
+    }
+
+    /** Sends what the head take holds. If it has ended, its delays start here. */
+    private fun release() {
+        val bridge = connection?.bridge ?: return
+        val head = head() ?: return
+        while (head.held.isNotEmpty()) bridge.send(Command.Append(head.held.removeFirst()))
+        head.heldBytes = 0
+        if (head.ended && head.since == null) head.since = clock.millis()
     }
 
     private fun drop(cause: Throwable?) {
@@ -324,27 +373,39 @@ class Call(
             open.lastPing = now
             bridge.send(Command.Ping)
         }
-        for (ended in ending.toList()) {
-            val since = ended.since ?: continue
+        // Only the head has been sent: the takes behind it wait for its result.
+        while (true) {
+            val ended = ending.firstOrNull() ?: break
+            val since = ended.since ?: break
             val elapsed = now - since
             val segments = ended.segments.values
-            val pending = segments.any { !it.done }
             // Silence at the real pace: the server detects the end of speech in the audio it receives.
-            // Never under the voice of a newer take.
             val more = elapsed < MAX_SILENCE &&
                 (ended.silences * SILENCE_BLOCK < MIN_SILENCE || segments.any { !it.stopped })
-            if (ended === take && more && elapsed >= ended.silences * SILENCE_BLOCK) {
+            if (more && elapsed >= ended.silences * SILENCE_BLOCK) {
                 ended.silences++
-                bridge.send(Command.Append(ByteArray((SILENCE_BLOCK * 48).toInt())))
+                bridge.send(silence())
             }
-            when {
-                segments.isEmpty() -> if (elapsed >= NO_SPEECH) finish(ended, Take.NotUnderstood)
-                pending -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed())
-                elapsed >= MIN_SILENCE && now - maxOf(since, ended.lastStart) >= QUIET -> finish(ended, understood(ended))
-            }
+            val result = when {
+                segments.isEmpty() -> Take.NotUnderstood.takeIf { elapsed >= NO_SPEECH }
+                segments.any { !it.done } -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed()) else null
+                elapsed >= MIN_SILENCE && now - maxOf(since, ended.lastStart) >= QUIET -> understood(ended)
+                else -> null
+            } ?: break
+            finish(ended, result)
+        }
+        if (open.late.values.any { it.stopped && now - it.since >= TRANSCRIPTION }) return drop(BridgeFailed())
+        // Never under the voice of a take, which also keeps such a segment open: only silence counts.
+        val late = open.late.values.firstOrNull { !it.stopped }
+        if (late != null && head() == null && now - late.since >= late.silences * SILENCE_BLOCK) {
+            if (late.silences * SILENCE_BLOCK >= MAX_SILENCE) return drop(BridgeFailed())
+            late.silences++
+            bridge.send(silence())
         }
         flush()
     }
+
+    private fun silence() = Command.Append(ByteArray((SILENCE_BLOCK * 48).toInt()))
 
     private fun understood(ended: OpenTake): Take {
         val segments = ended.segments.values
@@ -359,6 +420,7 @@ class Call(
     private fun finish(ended: OpenTake, result: Take) {
         ending.remove(ended)
         ended.result.complete(result)
+        release()
     }
 
     private fun flush() {
@@ -366,7 +428,8 @@ class Call(
         val bridge = open.bridge ?: return
         val current = open.current
         val busy = current != null && (!current.done || (current.audio && !current.idle))
-        if (open.requested || busy || open.hearing.isNotEmpty()) return
+        // Nothing is asked while a take is open or awaits its result.
+        if (head() != null || open.requested || busy || open.hearing.isNotEmpty()) return
         val command = open.queue.removeFirstOrNull() ?: return
         syncContext(open)
         open.requested = true
@@ -405,18 +468,29 @@ class Call(
         val type = event.text("type")
         out.trySend(CallEvent.Received(type))
         when (type) {
-            "bridge.error" -> if (event.isFatal()) drop(BridgeFailed()) else out.trySend(CallEvent.Warning)
+            "bridge.error" -> if (event.isFatal()) {
+                drop(BridgeFailed(refusal = refusalDuringCall(event.string("message").orEmpty())))
+            } else {
+                out.trySend(CallEvent.Warning)
+            }
             "bridge.pong" -> open.lastPong = clock.millis()
             "input_audio_buffer.speech_started" -> {
                 val id = event.text("item_id")
                 open.hearing += id
-                take?.takeIf { !it.result.isCompleted }?.let {
-                    it.segments[id] = Segment(id)
-                    it.lastStart = clock.millis()
+                val head = head()
+                if (head == null) {
+                    open.late[id] = Late(clock.millis())
+                } else {
+                    head.segments[id] = Segment(id)
+                    head.lastStart = clock.millis()
                 }
                 out.trySend(CallEvent.SegmentStarted(id))
             }
-            "input_audio_buffer.speech_stopped" -> segment(event.text("item_id"))?.stopped = true
+            "input_audio_buffer.speech_stopped" -> {
+                val id = event.text("item_id")
+                open.late[id]?.stopped = true
+                segment(id)?.stopped = true
+            }
             "conversation.item.input_audio_transcription.completed",
             "conversation.item.input_audio_transcription.failed",
             -> {
@@ -424,6 +498,7 @@ class Call(
                 val failed = type.endsWith("failed")
                 val text = if (failed) "" else event.text("transcript").trim()
                 open.hearing -= id
+                open.late -= id
                 if (text.isNotEmpty()) open.heard += id
                 segment(id)?.let {
                     it.stopped = true
@@ -464,15 +539,17 @@ class Call(
                 val response = event.child("response")
                 val id = response.text("id")
                 val status = response.string("status").orEmpty()
+                var continues = false
                 open.responses[id]?.let {
                     it.done = true
                     // A gesture alone answers nothing: the voice is asked to go on.
                     if (it.animation && !it.spoke && !it.delegated && status == "completed") {
                         open.queue.add(Command.AnimationRespond(id))
+                        continues = true
                     }
                 }
                 open.requested = false
-                out.trySend(CallEvent.ResponseDone(id, status))
+                out.trySend(CallEvent.ResponseDone(id, status, continues))
             }
         }
     }

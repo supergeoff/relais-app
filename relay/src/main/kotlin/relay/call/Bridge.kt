@@ -94,7 +94,7 @@ sealed class Command(private val type: String) {
 }
 
 /** Why the server refused a call. Its own words are not kept. */
-enum class Refusal { DISABLED, NOT_ALLOWED, MODEL, SETUP, OTHER }
+enum class Refusal { DISABLED, NOT_ALLOWED, MODEL, SETUP, REQUEST_REFUSED, EXPIRED, PROVIDER_LOST, OTHER }
 
 /** The connection was refused or lost. [code] is the HTTP status before the upgrade, the close code after it. */
 class BridgeFailed(val code: Int? = null, val refusal: Refusal? = null) :
@@ -192,6 +192,15 @@ class SocketBridge(http: OkHttpClient) : Bridge {
         "Configure" in message || "provider" in message.lowercase() -> BridgeFailed(refusal = Refusal.SETUP)
         else -> BridgeFailed(refusal = Refusal.OTHER)
     }
+}
+
+/** The server's sentences for an error that ends a call under way (`routers/audio/realtime.py`). */
+internal fun refusalDuringCall(message: String): Refusal = when {
+    message == "Voice provider rejected a request" -> Refusal.REQUEST_REFUSED
+    message.startsWith("Call authorization") || message.startsWith("Call permission") ||
+        message.startsWith("Call session expired") -> Refusal.EXPIRED
+    message == "Voice provider connection closed" -> Refusal.PROVIDER_LOST
+    else -> Refusal.OTHER
 }
 
 /** Only an error that the server marks `fatal: false` leaves the call open. */

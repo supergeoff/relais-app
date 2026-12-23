@@ -1,5 +1,12 @@
 package relay.call
 
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -66,6 +73,61 @@ class BridgeTest {
         }
         withServer(MockResponse.Builder().webSocketUpgrade(listener).build()) { _, auth ->
             assertFailsWith<SessionExpired> { SocketBridge(OkHttpClient()).open(auth) }
+        }
+    }
+
+    private fun lostAfterReady(lose: (WebSocket) -> Unit): BridgeFailed {
+        val socket = FakeSocket()
+        var failure: BridgeFailed? = null
+        withServer(socket.response()) { _, auth ->
+            val bridge = SocketBridge(OkHttpClient())
+            bridge.open(auth)
+            lose(socket.socket)
+            failure = assertFailsWith<BridgeFailed> { withTimeout(3_000) { bridge.events.collect {} } }
+            bridge.close()
+        }
+        return failure!!
+    }
+
+    @Test
+    fun aClosingByTheServerEndsTheEventsWithItsCode() {
+        assertEquals(1011, lostAfterReady { it.close(1011, null) }.code)
+    }
+
+    /** MockWebServer cannot cut a WebSocket without a closing frame: this server does it by hand. */
+    @Test
+    fun aCutConnectionEndsTheEvents() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val cut = CountDownLatch(1)
+            val serving = thread {
+                server.accept().use { client ->
+                    val lines = client.getInputStream().bufferedReader()
+                    val key = generateSequence { lines.readLine() }.takeWhile { it.isNotEmpty() }
+                        .first { it.startsWith("Sec-WebSocket-Key:") }.substringAfter(':').trim()
+                    while (lines.ready()) lines.read()
+                    val accept = Base64.getEncoder().encodeToString(
+                        MessageDigest.getInstance("SHA-1")
+                            .digest("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".toByteArray()),
+                    )
+                    val ready = """{"type":"bridge.ready","model":"m","voice":"v","sample_rate":24000}""".toByteArray()
+                    client.getOutputStream().write(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+                                "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                            ).toByteArray() + byteArrayOf(0x81.toByte(), ready.size.toByte()) + ready,
+                    )
+                    cut.await(10, TimeUnit.SECONDS)
+                }
+            }
+            runBlocking {
+                val bridge = SocketBridge(OkHttpClient())
+                withTimeout(5_000) { bridge.open(Auth("http://127.0.0.1:${server.localPort}", "t", "m")) }
+                cut.countDown()
+                val failure = assertFailsWith<BridgeFailed> { withTimeout(3_000) { bridge.events.collect {} } }
+                assertEquals(null, failure.code)
+                bridge.close()
+            }
+            serving.join()
         }
     }
 }

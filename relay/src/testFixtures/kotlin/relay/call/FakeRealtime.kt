@@ -34,7 +34,7 @@ fun JsonObject.pcm(): ByteArray = Base64.getDecoder().decode(value("audio"))
  * The server's side of one call. It refuses what `CallProtocol.command` refuses, and a second response
  * while one is active, which the provider refuses. [push] delivers an event to the client.
  */
-class FakeRealtime(private val push: (JsonObject) -> Unit) {
+class FakeRealtime(private val close: () -> Unit = {}, private val push: (JsonObject) -> Unit) {
     /** Every command received, `bridge.ping` included. */
     val received = mutableListOf<JsonObject>()
     val refused = mutableListOf<String>()
@@ -79,6 +79,8 @@ class FakeRealtime(private val push: (JsonObject) -> Unit) {
             }
         }
         push(event)
+        // The server closes the call after any error it does not mark as harmless.
+        if (event.kind() == "bridge.error" && event.isFatal()) close()
     }
 
     fun receive(command: JsonObject) {
@@ -90,7 +92,7 @@ class FakeRealtime(private val push: (JsonObject) -> Unit) {
         val problem = runCatching { check(command) }.getOrElse { "malformed command" }
         if (problem != null) {
             refused += "${command["type"]}: $problem"
-            push(
+            emit(
                 event("bridge.error") {
                     put("message", problem)
                     // The one refusal that leaves the call open.
@@ -188,6 +190,7 @@ class FakeRealtime(private val push: (JsonObject) -> Unit) {
 
     fun stopped(itemId: String) = emit(event("input_audio_buffer.speech_stopped") { put("item_id", itemId) })
 
+    /** As the server does, an empty or failed segment is then removed from the conversation. */
     fun transcribed(itemId: String, text: String?) {
         val outcome = if (text == null) "failed" else "completed"
         emit(
@@ -196,6 +199,7 @@ class FakeRealtime(private val push: (JsonObject) -> Unit) {
                 if (text != null) put("transcript", text)
             },
         )
+        if (text.isNullOrBlank()) emit(event("conversation.item.deleted") { put("item_id", itemId) })
     }
 
     fun created(responseId: String, metadata: Pair<String, String>? = null) = emit(
@@ -238,11 +242,24 @@ class FakeRealtime(private val push: (JsonObject) -> Unit) {
         },
     )
 
-    fun done(responseId: String) = emit(
+    fun gesture(responseId: String, callId: String) = emit(
+        event("response.output_item.done") {
+            put("response_id", responseId)
+            putJsonObject("item") {
+                put("type", "function_call")
+                put("status", "completed")
+                put("name", "play_animation")
+                put("call_id", callId)
+                put("arguments", buildJsonObject { put("name", "wave") }.toString())
+            }
+        },
+    )
+
+    fun done(responseId: String, status: String = "completed") = emit(
         event("response.done") {
             putJsonObject("response") {
                 put("id", responseId)
-                put("status", "completed")
+                put("status", status)
             }
         },
     )
@@ -251,7 +268,7 @@ class FakeRealtime(private val push: (JsonObject) -> Unit) {
 /** The fake server without a socket, for tests in virtual time. */
 class FakeBridge(private val refusal: Exception? = null) : Bridge {
     private val incoming = Channel<JsonObject>(Channel.UNLIMITED)
-    val server = FakeRealtime { incoming.trySend(it) }
+    val server = FakeRealtime(close = { incoming.close(BridgeFailed(1000)) }) { incoming.trySend(it) }
     var auth: Auth? = null
     var closed = false
     var openGate: suspend () -> Unit = {}
@@ -283,6 +300,7 @@ class FakeBridge(private val refusal: Exception? = null) : Bridge {
 class FakeSocket(private val script: (FakeRealtime) -> Unit = {}) : WebSocketListener() {
     @Volatile var auth: JsonObject? = null
     lateinit var server: FakeRealtime
+    lateinit var socket: WebSocket
 
     fun response(): MockResponse = MockResponse.Builder().webSocketUpgrade(this).build()
 
@@ -290,7 +308,8 @@ class FakeSocket(private val script: (FakeRealtime) -> Unit = {}) : WebSocketLis
         val message = Json.parseToJsonElement(text).jsonObject
         if (auth == null) {
             auth = message
-            server = FakeRealtime { webSocket.send(it.toString()) }.also(script)
+            socket = webSocket
+            server = FakeRealtime(close = { webSocket.close(1000, null) }) { webSocket.send(it.toString()) }.also(script)
             webSocket.send(
                 event("bridge.ready") {
                     put("model", "voice-model")

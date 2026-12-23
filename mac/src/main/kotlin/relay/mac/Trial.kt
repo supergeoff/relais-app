@@ -59,7 +59,10 @@ internal fun readWav(file: ByteArray): ByteArray? {
     return null
 }
 
-/** The account's first default model, else the server's, else the first one listed. */
+/**
+ * The account's first default model, else the server's, else the first one listed. An `agent:` model
+ * is passed over: it needs a machine.
+ */
 internal suspend fun defaultModel(http: OkHttpClient, server: String, token: String): String? {
     val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     suspend fun get(path: String): JsonElement = withContext(Dispatchers.IO) {
@@ -73,16 +76,20 @@ internal suspend fun defaultModel(http: OkHttpClient, server: String, token: Str
         runCatching { Json.parseToJsonElement(body) }.getOrElse { throw ServerError(status) }
     }
     fun JsonElement?.field(name: String) = (this as? JsonObject)?.get(name)
-    fun JsonElement?.first() = (this as? JsonArray)?.firstOrNull()
+    fun JsonElement?.items() = (this as? JsonArray).orEmpty()
     fun JsonElement?.text() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
 
-    return get("/api/v1/users/user/settings").field("ui").field("models").first().text()
-        ?: get("/api/config").field("default_models").text()?.split(',')?.firstOrNull { it.isNotBlank() }?.trim()
-        ?: get("/api/models").field("data").first().field("id").text()
+    fun List<String?>.usable() = firstOrNull { !it.isNullOrBlank() && !it.startsWith("agent:") }?.trim()
+
+    return get("/api/v1/users/user/settings").field("ui").field("models").items().map { it.text() }.usable()
+        ?: get("/api/config").field("default_models").text().orEmpty().split(',').map { it.trim() }.usable()
+        ?: get("/api/models").field("data").items().map { it.field("id").text() }.usable()
 }
 
 private class Seen {
     var segments = 0
+    /** The input that the take was answered with. */
+    var itemId: String? = null
     /** The response that answers the take, then the one that says why the request was refused. */
     var answer: String? = null
     var followUp: String? = null
@@ -104,11 +111,18 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
         val changed = Channel<Unit>(Channel.CONFLATED)
         var type = ""
         var count = 0
+        var firstAt = 0L
+        var lastAt = 0L
+        var status = 0
         val audio = mutableMapOf<String, Long>()
 
-        fun print(text: String) = out(String.format(Locale.FRANCE, "%7.2f s  %s", (clock.millis() - start) / 1000.0, text))
+        fun seconds(at: Long) = String.format(Locale.FRANCE, "%.2f s", (at - start) / 1000.0)
+        fun print(text: String, at: Long = clock.millis()) = out("${seconds(at).padStart(9)}  $text")
         fun flushTypes() {
-            if (count > 0) print("événement $type" + if (count > 1) " ×$count" else "")
+            if (count > 0) {
+                val group = if (count > 1) " ×$count, dernier à ${seconds(lastAt)}" else ""
+                print("événement $type$group", firstAt)
+            }
             count = 0
         }
         fun say(text: String) {
@@ -121,13 +135,16 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
                 is CallEvent.Received -> {
                     if (event.type != type) flushTypes()
                     type = event.type
-                    count++
+                    lastAt = clock.millis()
+                    if (count++ == 0) firstAt = lastAt
                 }
                 is CallEvent.Opened -> say("Appel ouvert.")
                 is CallEvent.SegmentStarted -> seen.segments++
                 is CallEvent.ResponseStarted -> {
                     if (!event.requested) say("Réponse arrivée sans demande.")
-                    if (event.requested && event.callId == null) seen.answer = event.responseId
+                    if (event.itemId != null && event.itemId == seen.itemId && event.callId == null) {
+                        seen.answer = event.responseId
+                    }
                     if (event.callId != null && event.callId == seen.delegated) seen.followUp = event.responseId
                 }
                 is CallEvent.Said -> say("Texte dit : ${event.text}")
@@ -148,8 +165,9 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
                     val millis = (audio[event.responseId] ?: 0) / 48
                     say("Réponse finie (${event.status}), $millis ms de son.")
                     call.playbackIdle(event.responseId)
+                    if (event.status == "failed") status = 1
                     val last = if (seen.delegated == null) seen.answer else seen.followUp
-                    if (event.responseId == last) seen.finished = true
+                    if (event.responseId == last && !event.continues) seen.finished = true
                 }
                 CallEvent.Warning -> say("Le serveur signale une erreur non fatale.")
                 is CallEvent.Closed -> {
@@ -162,7 +180,6 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
         }
 
         val collector = launch { call.events.collect(::receive) }
-        var status = 0
         for ((name, pcm) in files) {
             seen = Seen()
             say("Prise : $name, ${pcm.size / 32} ms")
@@ -178,14 +195,22 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
             when (take) {
                 is Take.Understood -> {
                     say("Transcription : ${take.text}")
-                    call.respond(take)
+                    seen.itemId = take.lastItemId
+                    if (!call.respond(take)) {
+                        say("L'appel est fermé : la prise reste sans réponse.")
+                        status = 1
+                        break
+                    }
                     withTimeoutOrNull(90.seconds) { while (!seen.finished && closed == null) changed.receive() }
                         ?: run {
                             say("Aucune réponse complète après 90 s.")
                             status = 1
                         }
                 }
-                Take.NotUnderstood -> say("Rien n'a été compris.")
+                Take.NotUnderstood -> {
+                    say("Rien n'a été compris.")
+                    status = 1
+                }
                 Take.Unavailable -> {
                     say("La voix est indisponible.")
                     // The reason comes with the closing of the call, which may still be on its way.
@@ -194,7 +219,7 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
                 }
             }
             if (closed?.cause != null) status = 1
-            if (status != 0) break
+            if (closed != null || take == Take.Unavailable || (take is Take.Understood && !seen.finished)) break
         }
         call.close()
         flushTypes()
