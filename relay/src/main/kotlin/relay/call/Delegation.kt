@@ -24,6 +24,7 @@ import relay.webui.AnswerState
 import relay.webui.Asked
 import relay.webui.Busy
 import relay.webui.Progress
+import relay.webui.Unsupported
 import relay.webui.WebUi
 import relay.webui.answerState
 import relay.webui.branch
@@ -561,6 +562,12 @@ class Conversation(
                     turn,
                     "deferred",
                     "Another answer is in progress in this chat. Nothing was submitted.",
+                    Failure.ModelFailed,
+                )
+                Unsupported -> give(
+                    turn,
+                    "failed",
+                    "This chat answers with several models. Nothing was submitted.",
                     Failure.ModelFailed,
                 )
                 is Asked -> state {
