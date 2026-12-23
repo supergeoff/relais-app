@@ -42,6 +42,8 @@ internal class Relay(
     val line: () -> AudioLine?,
     val output: () -> Boolean = { true },
     val onServer: (Server) -> Unit = {},
+    /** Monotonic milliseconds, for the delays of the phone. */
+    val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
 )
 
 private fun unexpected(failure: Throwable) = "Erreur inattendue (${failure.javaClass.simpleName})."
@@ -136,7 +138,7 @@ internal suspend fun relay(
             clock,
             ZoneId.systemDefault(),
             PHONE_NAME,
-            { System.nanoTime() / 1_000_000 },
+            relay.ticks,
             settings.idleSeconds.seconds,
             { accessEnds },
         )

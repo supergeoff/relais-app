@@ -31,6 +31,11 @@ private const val REPLACED = 4002
 private const val MAX_TEXT = 64 * 1024
 /** The turn on 4 bytes, then at most 1 s of PCM 16 bit mono at 16 kHz. */
 private const val MAX_VOICE = 4 + 32_000
+/**
+ * The library sometimes forgets a message that is queued while it empties the queue: it would wait for the
+ * next one. What waits is asked for again.
+ */
+private const val FLUSH_MILLIS = 50L
 /** Messages that wait for a page that does not read. */
 private const val MAX_WAITING = 256
 
@@ -125,6 +130,12 @@ class Server(
             stop()
             throw failure.cause!!
         }
+        timer.scheduleWithFixedDelay(::flush, FLUSH_MILLIS, FLUSH_MILLIS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun flush() {
+        // An exception would end the timer.
+        socket.connections.filter { it.hasBufferedData() }.forEach { runCatching { socket.onWriteDemand(it) } }
     }
 
     internal fun text(conn: WebSocket, message: String) {
