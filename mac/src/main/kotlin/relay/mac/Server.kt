@@ -37,6 +37,9 @@ private const val MAX_WAITING = 256
 /**
  * The link with the page, on this machine alone. One page at a time: the last one that says `hello`.
  * A replaced page is not heard any more, even for what it sent before.
+ *
+ * A socket is never closed nor written to under the lock of the server: the library calls `onClose` while
+ * it holds the lock of the socket.
  */
 class Server(
     private val wanted: Int,
@@ -44,7 +47,18 @@ class Server(
     private val journal: Journal = Journal(java.time.Clock.systemUTC()) {},
     private val helloMillis: Long = 5_000,
     private val pingSeconds: Int = 10,
+    private val onBroken: (Exception) -> Unit = {},
 ) {
+    internal class State {
+        @Volatile var greeted = false
+        var gone = false
+    }
+
+    /** At the start, the port is taken; later, the server is of no more use. */
+    internal fun failed(failure: Exception) {
+        if (!started.completeExceptionally(failure)) onBroken(failure)
+    }
+
     private class Page(val socket: WebSocket) {
         lateinit var liaison: Liaison
 
@@ -75,7 +89,9 @@ class Server(
         }
 
         override fun onOpen(conn: WebSocket, handshake: ClientHandshake) {
-            timer.schedule({ if (conn.getAttachment<Any?>() == null) conn.close(CloseFrame.POLICY_VALIDATION) }, helloMillis, TimeUnit.MILLISECONDS)
+            val state = State()
+            conn.setAttachment(state)
+            timer.schedule({ if (!state.greeted) conn.close(CloseFrame.POLICY_VALIDATION) }, helloMillis, TimeUnit.MILLISECONDS)
         }
 
         override fun onMessage(conn: WebSocket, message: String) = text(conn, message)
@@ -85,8 +101,8 @@ class Server(
         override fun onClose(conn: WebSocket, code: Int, reason: String?, remote: Boolean) = closed(conn)
 
         override fun onError(conn: WebSocket?, ex: Exception) {
-            // Without a connection, the server itself failed: at the start, the port is taken.
-            if (conn == null) started.completeExceptionally(ex)
+            // Without a connection, the server itself failed.
+            if (conn == null) failed(ex)
         }
 
         override fun onStart() {
@@ -111,54 +127,80 @@ class Server(
         }
     }
 
-    @Synchronized
     internal fun text(conn: WebSocket, message: String) {
+        val state = conn.getAttachment<State>() ?: return
         val decoded = decode(message)
-        val current = page
-        if (conn.getAttachment<Any?>() == null) {
-            if (decoded !is ToPhone.Hello) return
-            conn.setAttachment(true)
-            if (decoded.version != VERSION) return conn.close(OTHER_VERSION)
-            page = null
-            current?.socket?.close(REPLACED)
+        if (state.greeted) {
+            synchronized(this) {
+                val current = page?.takeIf { it.socket === conn } ?: return
+                if (decoded == null || decoded is ToPhone.Hello) return
+                journal.received(decoded)
+                current.liaison.receive(decoded)
+            }
+            return
+        }
+        if (decoded !is ToPhone.Hello) return
+        state.greeted = true
+        if (decoded.version != VERSION) return conn.close(OTHER_VERSION)
+        // The new page is answered before the old one is left: a page already gone changes nothing.
+        try {
             conn.send(encode(FromPhone.Hello(VERSION)))
+        } catch (_: WebsocketNotConnectedException) {
+            return
+        }
+        val replaced = synchronized(this) {
+            val old = page
             journal.page()
             // In place before the phone answers.
             val new = Page(conn).also { page = it }
             new.liaison = phone.connected(decoded.session)
-        } else if (current?.socket === conn && decoded != null && decoded !is ToPhone.Hello) {
-            journal.received(decoded)
-            current.liaison.receive(decoded)
+            // Its closing may have come before it was in place.
+            if (state.gone) leave(new)
+            old
         }
+        replaced?.socket?.close(REPLACED)
     }
 
-    @Synchronized
     internal fun voice(conn: WebSocket, message: ByteBuffer) {
-        val current = page?.takeIf { it.socket === conn } ?: return
         val size = message.remaining()
-        if (size > MAX_VOICE) return conn.close(CloseFrame.TOOBIG)
-        // The turn and at least one whole sample.
-        if (size < 6 || size % 2 != 0) return conn.close(CloseFrame.REFUSE)
-        val turn = message.order(ByteOrder.LITTLE_ENDIAN).getInt()
-        val pcm = ByteArray(message.remaining()).also(message::get)
-        journal.audio(turn, pcm.size)
-        current.liaison.audio(turn, pcm)
+        val refusal = synchronized(this) {
+            val current = page?.takeIf { it.socket === conn } ?: return
+            // The turn and at least one whole sample.
+            when {
+                size > MAX_VOICE -> CloseFrame.TOOBIG
+                size < 6 || size % 2 != 0 -> CloseFrame.REFUSE
+                else -> {
+                    val turn = message.order(ByteOrder.LITTLE_ENDIAN).getInt()
+                    val pcm = ByteArray(message.remaining()).also(message::get)
+                    journal.audio(turn, pcm.size)
+                    current.liaison.audio(turn, pcm)
+                    null
+                }
+            }
+        }
+        refusal?.let(conn::close)
     }
 
     @Synchronized
     private fun closed(conn: WebSocket) {
-        val current = page?.takeIf { it.socket === conn } ?: return
+        conn.getAttachment<State>()?.gone = true
+        page?.takeIf { it.socket === conn }?.let(::leave)
+    }
+
+    private fun leave(current: Page) {
         page = null
         current.liaison.lost()
     }
 
     /** Never waits: a page that does not follow is cut. */
-    @Synchronized
     fun send(message: FromPhone) {
-        val current = page ?: return
-        if (message is FromPhone.Link) current.linked = true
-        if (!current.linked) return
-        journal.sent(message)
+        val current = synchronized(this) {
+            val current = page ?: return
+            if (message is FromPhone.Link) current.linked = true
+            if (!current.linked) return
+            journal.sent(message)
+            current
+        }
         try {
             current.socket.send(encode(message))
         } catch (_: WebsocketNotConnectedException) {

@@ -111,6 +111,8 @@ private class Raw(port: Int, host: String = "127.0.0.1:$port", origin: String? =
 private fun frame(turn: Int, pcm: ByteArray): ByteArray =
     ByteBuffer.allocate(4 + pcm.size).order(ByteOrder.LITTLE_ENDIAN).putInt(turn).put(pcm).array()
 
+private fun greeted(state: Any?) = state is Server.State && state.greeted
+
 private fun until(condition: () -> Boolean) {
     val end = System.nanoTime() + 5_000_000_000
     while (!condition()) {
@@ -292,6 +294,71 @@ class ServerTest {
         dead.text("""{"type":"hello","version":1,"session":"a"}""")
         // It never answers the pings.
         until { "lost" in phone.events }
+    }
+
+    private fun Raw.hello(session: String) = text("""{"type":"hello","version":1,"session":"$session"}""")
+
+    @Test
+    fun aPageThatLeavesWhileAnotherArrivesBlocksNothing() {
+        // Apart from the others: a server that is blocked cannot be stopped.
+        val racing = Server(0, phone)
+        racing.start()
+        val end = System.nanoTime() + 6_000_000_000
+        var round = 0
+        while (round < 150 && System.nanoTime() < end) {
+            round++
+            val old = Raw(racing.port).also(pages::add)
+            old.hello("old$round")
+            assertTrue(old.input.read() >= 0)
+            val new = Raw(racing.port).also(pages::add)
+            new.socket.soTimeout = 2_000
+            val leaving = Thread { old.close() }
+            leaving.start()
+            new.hello("new$round")
+            val answered = runCatching { new.input.read() >= 0 }.getOrDefault(false)
+            assertTrue(answered, "blocked at round $round")
+            leaving.join()
+            until { "connected new$round" in phone.events }
+            new.close()
+        }
+        racing.stop()
+    }
+
+    @Test
+    fun aHelloThatCannotBeAnsweredChangesNothing() {
+        val old = linked("a")
+        val silent = Raw(server.port).also(pages::add)
+        until { server.connections.size == 2 }
+        val gone = server.connections.last { it.getAttachment<Any?>().let { state -> !greeted(state) } }
+        silent.close()
+        until { server.connections.size == 1 }
+        server.text(gone, """{"type":"hello","version":1,"session":"b"}""")
+        server.send(FromPhone.Link(true))
+        assertEquals("""{"type":"link","on":true}""", old.next())
+        assertEquals(listOf("connected a"), phone.events)
+    }
+
+    @Test
+    fun aPageThatLeavesRightAfterItsHelloIsSaidLost() {
+        repeat(20) { round ->
+            val page = Raw(server.port).also(pages::add)
+            page.hello("p$round")
+            page.close()
+        }
+        Thread.sleep(500)
+        val connected = phone.events.count { it.startsWith("connected") }
+        // The pages replaced by the next one are not said lost: the last one is.
+        if (connected > 0) assertEquals("lost", phone.events.last())
+    }
+
+    @Test
+    fun aServerThatFailsAfterItsStartIsSaid() {
+        val failures = CopyOnWriteArrayList<String>()
+        val broken = Server(0, phone, onBroken = { failures += it.javaClass.simpleName })
+        broken.start()
+        servers += broken
+        broken.failed(java.io.IOException("secret"))
+        assertEquals(listOf("IOException"), failures)
     }
 
     @Test

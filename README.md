@@ -10,18 +10,21 @@ Le module `relay` est une bibliothèque Kotlin sans Android, destinée à être 
 
 ## Installation
 
+Entrez dans le dossier du dépôt. Toutes les commandes de ce fichier se lancent depuis ce dossier.
+
 ```sh
+cd badge-relais
 mise install
 mise exec -- ./gradlew check     # compile et teste
 mise exec -- ./gradlew :mac:installDist
 ```
 
-Le programme est alors dans `mac/build/install/badge-relais/bin/badge-relais`. Les commandes ci-dessous l'appellent `badge-relais`, à lancer avec `mise exec --`.
+Le programme n'est pas dans le `PATH` : lancez-le par son chemin dans le dépôt.
 
 ## Se connecter
 
 ```sh
-badge-relais connexion https://adresse-de-votre-serveur
+mise exec -- mac/build/install/badge-relais/bin/badge-relais connexion https://adresse-de-votre-serveur
 ```
 
 Le navigateur s'ouvre et vous approuvez la connexion.
@@ -29,14 +32,26 @@ Le navigateur s'ouvre et vous approuvez la connexion.
 ## Lancer le relais
 
 ```sh
-badge-relais relais      # ou badge-relais sans argument
+mise exec -- mac/build/install/badge-relais/bin/badge-relais relais      # « relais » peut être omis
 ```
 
-Une fois « Relais prêt » affiché, ouvrez la page du simulateur à l'adresse `http://127.0.0.1:8765` (le simulateur se sert à part). Le relais n'écoute que sur `127.0.0.1:8766` et n'accepte que cette page. La voix sort sur la sortie audio par défaut du Mac. Ctrl-C arrête le relais.
+Ctrl-C arrête le relais. Il n'écoute que sur `127.0.0.1:8766` et n'accepte que la page du simulateur. La voix sort sur la sortie audio par défaut du Mac.
 
-Le Terminal affiche une ligne par événement (page reliée, appel, question, réponse, échec), sans aucun texte de conversation. Si la session n'est plus valable, arrêtez le relais, reconnectez-vous, puis relancez-le.
+## Lancer le simulateur
+
+Le simulateur vit dans le dépôt son firmware, qui décrit ses prérequis. Dans un autre Terminal, depuis le dossier de ce dépôt :
+
+```sh
+./scripts/web.sh
+```
+
+Ouvrez `http://127.0.0.1:8765/badge.html` (cette adresse exactement), choisissez « Relais du Mac », puis autorisez le micro quand le navigateur le demande.
+
+Le Terminal du relais affiche une ligne par événement (page reliée, appel, question, réponse, échec), sans aucun texte de conversation. Si la session n'est plus valable, arrêtez le relais, reconnectez-vous, puis relancez-le.
 
 ## Autres commandes
+
+Ajoutez le nom de la commande après `mise exec -- mac/build/install/badge-relais/bin/badge-relais`.
 
 | Commande | Effet |
 | --- | --- |
@@ -58,7 +73,9 @@ Tout est dans `~/Library/Application Support/badge-relais/`, lisible par vous se
 | `reglages.json` | `modele`, le modèle des nouvelles conversations (`null` : celui du compte, puis celui du serveur), et `inactivite_secondes`, le délai avant la fermeture d'un appel (20). |
 | `relay.lock` | Verrou d'une seule commande à la fois. |
 
-Pour tout effacer, arrêtez le relais, lancez `badge-relais deconnexion`, puis supprimez ce dossier.
+Le relais lit `reglages.json` à son démarrage : relancez-le après un changement.
+
+Pour tout effacer, arrêtez le relais, lancez la commande `deconnexion`, puis supprimez ce dossier.
 
 ## Licence
 

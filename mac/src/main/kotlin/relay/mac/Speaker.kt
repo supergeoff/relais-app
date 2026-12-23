@@ -115,6 +115,9 @@ class MacSpeaker(
     private val queue = ArrayDeque<ByteArray>()
     private var offset = 0
     private var line: AudioLine? = null
+    /** Lines that wait to be closed. */
+    private val left = ArrayDeque<AudioLine>()
+    private var stuck = false
     private var written = 0L
     private var seen = 0L
     private var movedAt = 0L
@@ -134,50 +137,87 @@ class MacSpeaker(
     override fun stop() = synchronized(lock) {
         queue.clear()
         offset = 0
+        stuck = false
         leave(playedSamples() - before)
+        lock.notifyAll()
     }
 
     override fun playedSamples(): Long = synchronized(lock) {
-        val here = line?.position?.coerceIn(0, written) ?: 0
+        val here = runCatching { line?.position }.getOrNull()?.coerceIn(0, written) ?: 0
         given = maxOf(given, before + here)
         given
     }
 
-    /** Closes the line: [heard] of its samples count. */
+    /** Leaves the line, to be closed by [closeLeft]: [heard] of its samples count. */
     private fun leave(heard: Long) {
         before += heard
         given = maxOf(given, before)
         before = given
-        line?.close()
+        line?.let(left::add)
         line = null
         written = 0
         drainedAt = null
     }
 
+    /** Opening and closing may take long: they are done outside the lock, by the one who steps. */
+    private fun closeLeft() {
+        while (true) {
+            val old = synchronized(lock) { left.removeFirstOrNull() } ?: return
+            runCatching { old.close() }
+        }
+    }
+
+    private fun openWanted() {
+        val wanted = synchronized(lock) {
+            if (line != null || queue.isEmpty()) return
+            stuck
+        }
+        // After a line that stopped, the voice under way is finished without an output.
+        val opened = (if (wanted) null else runCatching(open).getOrNull()) ?: NoLine(nanos)
+        synchronized(lock) {
+            // A stop may have come meanwhile.
+            if (queue.isEmpty()) {
+                left.add(opened)
+            } else {
+                line = opened
+                seen = 0
+                movedAt = nanos()
+            }
+        }
+    }
+
     fun step() {
-        val drained = synchronized(lock) { move() }
+        closeLeft()
+        openWanted()
+        val drained = synchronized(lock) {
+            try {
+                move()
+            } catch (_: Exception) {
+                lose()
+            }
+        }
         if (drained) idle.tryEmit(Unit)
+        closeLeft()
+    }
+
+    /** The line is lost. What it held counts as heard: the count still reaches its end. */
+    private fun lose(): Boolean {
+        val waiting = queue.isNotEmpty()
+        leave(written)
+        stuck = waiting
+        return !waiting
     }
 
     /** True when the last sample queued has just been played. */
     private fun move(): Boolean {
+        val current = line ?: return false
         val now = nanos()
-        if (line == null) {
-            if (queue.isEmpty()) return false
-            line = open() ?: NoLine(nanos)
-            seen = 0
-            movedAt = now
-        }
-        var current = line!!
         val position = current.position
         if (position != seen || position >= written) {
             seen = position
             movedAt = now
         } else if (now - movedAt >= STALLED) {
-            // The line is lost. What it held counts as heard: the count still reaches its end.
-            val waiting = queue.isNotEmpty()
-            leave(written)
-            return !waiting
+            return lose()
         }
         while (queue.isNotEmpty()) {
             val head = queue.first()
@@ -196,7 +236,13 @@ class MacSpeaker(
         val since = drainedAt
         if (since == null) {
             drainedAt = now
-            return written > 0
+            val said = written > 0
+            // The next voice tries the output again.
+            if (stuck) {
+                stuck = false
+                leave(written)
+            }
+            return said
         }
         // Opened again for the next voice: the default output may have changed.
         if (now - since >= KEPT_OPEN) leave(written)
@@ -205,13 +251,14 @@ class MacSpeaker(
 
     fun start() {
         thread = Thread({
-            synchronized(lock) {
-                while (!closed) {
-                    step()
-                    // Waiting releases the lock.
-                    lock.wait(if (line == null && queue.isEmpty()) 0L else 5L)
+            while (!synchronized(lock) { closed }) {
+                step()
+                synchronized(lock) {
+                    // Nothing is missed: what wakes this thread takes the same lock.
+                    if (!closed && left.isEmpty()) lock.wait(if (line == null && queue.isEmpty()) 0L else 5L)
                 }
             }
+            closeLeft()
         }, "speaker").apply {
             isDaemon = true
             start()
@@ -222,8 +269,8 @@ class MacSpeaker(
         synchronized(lock) {
             closed = true
             stop()
-            lock.notifyAll()
         }
-        thread?.join(1_000)
+        val running = thread
+        if (running == null) closeLeft() else running.join(1_000)
     }
 }

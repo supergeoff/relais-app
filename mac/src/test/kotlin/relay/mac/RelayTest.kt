@@ -15,6 +15,10 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -42,6 +46,8 @@ class RelayTest {
     private val port = ServerSocket(0).use { it.localPort }
     private var models = """{"data":[{"id":"m"}]}"""
     private var expired = false
+    private var slow = false
+    private var local: Server? = null
     private var refreshRefused = false
     /** One for each call opened. */
     private val sockets = CopyOnWriteArrayList<FakeSocket>()
@@ -84,8 +90,12 @@ class RelayTest {
                 val path = request.url.encodedPath
                 return when {
                     path == "/api/v1/audio/realtime" -> answering().also(sockets::add).response()
-                    path == "/api/v1/auths/sessions/refresh" ->
-                        if (refreshRefused) reply("{}", 401) else reply("{}", 500)
+                    path == "/api/v1/auths/sessions/refresh" -> when {
+                        refreshRefused -> reply("{}", 401)
+                        // An access that ends in less than the margin at which a call is renewed.
+                        else -> reply("""{"session_id":"s","token":"t","expires_at":${System.currentTimeMillis() / 1000 + 100},"refresh_token":"r"}""")
+                    }
+                    path == "/api/v1/auths/" && slow -> MockResponse.Builder().headersDelay(30, TimeUnit.SECONDS).build()
                     path == "/api/v1/auths/" -> if (expired) reply("{}", 401) else reply("""{"name":"Ada"}""")
                     path == "/api/models" -> reply(models)
                     path == "/api/v1/users/user/settings" -> reply("""{"ui":{}}""")
@@ -116,7 +126,7 @@ class RelayTest {
     }
 
     private fun run(vararg args: String) = CompletableFuture.supplyAsync {
-        command(args.toList(), directory, { output += it }, Relay(port, stop, { null })) { false }
+        command(args.toList(), directory, { output += it }, Relay(port, stop, { null }, onServer = { local = it })) { false }
     }
 
     private fun until(what: String, condition: () -> Boolean) {
@@ -251,6 +261,75 @@ class RelayTest {
         page.send("""{"type":"send","turn":1}""")
         assertTrue("model_failed" in page.until("failed"))
         assertEquals(0, sockets.size)
+        stop.complete(Unit)
+        assertEquals(0, done.get(15, TimeUnit.SECONDS))
+    }
+
+    /** A question heard to its answer, by earphones. */
+    private fun Page.question() {
+        send("""{"type":"output","ear":true,"speaker":false}""")
+        send("""{"type":"start","turn":1}""")
+        send(ByteBuffer.allocate(3204).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array())
+        send("""{"type":"send","turn":1}""")
+        until("answer")
+    }
+
+    @Test
+    fun theCallIsClosedAfterTheIdleTimeOfTheSettings() {
+        Files.writeString(directory.resolve("reglages.json"), """{"inactivite_secondes":1}""")
+        val done = run("relais")
+        said("Relais prêt")
+        linked().question()
+        val answered = System.nanoTime()
+        said("Appel fermé")
+        assertTrue(System.nanoTime() - answered < 8_000_000_000)
+        stop.complete(Unit)
+        assertEquals(0, done.get(15, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun aCallWhoseAccessEndsSoonIsClosedInTheFirstPause() {
+        FileStore(directory).save(Stored("http://127.0.0.1:${server.port}", "s", "t", System.currentTimeMillis() / 1000 + 100, "r"))
+        val done = run("relais")
+        said("Relais prêt")
+        linked().question()
+        val answered = System.nanoTime()
+        // Far sooner than the 20 s of the idle time.
+        said("Appel fermé")
+        assertTrue(System.nanoTime() - answered < 8_000_000_000)
+        stop.complete(Unit)
+        assertEquals(0, done.get(15, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun aStopDuringTheStartDoesNotWaitForTheServer() {
+        slow = true
+        val done = run("relais")
+        until("the first request") { server.requestCount > 0 }
+        stop.complete(Unit)
+        assertEquals(0, done.get(3, TimeUnit.SECONDS))
+        lock(directory)!!.close()
+    }
+
+    @Test
+    fun aLocalServerThatFailsStopsTheRelayWithStatusOne() {
+        val done = run("relais")
+        said("Relais prêt")
+        local!!.failed(java.io.IOException("secret"))
+        assertEquals(1, done.get(15, TimeUnit.SECONDS))
+        assertTrue(output.any { "liaison locale" in it && "IOException" in it }, "$output")
+        assertTrue(output.none { "secret" in it })
+    }
+
+    @Test
+    fun aFailureNobodyCatchesIsWrittenByItsClassAlone() {
+        val done = run("relais")
+        said("Relais prêt")
+        Thread { throw IllegalStateException("secret") }.apply { start() }.join()
+        said("Erreur inattendue (IllegalStateException).")
+        runBlocking { CoroutineScope(SupervisorJob() + classOnly { output += it }).launch { error("secret") }.join() }
+        assertEquals(2, output.count { "Erreur inattendue" in it })
+        assertTrue(output.none { "secret" in it })
         stop.complete(Unit)
         assertEquals(0, done.get(15, TimeUnit.SECONDS))
     }
