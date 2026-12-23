@@ -77,6 +77,8 @@ private const val PING = 10_000L
 private const val PONG = 45_000L
 private const val OPENING = 45_000L
 private val RETRIES = listOf(2_000L, 4_000L)
+/** Refusals that another try would only get again. */
+private val LASTING = setOf(Refusal.DISABLED, Refusal.NOT_ALLOWED, Refusal.MODEL, Refusal.SETUP)
 private const val VOICE_BLOCK = 1_920 // 40 ms at 24 kHz
 private const val MAX_HELD = 30 * 48_000
 
@@ -291,7 +293,7 @@ class Call(
                     throw cancellation
                 } catch (error: Exception) {
                     failure = error
-                    if (error is SessionExpired) break
+                    if (error is SessionExpired || (error as? BridgeFailed)?.refusal in LASTING) break
                 } finally {
                     if (!opened) withContext(NonCancellable) { bridge.close() }
                 }

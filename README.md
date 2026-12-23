@@ -20,7 +20,7 @@ mise exec -- mac/build/install/badge-relais/bin/badge-relais deconnexion
 mise exec -- mac/build/install/badge-relais/bin/badge-relais essai phrase.wav
 ```
 
-La commande `essai` envoie des fichiers WAV (PCM 16 bits mono à 16 kHz) dans un appel vocal et affiche la transcription et la réponse. Elle n'écrit rien dans le compte.
+La commande `modeles` affiche les modèles utilisables et celui qui serait choisi. La commande `essai` envoie des fichiers WAV (PCM 16 bits mono à 16 kHz) dans un appel vocal et affiche la transcription et la réponse. Elle n'écrit rien dans le compte.
 
 La session est gardée dans `~/Library/Application Support/badge-relais/`, lisible par vous seul. Une seule commande à la fois peut l'utiliser.
 

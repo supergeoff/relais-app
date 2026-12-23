@@ -30,6 +30,7 @@ private const val HELP = """Usage: badge-relais <commande>
   connexion <adresse>  se connecte à Open WebUI avec le navigateur
   etat                 affiche le compte, l'expiration et la version du serveur
   deconnexion          révoque la session et l'efface
+  modeles              affiche les modèles utilisables et celui qui serait choisi
   essai [--modele <id>] <fichier.wav>…
                        mène un appel vocal avec ces fichiers, sans rien écrire dans le compte"""
 
@@ -53,7 +54,7 @@ internal fun succeeds(program: List<String>, seconds: Long = 5): Boolean = runCa
 internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, open: (String) -> Boolean): Int {
     val known = when (args.firstOrNull()) {
         "connexion" -> args.size == 2
-        "etat", "deconnexion" -> args.size == 1
+        "etat", "deconnexion", "modeles" -> args.size == 1
         "essai" -> if (args.getOrNull(1) == "--modele") args.size > 3 else args.size > 1
         else -> false
     }
@@ -117,12 +118,22 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                         }
                         0
                     }
-                    "essai" -> {
+                    "modeles", "essai" -> {
                         val server = store.load()?.server ?: return@runBlocking fail(HOW_TO_SIGN_IN)
-                        val chosen = model ?: defaultModel(http, server, session.token(5.minutes))
-                            ?: return@runBlocking fail(
-                                "Aucun modèle utilisable sans machine sur ce compte. Choisissez-en un avec --modele <id>.",
+                        val known = models(http, server, session.token(5.minutes), choose = model == null)
+                        if (model != null && model !in known.listed) {
+                            return@runBlocking fail(
+                                "Le modèle $model n'est pas dans la liste du serveur. Voyez : badge-relais modeles",
                             )
+                        }
+                        known.discarded.forEach { (id, why) -> out("Choix par défaut écarté, $id : $why") }
+                        val chosen = model ?: known.chosen ?: return@runBlocking fail(
+                            "Aucun modèle utilisable sans machine sur ce compte. Choisissez-en un avec --modele <id>.",
+                        )
+                        if (args[0] == "modeles") {
+                            known.usable.forEach { out(if (it == chosen) "$it  (choix par défaut)" else it) }
+                            return@runBlocking 0
+                        }
                         out("Modèle : $chosen")
                         val calls = Job(coroutineContext.job)
                         val call = Call(

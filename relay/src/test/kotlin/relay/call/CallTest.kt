@@ -661,4 +661,15 @@ class CallTest {
         assertTrue(rig.events.filterIsInstance<CallEvent.ResponseDone>().single().continues)
         rig.clean()
     }
+
+    @Test
+    fun aRefusalThatWillNotChangeIsNotTriedAgain() = runTest {
+        for (refusal in listOf(Refusal.DISABLED, Refusal.NOT_ALLOWED, Refusal.MODEL, Refusal.SETUP)) {
+            val rig = Rig(this, BridgeFailed(refusal = refusal))
+            rig.start()
+            delay(10_000)
+            assertEquals(1, rig.bridges.size, refusal.name)
+            assertTrue(rig.events.any { it is CallEvent.Closed })
+        }
+    }
 }

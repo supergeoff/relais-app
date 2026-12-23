@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import relay.account.ServerError
@@ -59,11 +60,21 @@ internal fun readWav(file: ByteArray): ByteArray? {
     return null
 }
 
+/** [listed] is all the server has; [usable] leaves out what a call cannot or should not take. */
+internal class Models(
+    val listed: Set<String>,
+    val usable: List<String>,
+    val chosen: String?,
+    /** The default choices that were passed over, with why. */
+    val discarded: List<Pair<String, String>>,
+)
+
 /**
- * The account's first default model, else the server's, else the first one listed. An `agent:` model
- * is passed over: it needs a machine.
+ * The server's models, and the default choice: the account's first default, else the server's, else
+ * the first one listed. As in the web page (`resolveDefaultModelIds`), a default must be listed and
+ * not hidden. An `agent:` model needs a machine.
  */
-internal suspend fun defaultModel(http: OkHttpClient, server: String, token: String): String? {
+internal suspend fun models(http: OkHttpClient, server: String, token: String, choose: Boolean = true): Models {
     val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     suspend fun get(path: String): JsonElement = withContext(Dispatchers.IO) {
         val request = Request.Builder().url("$server$path").header("Authorization", "Bearer $token").build()
@@ -77,13 +88,31 @@ internal suspend fun defaultModel(http: OkHttpClient, server: String, token: Str
     }
     fun JsonElement?.field(name: String) = (this as? JsonObject)?.get(name)
     fun JsonElement?.items() = (this as? JsonArray).orEmpty()
-    fun JsonElement?.text() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+    fun JsonElement?.text() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
 
-    fun List<String?>.usable() = firstOrNull { !it.isNullOrBlank() && !it.startsWith("agent:") }?.trim()
+    val entries = get("/api/models").field("data").items().mapNotNull { model ->
+        val hidden = model.field("info").field("meta").field("hidden") as? JsonPrimitive
+        model.field("id").text()?.let { it to (hidden?.booleanOrNull == true) }
+    }.toMap()
+    val usable = entries.filter { (id, hidden) -> !hidden && !id.startsWith("agent:") }.keys.toList()
 
-    return get("/api/v1/users/user/settings").field("ui").field("models").items().map { it.text() }.usable()
-        ?: get("/api/config").field("default_models").text().orEmpty().split(',').map { it.trim() }.usable()
-        ?: get("/api/models").field("data").items().map { it.field("id").text() }.usable()
+    val discarded = linkedMapOf<String, String>()
+    fun first(preferences: List<String>): String? = preferences.firstOrNull { id ->
+        val reason = when {
+            id.startsWith("agent:") -> "agent"
+            id !in entries -> "absent de la liste"
+            entries[id] == true -> "caché"
+            else -> null
+        }
+        if (reason != null) discarded[id] = reason
+        reason == null
+    }
+
+    // With a model given by the user, the defaults are not even asked for.
+    val chosen = if (!choose) null else first(get("/api/v1/users/user/settings").field("ui").field("models").items().mapNotNull { it.text() })
+        ?: first(get("/api/config").field("default_models").text().orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() })
+        ?: usable.firstOrNull()
+    return Models(entries.keys, usable, chosen, discarded.toList())
 }
 
 private class Seen {

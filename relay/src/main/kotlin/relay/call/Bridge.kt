@@ -186,6 +186,7 @@ class SocketBridge(http: OkHttpClient) : Bridge {
     /** The server's own refusals are fixed sentences (`routers/audio/realtime.py`). */
     private fun refused(message: String): Exception = when {
         message.startsWith("Authentication") -> SessionExpired()
+        message == "Voice provider connection closed" -> BridgeFailed(refusal = Refusal.PROVIDER_LOST)
         "disabled" in message -> BridgeFailed(refusal = Refusal.DISABLED)
         "permission" in message -> BridgeFailed(refusal = Refusal.NOT_ALLOWED)
         "model access" in message || "chat model" in message -> BridgeFailed(refusal = Refusal.MODEL)

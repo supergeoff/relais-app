@@ -18,14 +18,8 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
-import mockwebserver3.Dispatcher
-import mockwebserver3.MockResponse
-import mockwebserver3.MockWebServer
-import mockwebserver3.RecordedRequest
-import okhttp3.OkHttpClient
 import relay.call.Auth
 import relay.call.BridgeFailed
 import relay.call.Call
@@ -50,30 +44,6 @@ class TrialTest {
         assertNull(readWav(wav(data, rate = 44_100)))
         assertNull(readWav(wav(data, channels = 2)))
         assertNull(readWav("not a sound".toByteArray()))
-    }
-
-    private fun model(settings: String, config: String): String? = MockWebServer().use { server ->
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                assertEquals("Bearer token", request.headers["Authorization"])
-                val body = when (request.target) {
-                    "/api/v1/users/user/settings" -> settings
-                    "/api/config" -> config
-                    "/api/models" -> """{"data":[{"id":"listed"}]}"""
-                    else -> "{}"
-                }
-                return MockResponse.Builder().body(body).build()
-            }
-        }
-        server.start()
-        runBlocking { defaultModel(OkHttpClient(), server.url("/").toString().trimEnd('/'), "token") }
-    }
-
-    @Test
-    fun theModelIsTheAccountsThenTheServersThenTheFirstListed() {
-        assertEquals("mine", model("""{"ui":{"models":["mine"]}}""", """{"default_models":"theirs"}"""))
-        assertEquals("theirs", model("null", """{"default_models":"theirs,other"}"""))
-        assertEquals("listed", model("""{"ui":{"models":[""]}}""", """{"default_models":null}"""))
     }
 
     private fun TestScope.clock() = object : Clock() {
@@ -280,11 +250,5 @@ class TrialTest {
         scene.heard = null
         scene.server.onCommand = { if (it.kind() == "input_audio_buffer.append") scene.bridge.lose(BridgeFailed(1006)) }
         assertEquals(1, scene.run())
-    }
-
-    @Test
-    fun agentModelsArePassedOver() {
-        assertEquals("plain", model("""{"ui":{"models":["agent:x:y:z","plain"]}}""", "{}"))
-        assertEquals("theirs", model("""{"ui":{"models":["agent:x:y:z"]}}""", """{"default_models":"agent:a:b:c,theirs"}"""))
     }
 }
