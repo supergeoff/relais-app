@@ -62,6 +62,9 @@ data class Asked(val chatId: String, val messageId: String, val runIds: List<Str
 /** Another answer is in progress in this chat. */
 data object Busy : AskResult
 
+/** The chat answers with several models: see [hasSeveralModels]. */
+data object Unsupported : AskResult
+
 /** The message of the assistant as it stands. */
 data class Progress(val text: String, val state: AnswerState) {
     override fun toString() = "Progress($state)"
@@ -105,6 +108,37 @@ class WebUi(
             throw ServerError(status)
         }
     }
+
+    /**
+     * A write whose reply is lost may have arrived. [find] reads it back; when it is not there, [post] is
+     * sent once more, the same. When [find] cannot read, nothing is sent again.
+     */
+    private suspend fun <T : Any> delivered(find: suspend () -> T?, post: suspend () -> T): T {
+        val lost = try {
+            return post()
+        } catch (failure: Exception) {
+            if (!failure.isPassing()) throw failure
+            failure
+        }
+        suspend fun found(failure: Exception): T? = try {
+            find()
+        } catch (_: ServerUnreachable) {
+            throw failure
+        } catch (_: ServerError) {
+            throw failure
+        }
+        found(lost)?.let { return it }
+        return try {
+            post()
+        } catch (again: ServerUnreachable) {
+            found(again) ?: throw again
+        } catch (again: ServerError) {
+            // Refused when the first one arrived after the reading.
+            found(again) ?: throw again
+        }
+    }
+
+    private fun Exception.isPassing() = this is ServerUnreachable || (this is ServerError && status >= 500)
 
     private fun segment(id: String) = URLEncoder.encode(id, "UTF-8")
 
@@ -209,14 +243,16 @@ class WebUi(
             put("variables", JsonNull)
             put("task_id", JsonNull)
         }
-        val chatId = exchange("/api/v1/chats/new", body).field("id").word() ?: throw ServerError(200)
-        return Added(chatId, id)
+        return delivered(find = { recent().firstOrNull { id in chatMessages(chat(it.id)) }?.let { Added(it.id, id) } }) {
+            val chatId = exchange("/api/v1/chats/new", body).field("id").word() ?: throw ServerError(200)
+            Added(chatId, id)
+        }
     }
 
     private suspend fun defaultMachine(model: JsonObject?, features: JsonObject): String? {
         val meta = model?.get("info").field("meta")
         val wanted = (meta.field("machineId") ?: meta.field("terminalId")).word() ?: return null
-        if (features["enable_tool_servers"].flag() != true) return null
+        if (features["enable_tool_servers"].flag() != true || meta.field("capabilities").field("terminal").flag() == false) return null
         return wanted.takeIf { id -> list("/api/v1/machines/").any { it.string("id") == id } }
     }
 
@@ -233,7 +269,22 @@ class WebUi(
      */
     suspend fun addMessage(chatId: String, role: String, content: String, voice: JsonObject, parentId: String? = null): String {
         // Read just before: the PWA may have written meanwhile.
-        val chat = chat(chatId)
+        var chat = chat(chatId)
+        val id = newId()
+        return delivered(find = { chat = chat(chatId); id.takeIf { it in chatMessages(chat) } }) {
+            exchange("/api/v1/chats/${segment(chatId)}", insertion(chat, id, role, content, voice, parentId))
+            id
+        }
+    }
+
+    private fun insertion(
+        chat: JsonObject,
+        id: String,
+        role: String,
+        content: String,
+        voice: JsonObject,
+        parentId: String?,
+    ): JsonObject {
         val current = currentId(chat)
         val branch = branch(chat, current)
         var parent = parentId ?: current
@@ -244,8 +295,7 @@ class WebUi(
         }
         val next = if (at >= 0 && role == "assistant") branch.getOrNull(at + 1)?.takeIf { it.string("role") == "user" } else null
         val nextId = next?.string("id")
-        val id = newId()
-        val body = buildJsonObject {
+        return buildJsonObject {
             putJsonObject("chat") {
                 putJsonObject("history") {
                     put("currentId", if (current == parent) id else current)
@@ -256,30 +306,45 @@ class WebUi(
                 }
             }
         }
-        exchange("/api/v1/chats/${segment(chatId)}", body)
-        return id
     }
 
     /** Merges [voice] into what the message holds, its speech by `item_id`: the server replaces the value. */
     suspend fun saveVoice(chatId: String, messageId: String, voice: JsonObject) {
-        val message = chatMessages(chat(chatId))[messageId] as? JsonObject ?: return
-        val previous = message["meta"].field("voice").obj()
+        var message = voiced(chatId, messageId) ?: return
+        // The server keeps what was sent: a message that holds it needs nothing more.
+        val find: suspend () -> Unit? = {
+            voiced(chatId, messageId)?.let {
+                message = it
+                val kept = it["meta"].field("voice").obj()
+                Unit.takeIf { merged(kept, voice) == kept }
+            }
+        }
+        delivered(find) {
+            exchange(
+                "/api/v1/chats/${segment(chatId)}/messages/${segment(messageId)}",
+                buildJsonObject { put("voice", merged(message["meta"].field("voice").obj(), voice)) },
+            )
+            Unit
+        }
+    }
+
+    private suspend fun voiced(chatId: String, messageId: String) = chatMessages(chat(chatId))[messageId] as? JsonObject
+
+    private fun merged(previous: JsonObject, voice: JsonObject): JsonObject {
         val speech = LinkedHashMap<String?, JsonObject>()
         (previous["speech"].objects() + voice["speech"].objects()).forEach { speech[it.string("item_id")] = it }
-        val merged = JsonObject(previous + voice + ("speech" to JsonArray(speech.values.toList())))
-        exchange(
-            "/api/v1/chats/${segment(chatId)}/messages/${segment(messageId)}",
-            buildJsonObject { put("voice", merged) },
-        )
+        val values = previous + voice
+        return JsonObject(if (speech.isEmpty()) values else values + ("speech" to JsonArray(speech.values.toList())))
     }
 
     /** Asks the chat model to answer a message already in the chat, as `sendMessageSocket` does. */
     suspend fun ask(chatId: String, userMessageId: String): AskResult {
         val chat = chat(chatId)
+        if (hasSeveralModels(chat)) return Unsupported
         val question = chatMessages(chat)[userMessageId] as? JsonObject ?: throw ServerError(404)
         val thread = branch(chat, userMessageId)
-        val busy = (thread + branch(chat)).any { it.string("role") == "assistant" && it["done"].flag() != true }
-        if (busy) return Busy
+        val expected = expectedAnswers(chat)
+        if ((thread + branch(chat)).any { it.string("id") in expected }) return Busy
         val content = chat["chat"].obj()
         val entries = entries()
         val model = content["models"].items().firstNotNullOfOrNull { it.word() }
@@ -289,6 +354,16 @@ class WebUi(
         val session = sessionId
         val responseId = newId()
         val body = completion(chatId, content, thread, question, model, entries[model], responseId, session)
+        return delivered(
+            find = {
+                val after = chat(chatId)
+                Asked(chatId, responseId, after["run_ids"].items().mapNotNull { it.word() })
+                    .takeIf { responseId in chatMessages(after) }
+            },
+        ) { submit(chatId, responseId, body) }
+    }
+
+    private suspend fun submit(chatId: String, responseId: String, body: JsonObject): AskResult {
         val reply = exchange("/api/chat/completions", body).obj()
         if (reply["queued"].flag() == true) return Busy
         if (reply["error"] != null && reply["error"] != JsonNull) throw ServerError(200)
@@ -307,7 +382,8 @@ class WebUi(
         session: String,
     ): JsonObject {
         val ui = settings()
-        val features = config()["features"].obj()
+        val config = config()
+        val features = config["features"].obj()
         val user = exchange("/api/v1/auths/").obj()
         val info = entry?.get("info").obj()
         val meta = info["meta"].obj()
@@ -342,12 +418,15 @@ class WebUi(
         // Where the page asks to confirm a web search, nobody can: it stays off.
         val webSearch = features["enable_web_search_confirmation"].flag() != true && allowed("web_search") &&
             (byDefault("web_search") || (supports("web_search") && ui["webSearch"].text() == "always"))
-        val system = (chatParams["system"].text() ?: chat["system"].text())?.takeIf { it.isNotEmpty() }
+        val system = chatParams["system"].text()?.takeIf { it.isNotEmpty() }
             ?: ui["system"].text()?.takeIf { it.isNotEmpty() }
         val stop = stopTokens(chatParams["stop"] ?: accountParams["stop"])
         val machine = (chat["machine_id"] ?: chat["terminal_id"]).word()
             ?.takeIf { features["enable_tool_servers"].flag() == true && supports("terminal") }
         val files = files(chat, thread, question)
+        // With a machine, its own tools run the code. The other engine runs it in the page, and none is there.
+        val interpreter = byDefault("code_interpreter") && machine == null &&
+            config["code"].field("interpreter_engine").text() == "jupyter"
         val parentId = question["parentId"] ?: JsonNull
         val stream = info["params"].field("stream_response").flag() ?: chatParams["stream_response"].flag()
             ?: accountParams["stream_response"].flag() ?: true
@@ -376,7 +455,7 @@ class WebUi(
                 put("voice", true)
                 put("image_generation", media("image_generation", "imageModelId"))
                 put("video_generation", media("video_generation", "videoModelId"))
-                put("code_interpreter", byDefault("code_interpreter"))
+                put("code_interpreter", interpreter)
                 put("web_search", webSearch)
                 if (ui["memory"].flag() ?: (features["enable_memories"].flag() == true)) put("memory", true)
             }
@@ -421,13 +500,19 @@ class WebUi(
 
     /** The files of the chat that its thread still shows, and the documents of the question. */
     private fun files(chat: JsonObject, thread: List<JsonObject>, question: JsonObject): List<JsonElement> {
-        val shown = thread.flatMap { it["files"].objects() }.mapNotNull { it.string("id") }.toSet()
+        // As the page compares them, two files without id match each other.
+        val shown = thread.flatMap { it["files"].objects() }.map { it["id"] }.toSet()
         val documents = setOf("doc", "text", "note", "canvas", "artifact", "chat", "collection", "folder")
         val attached = question["files"].objects().filter {
             val type = it.string("type")
-            type in documents || (type == "file" && it.string("content_type")?.startsWith("image/") != true)
+            type in documents || (type == "file" && !isRasterImage(it.string("content_type")))
         }
-        return (chat["files"].objects().filter { it.string("id") in shown } + attached).distinct()
+        return (chat["files"].objects().filter { it["id"] in shown } + attached).distinct()
+    }
+
+    private fun isRasterImage(contentType: String?): Boolean {
+        val type = contentType.orEmpty().substringBefore(';').trim().lowercase()
+        return type.startsWith("image/") && type != "image/svg+xml"
     }
 
     private fun variables(user: JsonObject): JsonObject {
@@ -475,8 +560,7 @@ class WebUi(
                 last = progress
                 if (state != AnswerState.Working && state != AnswerState.Approval) return@flow
             } catch (failure: Exception) {
-                val passing = failure is ServerUnreachable || (failure is ServerError && failure.status >= 500)
-                if (!passing) throw failure
+                if (!failure.isPassing()) throw failure
                 val since = failingSince ?: clock.millis().also { failingSince = it }
                 if (clock.millis() - since >= PATIENCE) throw failure
             }
@@ -485,20 +569,27 @@ class WebUi(
     }
 
     /** Stops the answers of the chat. True once the server shows them finished, within 15 seconds. */
-    suspend fun cancel(chatId: String): Boolean = try {
-        withTimeoutOrNull(15.seconds) {
-            val targets = chatMessages(chat(chatId)).filterValues {
-                it.field("role").text() == "assistant" && it.field("done").flag() != true
-            }.keys
-            stopped += targets
-            exchange("/api/v1/chats/${segment(chatId)}/runs/cancel", JsonObject(emptyMap()))
-            while (!settled(chatId, targets)) delay(500)
-            true
-        } ?: false
-    } catch (_: ServerError) {
-        false
-    } catch (_: ServerUnreachable) {
-        false
+    suspend fun cancel(chatId: String): Boolean {
+        var added = emptySet<String>()
+        var accepted = false
+        return try {
+            withTimeoutOrNull(15.seconds) {
+                val targets = expectedAnswers(chat(chatId))
+                added = targets - stopped
+                stopped += added
+                exchange("/api/v1/chats/${segment(chatId)}/runs/cancel", JsonObject(emptyMap()))
+                accepted = true
+                while (!settled(chatId, targets)) delay(500)
+                true
+            } ?: false
+        } catch (_: ServerError) {
+            false
+        } catch (_: ServerUnreachable) {
+            false
+        } finally {
+            // A stop the server never took changes nothing.
+            if (!accepted) stopped -= added
+        }
     }
 
     private suspend fun settled(chatId: String, targets: Set<String>): Boolean = try {

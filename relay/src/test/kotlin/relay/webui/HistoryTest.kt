@@ -2,6 +2,8 @@ package relay.webui
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import relay.account.string
@@ -47,12 +49,24 @@ class HistoryTest {
     }
 
     @Test
-    fun aFinishedMessageWithAnIncompleteItemIsCancelled() {
+    fun aFinishedMessageWithAnIncompleteToolCallIsCancelled() {
+        assertEquals(AnswerState.Cancelled, state(""""done":true,"output":[${call("incomplete")},$RESULT]"""))
+    }
+
+    @Test
+    fun aTextCutByTheLengthLimitIsCompleted() {
         assertEquals(
-            AnswerState.Cancelled,
+            AnswerState.Completed,
             state(""""done":true,"output":[{"type":"message","status":"incomplete","content":[]}]"""),
         )
-        assertEquals(AnswerState.Cancelled, state(""""done":true,"output":[${call("incomplete")},$RESULT]"""))
+    }
+
+    @Test
+    fun aChatWithSeveralModelsIsKnownBeforeAnyWriting() {
+        assertTrue(hasSeveralModels(obj("""{"chat":{"models":["a","b"]}}""")))
+        assertTrue(hasSeveralModels(obj("""{"chat":{"models":["a","a"]}}""")))
+        assertFalse(hasSeveralModels(obj("""{"chat":{"models":["a",""]}}""")))
+        assertFalse(hasSeveralModels(obj("""{"chat":{}}""")))
     }
 
     @Test

@@ -33,6 +33,7 @@ import relay.account.ServerError
 import relay.account.ServerUnreachable
 import relay.account.Session
 import relay.account.Stored
+import relay.account.lost
 import relay.account.reply
 
 private fun json(text: String) = Json.parseToJsonElement(text).jsonObject
@@ -385,5 +386,231 @@ class WebUiTest {
         assertEquals(json("""{"chat":{"title":"${"W".repeat(100)}"}}"""), body("POST /api/v1/chats/c1"))
         offline = { true }
         web.title("c1", "m", "Why?")
+    }
+
+    private val completions = "POST /api/chat/completions"
+
+    private fun posts(key: String) = asked.count { it == key }
+
+    private fun open(runs: String = "[]", more: String = """"models":["m"],""") =
+        chat("q", QUESTION, runs, more)
+
+    private fun accepted(runs: String = """["r1"]""") =
+        chat("id2", """$QUESTION,"id2":{"id":"id2","parentId":"q","role":"assistant","done":false}""", runs, """"models":["m"],""")
+
+    @Test
+    fun aRequestWhoseReplyIsLostButArrivedIsNotSentAgain() = test { web ->
+        account()
+        on("GET /api/v1/chats/c1", open(), accepted())
+        replies[completions] = ArrayDeque(listOf(lost()))
+        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
+        assertEquals(1, posts(completions))
+    }
+
+    @Test
+    fun aRequestThatDidNotArriveIsSentOnceMoreWithTheSameId() = test { web ->
+        account()
+        on("GET /api/v1/chats/c1", open())
+        replies[completions] = ArrayDeque(listOf(lost(), reply("""{"run_ids":["r1"]}""")))
+        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
+        val sent = bodies.getValue(completions)
+        assertEquals(2, sent.size)
+        assertEquals(sent[0], sent[1])
+    }
+
+    @Test
+    fun aRequestLostTwiceFailsUnlessTheChatShowsIt() = test { web ->
+        account()
+        on("GET /api/v1/chats/c1", open())
+        replies[completions] = ArrayDeque(listOf(lost()))
+        assertFailsWith<ServerUnreachable> { web.ask("c1", "q") }
+        assertEquals(2, posts(completions))
+
+        // The second one is refused because the first arrived after the reading.
+        ids = 1
+        on("GET /api/v1/chats/c1", open(), open(), accepted())
+        replies[completions] = ArrayDeque(listOf(lost(), reply("{}", 409)))
+        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
+    }
+
+    @Test
+    fun aLostRequestIsNotRepeatedWhenTheChatCannotBeRead() = test { web ->
+        account()
+        replies["GET /api/v1/chats/c1"] = ArrayDeque(listOf(reply(open()), lost()))
+        replies[completions] = ArrayDeque(listOf(lost()))
+        assertFailsWith<ServerUnreachable> { web.ask("c1", "q") }
+        assertEquals(1, posts(completions))
+    }
+
+    private val added = """$QUESTION,"id1":{"id":"id1","parentId":"q","role":"user","content":"One"}"""
+
+    @Test
+    fun aLostMessageIsNeverWrittenTwice() = test { web ->
+        val key = "POST /api/v1/chats/c1"
+        on("GET /api/v1/chats/c1", chat("q", QUESTION), chat("id1", added))
+        replies[key] = ArrayDeque(listOf(lost()))
+        assertEquals("id1", web.addMessage("c1", "user", "One", json(VOICE)))
+        assertEquals(1, posts(key))
+
+        on("GET /api/v1/chats/c1", chat("q", QUESTION))
+        replies[key] = ArrayDeque(listOf(lost(), reply("{}")))
+        assertEquals("id2", web.addMessage("c1", "user", "Two", json(VOICE)))
+        val sent = bodies.getValue(key).takeLast(2)
+        assertEquals(sent[0], sent[1])
+    }
+
+    @Test
+    fun aLostNewChatIsLookedForInTheRecentOnes() = test { web ->
+        account()
+        val key = "POST /api/v1/chats/new"
+        val recent = "GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true"
+        on(recent, """[{"id":"c1","title":"Old"},{"id":"c9","title":"New Chat"}]""")
+        on("GET /api/v1/chats/c1", chat("q", QUESTION))
+        on("GET /api/v1/chats/c9", chat("id1", """"id1":{"id":"id1","role":"user"}"""))
+        replies[key] = ArrayDeque(listOf(lost()))
+        assertEquals(Added("c9", "id1"), web.create("Why?", json(VOICE), "m"))
+        assertEquals(1, posts(key))
+
+        replies[key] = ArrayDeque(listOf(lost(), reply("""{"id":"c10"}""")))
+        assertEquals(Added("c10", "id2"), web.create("Why?", json(VOICE), "m"))
+        val sent = bodies.getValue(key).takeLast(2)
+        assertEquals(sent[0], sent[1])
+    }
+
+    @Test
+    fun aLostVoiceIsSentOnceMoreOnlyWhenTheMessageDoesNotHoldIt() = test { web ->
+        val key = "POST /api/v1/chats/c1/messages/a"
+        val bare = chat("a", "$QUESTION,${answer(""""done":true""")}")
+        val voiced = chat("a", "$QUESTION,${answer(""""done":true,"meta":{"voice":$VOICE,"run_id":"r"}""")}")
+        on("GET /api/v1/chats/c1", bare, voiced)
+        replies[key] = ArrayDeque(listOf(lost()))
+        web.saveVoice("c1", "a", json(VOICE))
+        assertEquals(1, posts(key))
+
+        on("GET /api/v1/chats/c1", bare)
+        replies[key] = ArrayDeque(listOf(lost(), reply("{}")))
+        web.saveVoice("c1", "a", json(VOICE))
+        assertEquals(3, posts(key))
+    }
+
+    private val approval = """"done":false,"output":[{"type":"function_call","call_id":"t","name":"x","status":"pending"}]"""
+
+    @Test
+    fun aDeadAnswerDoesNotMakeTheChatBusyButAnApprovalDoes() = test { web ->
+        account()
+        on(completions, """{"run_ids":["r1"]}""")
+        val dead = chat("a", "$QUESTION,${answer(""""done":false,"content":"Be"""")}", more = """"models":["m"],""")
+        on("GET /api/v1/chats/c1", dead)
+        assertTrue(web.ask("c1", "q") is Asked)
+        on("GET /api/v1/chats/c1", chat("a", "$QUESTION,${answer(approval)}", more = """"models":["m"],"""))
+        assertEquals(Busy, web.ask("c1", "q"))
+    }
+
+    @Test
+    fun aStopDoesNotWaitForADeadAnswer() = test { web ->
+        val dead = """"old":{"id":"old","role":"assistant","done":false,"meta":{"run_id":"gone"}}"""
+        on("POST /api/v1/chats/c1/runs/cancel", """{"status":true}""")
+        on("GET /api/v1/chats/c1", chat("a", "$QUESTION,${answer(""""done":false""")},$dead"))
+        assertTrue(web.cancel("c1"))
+
+        val live = """"done":false,"meta":{"run_id":"r1"}"""
+        on(
+            "GET /api/v1/chats/c1",
+            chat("a", "$QUESTION,${answer(live)},$dead", """["r1"]"""),
+            chat("a", "$QUESTION,${answer(""""done":true""")},$dead"),
+        )
+        assertTrue(web.cancel("c1"))
+    }
+
+    @Test
+    fun aStopWaitsUntilNoRunIsLeft() = test { web ->
+        val finished = chat("a", "$QUESTION,${answer(""""done":true""")}", """["r1"]""")
+        on("GET /api/v1/chats/c1", finished, finished, finished, done("x"))
+        on("POST /api/v1/chats/c1/runs/cancel", """{"status":true}""")
+        assertTrue(web.cancel("c1"))
+        assertEquals(1_000, testScheduler.currentTime)
+    }
+
+    @Test
+    fun aRefusedStopDoesNotMarkTheAnswerAsStopped() = test { web ->
+        on("GET /api/v1/chats/c1", running("Be"), done("Because."))
+        assertFalse(web.cancel("c1"))
+        assertEquals(AnswerState.Completed, web.follow("c1", "a").toList().single().state)
+    }
+
+    @Test
+    fun aRefusalEndsTheFollowUpAtOnce() = test { web ->
+        replies["GET /api/v1/chats/c1"] = ArrayDeque(listOf(reply("{}", 403)))
+        assertFailsWith<ServerError> { web.follow("c1", "a").toList() }
+        assertEquals(0, testScheduler.currentTime)
+        assertEquals(1, asked.size)
+    }
+
+    @Test
+    fun aChatWithSeveralModelsIsNotAsked() = test { web ->
+        on("GET /api/v1/chats/c1", open(more = """"models":["m","n"],"""))
+        assertEquals(Unsupported, web.ask("c1", "q"))
+        assertEquals(listOf("GET /api/v1/chats/c1"), asked)
+    }
+
+    private suspend fun TestScope.sent(web: WebUi, more: String = """"models":["m"],""", question: String = QUESTION): JsonObject {
+        on("GET /api/v1/chats/c1", chat("q", question, more = more))
+        on(completions, """{"run_ids":["r1"]}""")
+        web.ask("c1", "q")
+        return body(completions)
+    }
+
+    @Test
+    fun theSystemPromptOfTheChatObjectIsNotSent() = test { web ->
+        account(ui = """{"system":"Account."}""")
+        val messages = sent(web, """"models":["m"],"system":"Old.",""").getValue("messages")
+        assertEquals("""[{"role":"system","content":"Account."}]""", messages.toString())
+    }
+
+    private val interpreter = """{"id":"m","info":{"meta":{"defaultFeatureIds":["code_interpreter"]}}}"""
+    private val admin = """{"name":"Ann","role":"admin"}"""
+
+    private fun interpreted(web: JsonObject) = web.getValue("features").jsonObject.getValue("code_interpreter").toString()
+
+    @Test
+    fun theInterpreterRunsOnlyOnTheServerSideWithoutMachine() = test { web ->
+        val features = """{"enable_code_interpreter":true,"enable_tool_servers":true}"""
+        account(model = interpreter, features = features, user = admin, config = ""","code":{"interpreter_engine":"jupyter"}""")
+        assertEquals("true", interpreted(sent(web)))
+        assertEquals("false", interpreted(sent(web, """"models":["m"],"machine_id":"box",""")))
+        on("GET /api/config", """{"features":$features,"code":{"interpreter_engine":"pyodide"}}""")
+        assertEquals("false", interpreted(sent(web)))
+    }
+
+    @Test
+    fun theMachineIsLeftOutWithoutToolServersOrTerminal() = test { web ->
+        val more = """"models":["m"],"machine_id":"box","""
+        account()
+        assertEquals("null", sent(web, more)["machine_id"].toString())
+        account(model = """{"id":"m","info":{"meta":{"capabilities":{"terminal":false}}}}""", features = """{"enable_tool_servers":true}""")
+        assertEquals("null", sent(web, more)["machine_id"].toString())
+    }
+
+    @Test
+    fun aModelWithoutTerminalGetsNoMachineAtCreation() = test { web ->
+        account(
+            model = """{"id":"m","info":{"meta":{"machineId":"box","capabilities":{"terminal":false}}}}""",
+            features = """{"enable_tool_servers":true}""",
+        )
+        on("GET /api/v1/machines/", """[{"id":"box"}]""")
+        on("POST /api/v1/chats/new", """{"id":"c9"}""")
+        web.create("Why?", json(VOICE), "m")
+        assertEquals("null", body("POST /api/v1/chats/new").getValue("chat").jsonObject["machine_id"].toString())
+    }
+
+    @Test
+    fun attachmentsWithoutIdAndSvgImagesAreKeptAsThePageDoes() = test { web ->
+        account()
+        val page = """{"type":"web","name":"page"}"""
+        val svg = """{"type":"file","id":"s","content_type":"image/svg+xml; charset=utf-8"}"""
+        val png = """{"type":"file","id":"p","content_type":"image/png"}"""
+        val question = """"q":{"id":"q","role":"user","content":"Why?","files":[$page,$svg,$png]}"""
+        val files = sent(web, """"models":["m"],"files":[{"type":"collection","name":"c"}],""", question).getValue("files")
+        assertEquals(json("""{"f":[{"type":"collection","name":"c"},$svg]}""").getValue("f"), files)
     }
 }
