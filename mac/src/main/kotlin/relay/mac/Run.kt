@@ -38,6 +38,8 @@ internal class Relay(
     val stop: CompletableDeferred<Unit>,
     val line: () -> AudioLine?,
     val output: () -> Boolean = { true },
+    /** Monotonic milliseconds, for the delays of the phone. */
+    val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
 )
 
 /** Runs until [Relay.stop], then closes the link, the call and the sound. */
@@ -107,7 +109,7 @@ internal suspend fun relay(
             clock,
             ZoneId.systemDefault(),
             PHONE_NAME,
-            { System.nanoTime() / 1_000_000 },
+            relay.ticks,
             settings.idleSeconds.seconds,
             { accessEnds },
         )

@@ -68,6 +68,14 @@ class FakeWebUi : Dispatcher() {
         chats.values.first { id in it.messages }.runs += "resumed"
     }
 
+    /** Finishes with the whole output of the chat model: its tool calls and its text. */
+    fun answer(id: String, text: String, output: String) {
+        change(id, "done" to "true", "content" to JsonPrimitive(text).toString(), "output" to output)
+        settle(id)
+    }
+
+    fun titles() = chats.mapValues { it.value.title }
+
     /** The work disappears without finishing. */
     fun stall(id: String) = settle(id)
 
@@ -84,6 +92,13 @@ class FakeWebUi : Dispatcher() {
             path == "/api/v1/auths/" -> reply("""{"name":"Ann","role":"user"}""")
             path == "/api/v1/system_model/title/completions" ->
                 reply("""{"choices":[{"message":{"content":"{\"title\":\"Sky\"}"}}]}""")
+            path == "/api/v1/chats/" -> reply(
+                JsonArray(
+                    chats.entries.sortedBy { it.key }.map { (id, chat) ->
+                        parse("""{"id":"$id","title":${JsonPrimitive(chat.title)},"updated_at":1700000000}""")
+                    },
+                ).toString(),
+            )
             path == "/api/v1/chats/new" -> {
                 val id = "chat${chats.size + 1}"
                 val chat = Chat("New Chat").also { chats[id] = it }
