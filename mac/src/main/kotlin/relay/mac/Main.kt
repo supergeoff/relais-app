@@ -6,6 +6,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.CoroutineScope
@@ -19,6 +20,7 @@ import relay.account.Session
 import relay.account.SessionExpired
 import relay.account.SignIn
 import relay.account.SignInFailed
+import relay.account.revoke
 import relay.call.Auth
 import relay.call.Call
 import relay.call.SocketBridge
@@ -36,15 +38,19 @@ private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connex
 
 fun main(args: Array<String>) {
     val directory = Path.of(System.getProperty("user.home"), "Library", "Application Support", "badge-relais")
-    val status = command(args.toList(), directory, ::println) { url ->
-        // The address is an argument of its own: no shell reads it.
-        runCatching { ProcessBuilder("open", url).start() }
-    }
+    // The address is an argument of its own: no shell reads it.
+    val status = command(args.toList(), directory, ::println) { url -> succeeds(listOf("open", url)) }
     exitProcess(status)
 }
 
+/** True when the program ends with status 0 within [seconds]. */
+internal fun succeeds(program: List<String>, seconds: Long = 5): Boolean = runCatching {
+    val process = ProcessBuilder(program).start()
+    process.waitFor(seconds, TimeUnit.SECONDS) && process.exitValue() == 0
+}.getOrDefault(false)
+
 /** Runs one command and returns the exit status. [directory] holds the session and the lock. */
-internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, open: (String) -> Unit): Int {
+internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, open: (String) -> Boolean): Int {
     val known = when (args.firstOrNull()) {
         "connexion" -> args.size == 2
         "etat", "deconnexion" -> args.size == 1
@@ -81,10 +87,14 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
             runBlocking {
                 when (args[0]) {
                     "connexion" -> {
+                        val previous = store.load()
                         SignIn(http, clock).begin(args[1], "Relais du badge").use { attempt ->
-                            out("Approuvez la connexion dans le navigateur. Si rien ne s'ouvre, allez à :\n${attempt.url}")
-                            open(attempt.url)
-                            store.save(attempt.await())
+                            out("Approuvez la connexion dans le navigateur.")
+                            if (!open(attempt.url)) out("Le navigateur ne s'est pas ouvert. Allez à :\n${attempt.url}")
+                            attempt.await(store::save)
+                        }
+                        if (previous != null && !revoke(previous, http, clock)) {
+                            out("Le serveur n'a pas confirmé la révocation de l'ancienne session.")
                         }
                         out("Connecté au compte ${session.accountName()}.")
                         0
@@ -92,12 +102,15 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                     "etat" -> {
                         if (store.load() == null) return@runBlocking fail(HOW_TO_SIGN_IN)
                         val name = session.accountName()
-                        val expiry = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss")
-                            .withZone(ZoneId.systemDefault())
-                            .format(Instant.ofEpochSecond(store.load()!!.expiresAt))
+                        val stored = store.load()!!
+                        val dates = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss").withZone(ZoneId.systemDefault())
+                        fun date(seconds: Long) = dates.format(Instant.ofEpochSecond(seconds))
                         val version = session.serverVersion()
                         out("Compte : $name")
-                        out("Accès valable jusqu'au $expiry, puis renouvelé automatiquement.")
+                        out(
+                            stored.refreshExpiresAt?.let { "Session valable jusqu'au ${date(it)}." }
+                                ?: "Accès valable jusqu'au ${date(stored.expiresAt)}, puis renouvelé automatiquement.",
+                        )
                         out("Serveur : Open WebUI $version")
                         if (isNewer(version)) {
                             out("Attention : ce serveur est plus récent que $SUPPORTED_VERSION, la version prise en charge.")
@@ -143,6 +156,7 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                 SignInFailed.Reason.BAD_ADDRESS -> "Adresse refusée : elle doit être en HTTPS (HTTP seulement pour 127.0.0.1)."
                 SignInFailed.Reason.REFUSED -> "La connexion a été refusée. Recommencez avec la commande connexion."
                 SignInFailed.Reason.TIMED_OUT -> "Aucune approbation reçue en 10 minutes. Recommencez."
+                SignInFailed.Reason.NOT_SAVED -> "La session n'a pas pu être enregistrée sur ce Mac. Recommencez."
             },
         )
     } catch (_: SessionExpired) {

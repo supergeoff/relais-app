@@ -71,6 +71,7 @@ class SessionTest {
         assertEquals("refresh-2", store.value!!.refreshToken)
         assertEquals(now + 900, store.value!!.expiresAt)
         assertNull(store.value!!.pendingRequestId)
+        assertEquals(9_999_999, store.value!!.refreshExpiresAt)
         listOf("Origin", "Referer", "Cookie", "Sec-Fetch-Site", "Sec-Fetch-Mode").forEach {
             assertNull(request.headers[it], it)
         }
@@ -164,6 +165,10 @@ class SessionTest {
     fun aStoredSessionSurvivesJson() {
         val value = store.value!!.copy(pendingRequestId = "id")
         assertEquals(value, Stored.fromJson(value.toJson()))
+        val ending = value.copy(refreshExpiresAt = 9_999_999)
+        assertEquals(ending, Stored.fromJson(ending.toJson()))
+        // A file written before the field existed.
+        assertNull(Stored.fromJson(value.toJson())!!.refreshExpiresAt)
     }
 
     @Test
@@ -189,6 +194,21 @@ class SessionTest {
         val request = server.takeRequest()
         assertEquals("DELETE", request.method)
         assertEquals("/webui/api/v1/auths/sessions/$SESSION_ID", request.url.encodedPath)
+        assertNull(store.value)
+    }
+
+    @Test
+    fun a401OnTheAccountMeansTheSessionExpired() {
+        store.value = store.value!!.copy(expiresAt = now + 600)
+        server.enqueue(reply("{}", 401))
+        assertFailsWith<SessionExpired> { runBlocking { session.accountName() } }
+    }
+
+    @Test
+    fun a401OnSignOutMeansTheSessionWasAlreadyClosed() {
+        store.value = store.value!!.copy(expiresAt = now + 600)
+        server.enqueue(reply("{}", 401))
+        assertTrue(runBlocking { session.signOut() })
         assertNull(store.value)
     }
 

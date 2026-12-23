@@ -1,6 +1,7 @@
 package relay.account
 
 import java.io.Closeable
+import java.io.FilterInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -23,11 +24,24 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 
 class SignInFailed(val reason: Reason) : Exception(reason.name) {
-    enum class Reason { BAD_ADDRESS, REFUSED, TIMED_OUT }
+    enum class Reason { BAD_ADDRESS, REFUSED, TIMED_OUT, NOT_SAVED }
 }
 
 private const val LIFETIME_SECONDS = 600L
 private const val MAX_LINE = 8192
+private const val REQUEST_NANOS = 2_000_000_000L
+
+/** Bounds the whole request: a timeout per read would let a client hold the wait one byte at a time. */
+private class DeadlineInput(private val client: Socket) : FilterInputStream(client.getInputStream()) {
+    private val end = System.nanoTime() + REQUEST_NANOS
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val left = (end - System.nanoTime()) / 1_000_000
+        if (left <= 0) throw SocketTimeoutException()
+        client.soTimeout = left.toInt()
+        return super.read(buffer, offset, length)
+    }
+}
 
 /** Signs in with Open WebUI's approval page: a PKCE request, then a callback on this device. */
 class SignIn(http: OkHttpClient, private val clock: Clock, private val random: SecureRandom = SecureRandom()) {
@@ -92,8 +106,11 @@ class Attempt internal constructor(
     val url = "$server/auth/sessions/$sessionId"
     private val deadline: Instant = clock.instant().plusSeconds(LIFETIME_SECONDS)
 
-    /** Waits for the approval, at most as long as the server keeps the request. The caller saves the result. */
-    suspend fun await(): Stored = withContext(Dispatchers.IO) {
+    /**
+     * Waits for the approval, at most as long as the server keeps the request. [save] runs before the
+     * browser is told that it succeeded; when it fails, the new session is revoked.
+     */
+    suspend fun await(save: (Stored) -> Unit): Stored = withContext(Dispatchers.IO) {
         use {
             // Short accepts, so that the clock and a cancellation are checked.
             socket.soTimeout = 200
@@ -106,7 +123,7 @@ class Attempt internal constructor(
                 } catch (_: SocketTimeoutException) {
                     continue
                 }
-                result = client.use { answer(it) }
+                result = client.use { answer(it, save) }
             }
             result
         }
@@ -115,9 +132,8 @@ class Attempt internal constructor(
     override fun close() = socket.close()
 
     /** Null when the request is not the callback: the wait goes on. */
-    private fun answer(client: Socket): Stored? {
+    private suspend fun answer(client: Socket, save: (Stored) -> Unit): Stored? {
         val query = try {
-            client.soTimeout = 2000
             callback(client)
         } catch (_: IOException) {
             return null
@@ -130,6 +146,12 @@ class Attempt internal constructor(
         try {
             val code = query.queryParameter("code") ?: throw SignInFailed(SignInFailed.Reason.REFUSED)
             val stored = exchange(code)
+            try {
+                save(stored)
+            } catch (_: Exception) {
+                revoke(stored, http, clock)
+                throw SignInFailed(SignInFailed.Reason.NOT_SAVED)
+            }
             respond(client, "200 OK", "Connexion réussie. Vous pouvez fermer cet onglet et revenir au Terminal.")
             return stored
         } catch (failure: Exception) {
@@ -140,7 +162,7 @@ class Attempt internal constructor(
 
     /** The parameters of a `GET /callback` that carries our state. */
     private fun callback(client: Socket): HttpUrl? {
-        val input = client.getInputStream().buffered()
+        val input = DeadlineInput(client).buffered()
         fun line(): String {
             val line = StringBuilder()
             while (line.length < MAX_LINE) {

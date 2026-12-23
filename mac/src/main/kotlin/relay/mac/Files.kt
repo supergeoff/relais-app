@@ -8,6 +8,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.PosixFilePermissions
 import relay.account.SessionStore
@@ -25,18 +27,23 @@ private fun prepare(directory: Path) {
 class FileStore(private val directory: Path) : SessionStore {
     private val file = directory.resolve("session.json")
 
+    // A fixed name: what a stop leaves behind, with its tokens, is found and removed.
+    private val temporary = directory.resolve("session.tmp")
+
     override fun load(): Stored? = if (Files.exists(file)) Stored.fromJson(Files.readString(file)) else null
 
     override fun save(value: Stored) {
         prepare(directory)
-        val temporary = Files.createTempFile(directory, "session", ".tmp", OWNER_FILE)
+        Files.deleteIfExists(temporary)
         try {
-            FileChannel.open(temporary, WRITE).use {
+            FileChannel.open(temporary, setOf(CREATE_NEW, WRITE), OWNER_FILE).use {
                 val bytes = ByteBuffer.wrap(value.toJson().toByteArray())
                 while (bytes.hasRemaining()) it.write(bytes)
                 it.force(true)
             }
             Files.move(temporary, file, ATOMIC_MOVE)
+            // The rename itself lasts only once the directory is on the disk.
+            FileChannel.open(directory, READ).use { it.force(true) }
         } finally {
             Files.deleteIfExists(temporary)
         }
@@ -44,12 +51,14 @@ class FileStore(private val directory: Path) : SessionStore {
 
     override fun clear() {
         Files.deleteIfExists(file)
+        Files.deleteIfExists(temporary)
     }
 }
 
 /**
  * Null when another relay holds the session. The system releases the lock when the process ends,
- * so the file stays and is never stale.
+ * so the file stays and is never stale. Closing a second channel on it in the same process releases
+ * the system lock: take it only once per process.
  */
 fun lock(directory: Path): Closeable? {
     prepare(directory)

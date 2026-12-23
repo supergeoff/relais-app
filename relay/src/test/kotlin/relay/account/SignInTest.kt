@@ -1,5 +1,8 @@
 package relay.account
 
+import java.io.IOException
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.Base64
 import kotlin.test.AfterTest
@@ -56,7 +59,7 @@ class SignInTest {
 
         server.enqueue(credentials("access-1", "refresh-1", 1_000_900))
         runBlocking {
-            val result = async(Dispatchers.Default) { attempt.await() }
+            val result = async(Dispatchers.Default) { attempt.await {} }
             assertEquals(400, browse(redirect.replace("/callback", "/favicon.ico")).first)
             assertEquals(400, browse("$redirect?code=stolen&state=wrong").first)
             val (status, page) = browse("$redirect?code=the-code&state=$state")
@@ -86,7 +89,7 @@ class SignInTest {
         val attempt = begin()
         val asked = server.takeRequest()
         return runBlocking {
-            val result = async(Dispatchers.Default) { runCatching { attempt.await() } }
+            val result = async(Dispatchers.Default) { runCatching { attempt.await {} } }
             browse("${asked.field("redirect_uri")}?$callback&state=${asked.field("state")}")
             result.await().exceptionOrNull() as SignInFailed
         }
@@ -104,7 +107,7 @@ class SignInTest {
         val asked = server.takeRequest()
         server.enqueue(reply("secret-body", 401))
         val failure = runBlocking {
-            val result = async(Dispatchers.Default) { runCatching { attempt.await() } }
+            val result = async(Dispatchers.Default) { runCatching { attempt.await {} } }
             browse("${asked.field("redirect_uri")}?code=c&state=${asked.field("state")}")
             result.await().exceptionOrNull()!!
         }
@@ -116,8 +119,52 @@ class SignInTest {
     fun theCallbackIsAwaitedTenMinutesAtMost() {
         val attempt = begin()
         clock.now = clock.now.plusSeconds(601)
-        val failure = assertFailsWith<SignInFailed> { runBlocking { attempt.await() } }
+        val failure = assertFailsWith<SignInFailed> { runBlocking { attempt.await {} } }
         assertEquals(SignInFailed.Reason.TIMED_OUT, failure.reason)
+    }
+
+    @Test
+    fun aClientThatTricklesItsRequestIsDroppedAfterTwoSeconds() {
+        val attempt = begin()
+        val port = server.takeRequest().field("redirect_uri").toHttpUrl().port
+        runBlocking {
+            val result = async(Dispatchers.Default) { runCatching { attempt.await {} } }
+            Socket("127.0.0.1", port).use { slow ->
+                slow.soTimeout = 250
+                val started = System.nanoTime()
+                var closed = false
+                while (!closed && System.nanoTime() - started < 6_000_000_000) {
+                    closed = try {
+                        slow.getOutputStream().write('G'.code)
+                        slow.getInputStream().read() < 0
+                    } catch (_: SocketTimeoutException) {
+                        false
+                    } catch (_: IOException) {
+                        true
+                    }
+                }
+                assertTrue(closed, "still open after 6 seconds")
+                assertTrue(System.nanoTime() - started < 4_000_000_000)
+            }
+            clock.now = clock.now.plusSeconds(601)
+            result.await()
+        }
+    }
+
+    @Test
+    fun theWaitGoesOnBeforeTenMinutesAndThenStops() {
+        val attempt = begin()
+        val redirect = server.takeRequest().field("redirect_uri")
+        runBlocking {
+            val result = async(Dispatchers.Default) { runCatching { attempt.await {} } }
+            clock.now = clock.now.plusSeconds(599)
+            // Two answers: the clock is read again between them.
+            repeat(2) { assertEquals(400, browse("$redirect?state=wrong").first) }
+            assertTrue(result.isActive)
+            clock.now = clock.now.plusSeconds(1)
+            val failure = result.await().exceptionOrNull() as SignInFailed
+            assertEquals(SignInFailed.Reason.TIMED_OUT, failure.reason)
+        }
     }
 
     @Test

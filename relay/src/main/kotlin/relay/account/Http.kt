@@ -62,5 +62,6 @@ internal fun Pair<Int, String>.credentials(server: String): Stored {
         accessToken = reply.string("token") ?: missing(),
         expiresAt = reply.long("expires_at") ?: missing(),
         refreshToken = reply.string("refresh_token") ?: missing(),
+        refreshExpiresAt = reply.long("refresh_expires_at"),
     )
 }

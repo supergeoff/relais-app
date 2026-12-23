@@ -25,6 +25,8 @@ data class Stored(
     val refreshToken: String,
     /** Set while a refresh has no known reply: it must be replayed with the same identifier. */
     val pendingRequestId: String? = null,
+    /** When the session itself ends, in epoch seconds, if the server says it. */
+    val refreshExpiresAt: Long? = null,
 ) {
     override fun toString() = "Stored(expiresAt=$expiresAt, pending=${pendingRequestId != null}, secrets hidden)"
 
@@ -35,6 +37,7 @@ data class Stored(
         put("expires_at", expiresAt)
         put("refresh_token", refreshToken)
         pendingRequestId?.let { put("pending_request_id", it) }
+        refreshExpiresAt?.let { put("refresh_expires_at", it) }
     }.toString()
 
     companion object {
@@ -48,6 +51,7 @@ data class Stored(
                 json.long("expires_at")!!,
                 json.string("refresh_token")!!,
                 json.string("pending_request_id"),
+                json.long("refresh_expires_at"),
             )
         }.getOrNull()
     }
@@ -58,6 +62,24 @@ interface SessionStore {
     fun load(): Stored?
     fun save(value: Stored)
     fun clear()
+}
+
+/**
+ * Revokes a session that no store keeps any more, or never did. A renewal it needs first stays in memory.
+ * False when the server did not confirm.
+ */
+suspend fun revoke(session: Stored, http: OkHttpClient, clock: Clock): Boolean {
+    val memory = object : SessionStore {
+        var value: Stored? = session
+        override fun load() = value
+        override fun save(value: Stored) {
+            this.value = value
+        }
+        override fun clear() {
+            value = null
+        }
+    }
+    return Session(memory, http, clock).signOut()
 }
 
 /** There is no session, or the server no longer accepts it. */
@@ -101,9 +123,11 @@ class Session(private val store: SessionStore, http: OkHttpClient, private val c
         return reply.credentials(stored.server).also(store::save)
     }
 
-    suspend fun accountName(): String = authorized { server, request ->
-        request.url("$server/api/v1/auths/")
-    }.json().string("name") ?: throw ServerError(200)
+    suspend fun accountName(): String {
+        val reply = authorized { server, request -> request.url("$server/api/v1/auths/") }
+        if (reply.first == 401) throw SessionExpired()
+        return reply.json().string("name") ?: throw ServerError(200)
+    }
 
     suspend fun serverVersion(): String {
         val server = store.load()?.server ?: throw SessionExpired()
@@ -116,7 +140,8 @@ class Session(private val store: SessionStore, http: OkHttpClient, private val c
     suspend fun signOut(): Boolean = try {
         val id = store.load()?.sessionId ?: throw SessionExpired()
         val status = authorized { server, request -> request.url("$server/api/v1/auths/sessions/$id").delete() }.first
-        status == 200 || status == 404
+        // 401: the server already closed it.
+        status == 200 || status == 401 || status == 404
     } catch (_: SessionExpired) {
         true
     } catch (_: ServerError) {
