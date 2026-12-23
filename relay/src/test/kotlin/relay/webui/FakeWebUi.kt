@@ -27,6 +27,7 @@ class FakeWebUi : Dispatcher() {
     /** The questions submitted to the chat model. */
     val asked = mutableListOf<String>()
     var cancels = 0
+    var models = """["m"]"""
     var cancelWorks = true
 
     fun messages(chat: String = "chat1") = chats.getValue(chat).messages.values.toList()
@@ -59,6 +60,12 @@ class FakeWebUi : Dispatcher() {
     fun tool(id: String, status: String) {
         change(id, "output" to """[{"type":"function_call","call_id":"t","name":"x","status":"$status"}]""")
         if (status == "pending") settle(id)
+    }
+
+    /** The tool runs again after the approval. */
+    fun resume(id: String) {
+        tool(id, "completed")
+        chats.values.first { id in it.messages }.runs += "resumed"
     }
 
     /** The work disappears without finishing. */
@@ -112,7 +119,7 @@ class FakeWebUi : Dispatcher() {
                 val runs = JsonArray(chat.runs.map { JsonPrimitive(it) })
                 reply(
                     """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"run_ids":$runs,
-                    "chat":{"models":["m"],"history":$history}}""",
+                    "chat":{"models":$models,"history":$history}}""",
                 )
             }
         }

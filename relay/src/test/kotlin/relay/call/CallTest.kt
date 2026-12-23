@@ -686,6 +686,106 @@ class CallTest {
         rig.clean()
     }
 
+    private fun Rig.lost() = events.filterIsInstance<CallEvent.Closed>().map { (it.cause as BridgeFailed).loss }
+
+    @Test
+    fun theOpeningTakes25SecondsAtMost() = runTest {
+        val rig = Rig(this)
+        rig.gate = CompletableDeferred()
+        rig.start()
+        rig.pass(24_900)
+        assertTrue(rig.lost().isEmpty())
+        rig.pass(100)
+        assertEquals(listOf(Loss.TIMEOUT), rig.lost())
+        assertTrue(rig.bridges.single().closed)
+    }
+
+    @Test
+    fun theRetriesShareTheSame25Seconds() = runTest {
+        val rig = Rig(this, BridgeFailed(), BridgeFailed())
+        rig.start()
+        rig.pass(2_000)
+        rig.gate = CompletableDeferred()
+        rig.pass(22_900)
+        assertTrue(rig.lost().isEmpty())
+        rig.pass(100)
+        assertEquals(3, rig.bridges.size)
+        assertEquals(1, rig.lost().size)
+        assertTrue(rig.bridges.all { it.closed })
+    }
+
+    @Test
+    fun aSilentServerIsANetworkLossAndALateTranscriptionATimeout() = runTest {
+        val silent = Rig(this)
+        silent.start()
+        silent.server.answersPings = false
+        silent.pass(46_000)
+        assertEquals(listOf(Loss.NETWORK), silent.lost())
+        val slow = Rig(this)
+        slow.start()
+        slow.server.started("a")
+        slow.end()
+        slow.pass(15_000)
+        assertEquals(listOf(Loss.TIMEOUT), slow.lost())
+    }
+
+    @Test
+    fun aFatalErrorIsARefusalAndABrokenEventAProtocolLoss() = runTest {
+        val refused = Rig(this)
+        refused.start()
+        refused.server.emit(event("bridge.error"))
+        runCurrent()
+        assertEquals(listOf(Loss.REFUSED), refused.lost())
+        val broken = Rig(this)
+        broken.start()
+        broken.server.emit(event("input_audio_buffer.speech_started"))
+        runCurrent()
+        assertEquals(listOf(Loss.PROTOCOL), broken.lost())
+    }
+
+    @Test
+    fun discardBehindASentTakeForgetsOnlyTheNewOne() = runTest {
+        val rig = Rig(this)
+        rig.start()
+        rig.server.started("a")
+        rig.server.stopped("a")
+        val first = rig.end()
+        rig.call.startTake()
+        rig.say(2)
+        assertFalse(rig.call.discard())
+        assertFalse(rig.bridges.single().closed)
+        rig.server.transcribed("a", "first")
+        rig.pass(1_000)
+        assertEquals("first", assertIs<Take.Understood>(first.await()).text)
+        assertEquals(0, rig.server.bytesOf(2))
+    }
+
+    @Test
+    fun discardOfASentTakeThatWaitsBehindAnotherForgetsItToo() = runTest {
+        val rig = Rig(this)
+        rig.start()
+        rig.server.started("a")
+        rig.server.stopped("a")
+        val first = rig.end()
+        rig.call.startTake()
+        rig.say(2)
+        val second = rig.end()
+        assertFalse(rig.call.discard())
+        assertEquals(Take.Unavailable, second.await())
+        rig.server.transcribed("a", "first")
+        rig.pass(1_000)
+        assertIs<Take.Understood>(first.await())
+        assertEquals(0, rig.server.bytesOf(2))
+    }
+
+    @Test
+    fun discardWithoutAnEarlierTakeClosesTheCall() = runTest {
+        val rig = Rig(this)
+        rig.start()
+        assertTrue(rig.call.discard())
+        assertTrue(rig.bridges.single().closed)
+    }
+
     @Test
     fun aRefusalThatWillNotChangeIsNotTriedAgain() = runTest {
         for (refusal in listOf(Refusal.DISABLED, Refusal.NOT_ALLOWED, Refusal.MODEL, Refusal.SETUP)) {

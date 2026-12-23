@@ -1,5 +1,7 @@
 package relay.call
 
+import java.io.IOException
+import java.net.ProtocolException
 import java.util.Base64
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -96,8 +98,15 @@ sealed class Command(private val type: String) {
 /** Why the server refused a call. Its own words are not kept. */
 enum class Refusal { DISABLED, NOT_ALLOWED, MODEL, SETUP, REQUEST_REFUSED, EXPIRED, PROVIDER_LOST, OTHER }
 
+/** How a call was lost. */
+enum class Loss { NETWORK, TIMEOUT, PROTOCOL, REFUSED }
+
 /** The connection was refused or lost. [code] is the HTTP status before the upgrade, the close code after it. */
-class BridgeFailed(val code: Int? = null, val refusal: Refusal? = null) :
+class BridgeFailed(
+    val code: Int? = null,
+    val refusal: Refusal? = null,
+    val loss: Loss = if (refusal != null) Loss.REFUSED else Loss.NETWORK,
+) :
     Exception(listOfNotNull("bridge failed", code, refusal).joinToString(" "))
 
 /** One connection to the server's voice. It is opened once. */
@@ -154,14 +163,14 @@ class SocketBridge(http: OkHttpClient) : Bridge {
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val event = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
-                ?: return fail(BridgeFailed())
+                ?: return fail(BridgeFailed(loss = Loss.PROTOCOL))
             if (ready.isCompleted) {
                 incoming.trySend(event)
                 return
             }
             when (event.string("type")) {
                 "bridge.ready" -> {
-                    if (event.long("sample_rate") != 24_000L) return fail(BridgeFailed())
+                    if (event.long("sample_rate") != 24_000L) return fail(BridgeFailed(loss = Loss.PROTOCOL))
                     ready.complete(Ready(event.string("model").orEmpty(), event.string("voice").orEmpty()))
                 }
                 "bridge.error" -> fail(refused(event.string("message").orEmpty()))
@@ -174,7 +183,13 @@ class SocketBridge(http: OkHttpClient) : Bridge {
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            fail(BridgeFailed(response?.code?.takeIf { it != 101 }))
+            val status = response?.code?.takeIf { it != 101 }
+            val loss = when {
+                status != null -> Loss.REFUSED
+                t is ProtocolException || t !is IOException -> Loss.PROTOCOL
+                else -> Loss.NETWORK
+            }
+            fail(BridgeFailed(status, loss = loss))
         }
 
         private fun fail(failure: Exception) {

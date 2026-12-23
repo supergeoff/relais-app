@@ -80,7 +80,8 @@ private const val NO_SPEECH = 1_500L
 private const val TRANSCRIPTION = 15_000L
 private const val PING = 10_000L
 private const val PONG = 45_000L
-private const val OPENING = 45_000L
+/** For the whole opening, retries included. */
+private const val OPENING = 25_000L
 private val RETRIES = listOf(2_000L, 4_000L)
 /** Refusals that another try would only get again. */
 private val LASTING = setOf(Refusal.DISABLED, Refusal.NOT_ALLOWED, Refusal.MODEL, Refusal.SETUP)
@@ -167,6 +168,11 @@ class Call(
     }
 
     private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
+
+    /** How many [CallEvent.Closed] were emitted. */
+    @Volatile internal var closings = 0
+        private set
+
     private val out = Channel<CallEvent>(Channel.UNLIMITED)
     val events: Flow<CallEvent> = out.receiveAsFlow()
 
@@ -191,10 +197,22 @@ class Call(
         inbox.trySend(action)
     }
 
-    fun startTake() = act {
-        take?.takeIf { !it.ended }?.result?.complete(Take.Unavailable)
-        take = OpenTake()
-        if (connection == null) connect()
+    /**
+     * Gives [closings] as it is when the take starts: a [CallEvent.Closed] numbered up to it is about an
+     * earlier call.
+     */
+    fun startTake(): Deferred<Int> {
+        val before = CompletableDeferred<Int>()
+        act {
+            try {
+                take?.takeIf { !it.ended }?.result?.complete(Take.Unavailable)
+                take = OpenTake()
+                if (connection == null) connect()
+            } finally {
+                before.complete(closings)
+            }
+        }
+        return before
     }
 
     fun audio(pcm16k: ByteArray) {
@@ -260,11 +278,20 @@ class Call(
         return accepted.await()
     }
 
+    /** Whether the call under way heard this item: a response can only be asked for then. */
+    suspend fun knows(itemId: String): Boolean {
+        val known = CompletableDeferred<Boolean>()
+        act { known.complete(connection?.heard?.contains(itemId) == true) }
+        return known.await()
+    }
+
     /** Answers [CallEvent.FunctionRequested]. [status] is `completed`, `failed`, `cancelled` or `deferred`. */
     fun result(callId: String, status: String, answer: String, speak: Boolean = true) = act {
         val open = connection ?: return@act
         if (!open.functions.remove(callId)) return@act
         open.bridge?.send(Command.Result(callId, status, answer.take(100_000)))
+        // What announced the work under way is out of date.
+        open.queue.removeAll { it is Command.Status }
         if (speak) open.queue.add(Command.RespondResult(callId))
         flush()
     }
@@ -278,7 +305,9 @@ class Call(
     /** The sound was cut after [playedSamples] of this response: nothing is cancelled. */
     fun mute(responseId: String?, playedSamples: Long) = act {
         val open = connection ?: return@act
-        open.muted = responseId?.let { Muted(it, playedSamples, clock.millis()) }
+        // A second mute of the same response heard nothing more.
+        val heard = open.muted?.takeIf { it.responseId == responseId }?.samples ?: playedSamples
+        open.muted = responseId?.let { Muted(it, heard, clock.millis()) }
     }
 
     /**
@@ -288,7 +317,9 @@ class Call(
     fun interrupt() = act {
         val open = connection ?: return@act
         val bridge = open.bridge ?: return@act
-        open.queue.removeAll { it is Command.Status || it is Command.AnimationRespond }
+        open.queue.removeAll {
+            it is Command.Status || it is Command.AnimationRespond || it is Command.RespondResult
+        }
         if (open.requested) open.cancelNext = true
         open.current?.takeIf { !it.done && !it.interrupted }?.let { cancel(bridge, it) }
         open.responses.values.forEach { it.idle = true }
@@ -322,13 +353,29 @@ class Call(
         flush()
     }
 
-    /** A newer delegation replaces the results that still wait to be spoken. */
-    fun dropUnspokenResults() = act {
-        connection?.queue?.removeAll { it is Command.RespondResult }
+    /**
+     * Throws the take away. While an earlier one, already sent, awaits its result, the voice of the new
+     * one has not left: it is only forgotten, and the call stays. Else the call closes with it, since
+     * the server has heard it, and the next call is new. True when the call was closed.
+     */
+    suspend fun discard(): Boolean {
+        val closes = CompletableDeferred<Boolean>()
+        act {
+            val dropped = take
+            val head = head()
+            if (dropped == null || head == null || head === dropped || dropped.result.isCompleted) {
+                closes.complete(true)
+            } else {
+                ending.remove(dropped)
+                dropped.result.complete(Take.Unavailable)
+                take = null
+                closes.complete(false)
+            }
+        }
+        if (!closes.await()) return false
+        close()
+        return true
     }
-
-    /** Throws the take away with its call: nothing of it can be written, and the next call is new. */
-    suspend fun discard() = close()
 
     suspend fun close() {
         val closed = CompletableDeferred<Unit>()
@@ -348,26 +395,30 @@ class Call(
         val opening = Connection()
         connection = opening
         opening.jobs += scope.launch {
-            var failure: Throwable = BridgeFailed()
-            for (attempt in 0..RETRIES.size) {
-                if (attempt > 0) delay(RETRIES[attempt - 1])
-                val bridge = bridges()
-                var opened = false
-                try {
-                    val ready = withTimeoutOrNull(OPENING) { bridge.open(auth()) } ?: throw BridgeFailed()
-                    opened = true
-                    act { if (connection === opening) ready(opening, bridge, ready) else scope.launch { bridge.close() } }
-                    return@launch
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (error: Exception) {
-                    failure = error
-                    if (error is SessionExpired || (error as? BridgeFailed)?.refusal in LASTING) break
-                } finally {
-                    if (!opened) withContext(NonCancellable) { bridge.close() }
+            var failure: Throwable? = null
+            var done = false
+            withTimeoutOrNull(OPENING) {
+                for (attempt in 0..RETRIES.size) {
+                    if (attempt > 0) delay(RETRIES[attempt - 1])
+                    val bridge = bridges()
+                    var opened = false
+                    try {
+                        val ready = bridge.open(auth())
+                        opened = true
+                        done = true
+                        act { if (connection === opening) ready(opening, bridge, ready) else scope.launch { bridge.close() } }
+                        break
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (error: Exception) {
+                        failure = error
+                        if (error is SessionExpired || (error as? BridgeFailed)?.refusal in LASTING) break
+                    } finally {
+                        if (!opened) withContext(NonCancellable) { bridge.close() }
+                    }
                 }
             }
-            act { if (connection === opening) drop(failure) }
+            if (!done) act { if (connection === opening) drop(failure ?: BridgeFailed(loss = Loss.TIMEOUT)) }
         }
     }
 
@@ -436,7 +487,15 @@ class Call(
         ending.clear()
         // A take still being spoken has lost its beginning.
         take?.result?.complete(Take.Unavailable)
+        // What a response still under way has said would be lost with it.
+        open.responses.forEach { (id, response) -> if (!response.done) sayDrafts(id, response) }
+        closings++
         out.trySend(CallEvent.Closed(cause))
+    }
+
+    private fun sayDrafts(responseId: String, response: Response) {
+        response.drafts.forEach { (item, text) -> out.trySend(CallEvent.Said(responseId, item, text)) }
+        response.drafts.clear()
     }
 
     private fun tick() {
@@ -457,16 +516,16 @@ class Call(
             ended.silences = sendSilence(bridge, ended.silences, elapsed, segments.any { !it.stopped })
             val result = when {
                 segments.isEmpty() -> Take.NotUnderstood.takeIf { elapsed >= NO_SPEECH }
-                segments.any { !it.done } -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed()) else null
+                segments.any { !it.done } -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed(loss = Loss.TIMEOUT)) else null
                 elapsed >= MIN_SILENCE && now - maxOf(since, ended.lastStart) >= QUIET -> understood(ended)
                 else -> null
             } ?: break
             finish(ended, result)
         }
-        if (open.late.values.any { it.stopped && now - it.since >= TRANSCRIPTION }) return drop(BridgeFailed())
+        if (open.late.values.any { it.stopped && now - it.since >= TRANSCRIPTION }) return drop(BridgeFailed(loss = Loss.TIMEOUT))
         val late = open.late.values.firstOrNull { !it.stopped }
         if (late != null) {
-            if (now - late.since >= MAX_SILENCE) return drop(BridgeFailed())
+            if (now - late.since >= MAX_SILENCE) return drop(BridgeFailed(loss = Loss.TIMEOUT))
             late.silences = sendSilence(bridge, late.silences, now - late.since, open = true)
         }
         flush()
@@ -535,9 +594,9 @@ class Call(
         try {
             handle(open, event)
         } catch (_: IllegalArgumentException) {
-            drop(BridgeFailed())
+            drop(BridgeFailed(loss = Loss.PROTOCOL))
         } catch (_: NoSuchElementException) {
-            drop(BridgeFailed())
+            drop(BridgeFailed(loss = Loss.PROTOCOL))
         }
         flush()
     }
@@ -650,8 +709,7 @@ class Call(
                 open.responses[id]?.let {
                     it.done = true
                     // A cut response may end without the final text of what it said.
-                    it.drafts.forEach { (item, text) -> out.trySend(CallEvent.Said(id, item, text)) }
-                    it.drafts.clear()
+                    sayDrafts(id, it)
                     // A gesture alone answers nothing: the voice is asked to go on.
                     if (it.animation && !it.spoke && !it.delegated && !it.interrupted && status == "completed") {
                         open.queue.add(Command.AnimationRespond(id))

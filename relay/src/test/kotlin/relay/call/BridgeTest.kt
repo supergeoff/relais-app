@@ -59,7 +59,9 @@ class BridgeTest {
     fun aRedirectIsNotFollowed() {
         val redirect = MockResponse.Builder().code(302).addHeader("Location", "/elsewhere").build()
         withServer(redirect) { server, auth ->
-            assertEquals(302, assertFailsWith<BridgeFailed> { SocketBridge(OkHttpClient()).open(auth) }.code)
+            val failure = assertFailsWith<BridgeFailed> { SocketBridge(OkHttpClient()).open(auth) }
+            assertEquals(302, failure.code)
+            assertEquals(Loss.REFUSED, failure.loss)
             assertEquals(1, server.requestCount)
         }
     }
@@ -73,6 +75,22 @@ class BridgeTest {
         }
         withServer(MockResponse.Builder().webSocketUpgrade(listener).build()) { _, auth ->
             assertFailsWith<SessionExpired> { SocketBridge(OkHttpClient()).open(auth) }
+        }
+    }
+
+    @Test
+    fun aMessageThatIsNotJsonIsAProtocolLoss() {
+        assertEquals(Loss.PROTOCOL, lostAfterReady { it.send("not json") }.loss)
+    }
+
+    @Test
+    fun aServerThatCannotBeReachedIsANetworkLoss() {
+        val address = ServerSocket(0).use { "http://127.0.0.1:${it.localPort}" }
+        runBlocking {
+            val failure = assertFailsWith<BridgeFailed> {
+                withTimeout(5_000) { SocketBridge(OkHttpClient()).open(Auth(address, "t", "m")) }
+            }
+            assertEquals(Loss.NETWORK, failure.loss)
         }
     }
 
@@ -91,7 +109,9 @@ class BridgeTest {
 
     @Test
     fun aClosingByTheServerEndsTheEventsWithItsCode() {
-        assertEquals(1011, lostAfterReady { it.close(1011, null) }.code)
+        val failure = lostAfterReady { it.close(1011, null) }
+        assertEquals(1011, failure.code)
+        assertEquals(Loss.NETWORK, failure.loss)
     }
 
     /** MockWebServer cannot cut a WebSocket without a closing frame: this server does it by hand. */
@@ -125,6 +145,7 @@ class BridgeTest {
                 cut.countDown()
                 val failure = assertFailsWith<BridgeFailed> { withTimeout(3_000) { bridge.events.collect {} } }
                 assertEquals(null, failure.code)
+                assertEquals(Loss.NETWORK, failure.loss)
                 bridge.close()
             }
             serving.join()

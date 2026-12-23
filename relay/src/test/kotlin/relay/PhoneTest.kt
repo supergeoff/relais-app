@@ -52,9 +52,11 @@ private class Sounds : Speaker {
     var played = 0L
     var total = 0L
     var stops = 0
+    var broken = false
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 100)
 
     override fun play(pcm24k: ByteArray) {
+        check(!broken)
         queued += pcm24k.size / 2
         total += pcm24k.size / 2
     }
@@ -104,11 +106,18 @@ class PhoneTest {
         var openFailure: Exception? = null
         var authFailure: Exception? = null
         var ends: () -> Instant? = { null }
+        var jump = 0L
+        val conversationJob = kotlinx.coroutines.Job(test.backgroundScope.coroutineContext[kotlinx.coroutines.Job])
         val heard = mutableListOf<FromPhone>()
         lateinit var talk: Talk
         private var ids = 0
         private var items = 0
         val clock = object : Clock() {
+            override fun instant(): Instant = Instant.ofEpochMilli(START + jump + test.testScheduler.currentTime)
+            override fun getZone(): ZoneId = ZoneOffset.UTC
+            override fun withZone(zone: ZoneId): Clock = this
+        }
+        private val steady = object : Clock() {
             override fun instant(): Instant = Instant.ofEpochMilli(START + test.testScheduler.currentTime)
             override fun getZone(): ZoneId = ZoneOffset.UTC
             override fun withZone(zone: ZoneId): Clock = this
@@ -128,12 +137,12 @@ class PhoneTest {
                 lateinit var conversation: Conversation
                 val call = Call(
                     test.backgroundScope,
-                    clock,
+                    steady,
                     { FakeBridge(openFailure).also { bridges += it } },
                     { authFailure?.let { throw it }; Auth("https://example.invalid", "token", "m") },
                     { conversation.context() },
                 )
-                conversation = Conversation(test.backgroundScope, call, web, out, { "m" }, { "c${++ids}" }, onCall = onCall)
+                conversation = Conversation(kotlinx.coroutines.CoroutineScope(test.backgroundScope.coroutineContext + conversationJob), call, web, out, { "m" }, { "c${++ids}" }, onCall = onCall)
                 Talk(call, conversation).also { talk = it }
             },
             web,
@@ -141,6 +150,7 @@ class PhoneTest {
             clock,
             ZoneOffset.UTC,
             "Pixel",
+            ticks = { test.testScheduler.currentTime },
             accessEnds = { ends() },
         )
 
@@ -156,13 +166,15 @@ class PhoneTest {
         }
         fun sent(type: String) = bridges.flatMap { it.server.received }.filter { it.kind() == type }
 
+        lateinit var link: Link
+
         fun connect(session: String = "s1") {
-            phone.connected(session)
+            link = phone.connected(session)
             run()
         }
 
         fun send(message: ToPhone) {
-            phone.receive(message)
+            phone.receive(link, message)
             run()
         }
 
@@ -178,7 +190,7 @@ class PhoneTest {
         fun ask(turn: Int, text: String? = "Why?"): String {
             val item = "i${++items}"
             send(ToPhone.Start(turn.toUInt()))
-            phone.audio(turn, ByteArray(6400) { 1 })
+            phone.audio(link, turn, ByteArray(6400) { 1 })
             run()
             if (text != null) server.hear(item, text)
             run()
@@ -201,12 +213,12 @@ class PhoneTest {
         }
 
         /** The voice hands the request to the chat model. Returns the id of its message. */
-        fun delegate(item: String): String {
+        fun delegate(item: String, chat: String = "chat1"): String {
             server.created("d-$item", "input_item_id" to item)
             server.delegate("d-$item", "call-$item", "x")
             server.done("d-$item")
             pass(1_000)
-            return fake.messages().last()["id"].toString().trim('"')
+            return fake.messages(chat).last()["id"].toString().trim('"')
         }
     }
 
@@ -266,7 +278,7 @@ class PhoneTest {
         assertTrue(bridges.isEmpty())
         send(ToPhone.Start(1u))
         send(ToPhone.Start(1u))
-        phone.audio(1, ByteArray(6400) { 1 })
+        phone.audio(link, 1, ByteArray(6400) { 1 })
         run()
         server.hear("i1", "Why?")
         send(ToPhone.Send(1u))
@@ -280,7 +292,7 @@ class PhoneTest {
     fun discardWritesNothingAndClosesTheCall() = phoneTest {
         connect()
         send(ToPhone.Start(1u))
-        phone.audio(1, ByteArray(6400) { 1 })
+        phone.audio(link, 1, ByteArray(6400) { 1 })
         run()
         send(ToPhone.Discard(1u))
         assertEquals(listOf(1), closed)
@@ -294,7 +306,7 @@ class PhoneTest {
     fun discardDuringTheTranscriptionWritesNothing() = phoneTest {
         connect()
         send(ToPhone.Start(1u))
-        phone.audio(1, ByteArray(6400) { 1 })
+        phone.audio(link, 1, ByteArray(6400) { 1 })
         run()
         server.started("i1")
         send(ToPhone.Send(1u))
@@ -381,17 +393,18 @@ class PhoneTest {
     }
 
     @Test
-    fun theSameSessionWithinTenSecondsResumesAndGetsTheMissedAnswer() = phoneTest {
+    fun theSameSessionWithinTenSecondsResumesAndShowsTheMissedAnswer() = phoneTest {
         connect()
         val answer = delegate(ask(1))
-        phone.lost()
+        phone.lost(link)
         fake.finish(answer, "While away.")
         pass(3_000)
         take()
         connect()
+        pass(100)
         assertEquals(FromPhone.Link(true), heard.first())
-        assertEquals(listOf(1 to "While away."), answers)
-        assertEquals(1, bridges.size)
+        assertEquals(emptyList(), answers)
+        assertEquals("While away.", all<FromPhone.Messages>().last().items.last().text)
         assertTrue(!bridges.single().closed)
     }
 
@@ -401,7 +414,7 @@ class PhoneTest {
         ask(1, "Why?")
         send(ToPhone.Start(2u))
         send(ToPhone.Discard(2u))
-        phone.lost()
+        phone.lost(link)
         pass(1_000)
         take()
         connect()
@@ -413,7 +426,7 @@ class PhoneTest {
     fun aVoiceThatEndedWhileAwayIsReported() = phoneTest {
         connect()
         answer(ask(1), millis = 500)
-        phone.lost()
+        phone.lost(link)
         speaker.finish()
         pass(1_000)
         take()
@@ -425,7 +438,7 @@ class PhoneTest {
     fun anotherSessionIsARestartedBadge() = phoneTest {
         connect()
         val answer = delegate(ask(1))
-        phone.lost()
+        phone.lost(link)
         pass(1_000)
         take()
         connect("s2")
@@ -441,11 +454,11 @@ class PhoneTest {
     fun theSameSessionAfterTenSecondsIsARestartedBadgeAndTheOpenMicIsDropped() = phoneTest {
         connect()
         send(ToPhone.Start(1u))
-        phone.audio(1, ByteArray(6400) { 1 })
+        phone.audio(link, 1, ByteArray(6400) { 1 })
         run()
         server.hear("i1", "Why?")
         run()
-        phone.lost()
+        phone.lost(link)
         pass(9_000)
         assertTrue(!bridges.single().closed)
         pass(2_000)
@@ -517,7 +530,7 @@ class PhoneTest {
     fun muteAheadOfTheTranscriptionStillMutes() = phoneTest {
         connect()
         send(ToPhone.Start(1u))
-        phone.audio(1, ByteArray(6400) { 1 })
+        phone.audio(link, 1, ByteArray(6400) { 1 })
         run()
         server.hear("i1", "Why?")
         send(ToPhone.Send(1u))
@@ -532,7 +545,7 @@ class PhoneTest {
     fun forgettingThePhoneShowsACodeThenTheDataAgain() = phoneTest {
         connect()
         send(ToPhone.ForgetPhone)
-        val code = all<FromPhone.PairingCode>().single().code!!
+        val code = all<FromPhone.PairingCode>().last().code!!
         assertTrue(code in 100_000u..999_999u)
         take()
         pass(4_000)
@@ -549,7 +562,7 @@ class PhoneTest {
     fun aPairingEndedWhileAwayEndsOnReturn() = phoneTest {
         connect()
         send(ToPhone.ForgetPhone)
-        phone.lost()
+        phone.lost(link)
         pass(6_000)
         take()
         connect()
@@ -586,7 +599,7 @@ class PhoneTest {
         ask(1)
         bridges.single().lose(BridgeFailed(1006))
         pass(100)
-        assertEquals(listOf(1 to Failure.VoiceUnavailable), failures)
+        assertEquals(listOf(1 to Failure.NoNetwork), failures)
         assertEquals(listOf(1), closed)
     }
 
@@ -653,15 +666,6 @@ class PhoneTest {
     }
 
     @Test
-    fun anErrorInThePhoneFailsTheTurn() = phoneTest {
-        connect()
-        send(ToPhone.Start(1u))
-        ends = { error("broken") }
-        pass(2_000)
-        assertEquals(listOf(1 to Failure.VoiceUnavailable), failures)
-    }
-
-    @Test
     fun aTurnWhoseReportEndsWithoutOutcomeFailsWhenItIsTheLastSent() = phoneTest {
         connect()
         delegate(ask(1))
@@ -680,6 +684,393 @@ class PhoneTest {
         pass(3_000)
         assertEquals(listOf(2 to "Done."), answers)
         assertEquals(emptyList(), failures)
+    }
+
+    @Test
+    fun aReturnWithoutPairingSaysThereIsNone() = phoneTest {
+        connect()
+        send(ToPhone.ForgetPhone)
+        phone.lost(link)
+        pass(6_000)
+        connect()
+        take()
+        connect("s2")
+        assertTrue(FromPhone.PairingCode(null) in heard)
+    }
+
+    @Test
+    fun whatComesThroughAnOlderLinkIsIgnored() = phoneTest {
+        connect()
+        val old = link
+        connect()
+        phone.lost(old)
+        phone.receive(old, ToPhone.Start(1u))
+        run()
+        assertTrue(bridges.isEmpty())
+        send(ToPhone.Start(1u))
+        val sent = { sent("input_audio_buffer.append").size }
+        val before = sent()
+        phone.audio(old, 1, ByteArray(6400) { 1 })
+        run()
+        assertEquals(before, sent())
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        assertTrue(sent() > before)
+    }
+
+    @Test
+    fun aVoiceBlockOfAnOlderTurnIsIgnored() = phoneTest {
+        connect()
+        ask(1)
+        send(ToPhone.Start(2u))
+        pass(1_000)
+        val before = sent("input_audio_buffer.append").size
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        assertEquals(before, sent("input_audio_buffer.append").size)
+    }
+
+    @Test
+    fun anApprovalIsAnnouncedBeforeTheCallCloses() = phoneTest {
+        connect()
+        val answer = delegate(ask(1))
+        pass(60_000)
+        fake.tool(answer, "pending")
+        pass(3_000)
+        assertEquals(emptyList(), closed)
+        assertEquals(1, sent("bridge.status").size)
+    }
+
+    @Test
+    fun aWorkResumedAfterAnApprovalIsBusyAgain() = phoneTest {
+        connect()
+        val answer = delegate(ask(1))
+        fake.tool(answer, "pending")
+        pass(3_000)
+        server.created("s", null)
+        server.done("s")
+        pass(10_000)
+        fake.resume(answer)
+        pass(60_000)
+        assertEquals(emptyList(), closed)
+    }
+
+    @Test
+    fun replayOnlySaysTheAnswerNeitherThePreambleNorAnAnnouncement() = phoneTest {
+        connect()
+        send(ToPhone.Output(ear = false, speaker = false))
+        val item = ask(1)
+        server.created("d", "input_item_id" to item)
+        server.speak("d", "Let me look.", 100)
+        server.delegate("d", "call", "x")
+        server.done("d")
+        pass(1_000)
+        val answer = fake.messages().last()["id"].toString().trim('"')
+        fake.tool(answer, "pending")
+        pass(3_000)
+        server.created("st", null)
+        server.speak("st", "Please approve.", 200)
+        server.done("st")
+        run()
+        assertTrue(all<FromPhone.Phone>().none { it.canReplay })
+        fake.finish(answer, "Sunny.")
+        pass(3_000)
+        assertTrue(all<FromPhone.Phone>().none { it.canReplay })
+        server.created("f", "call_id" to "call")
+        server.speak("f", "It is sunny.", 300)
+        server.done("f")
+        run()
+        assertTrue(all<FromPhone.Phone>().last().canReplay)
+        send(ToPhone.Replay)
+        assertEquals(300 * 24L, speaker.total)
+    }
+
+    @Test
+    fun theReplayMemoryGoesAtTheNextStart() = phoneTest {
+        connect()
+        send(ToPhone.Output(ear = false, speaker = false))
+        exchange(1)
+        assertTrue(all<FromPhone.Phone>().last().canReplay)
+        send(ToPhone.Start(2u))
+        send(ToPhone.Discard(2u))
+        assertTrue(!all<FromPhone.Phone>().last().canReplay)
+        send(ToPhone.Replay)
+        assertEquals(0L, speaker.total)
+    }
+
+    /** `send` of a take whose transcription has not come yet. */
+    private fun Rig.pending(turn: Int): String {
+        send(ToPhone.Start(turn.toUInt()))
+        phone.audio(link, turn, ByteArray(6400) { 1 })
+        run()
+        server.started("p$turn")
+        send(ToPhone.Send(turn.toUInt()))
+        return "p$turn"
+    }
+
+    private fun Rig.transcribe(item: String, text: String) {
+        server.stopped(item)
+        server.transcribed(item, text)
+        pass(2_000)
+    }
+
+    @Test
+    fun aStartDuringTheTranscriptionOfThePreviousTurnKeepsBoth() = phoneTest {
+        connect()
+        val first = pending(1)
+        send(ToPhone.Start(2u))
+        phone.audio(link, 2, ByteArray(6400) { 1 })
+        run()
+        transcribe(first, "One?")
+        server.hear("i2", "Two?")
+        send(ToPhone.Send(2u))
+        pass(2_000)
+        assertEquals(listOf("One?", "Two?"), fake.messages().map { it["content"].toString().trim('"') })
+        assertEquals(1, bridges.size)
+    }
+
+    @Test
+    fun discardingAHeldTakeLeavesTheCallToThePreviousOne() = phoneTest {
+        connect()
+        val first = pending(1)
+        send(ToPhone.Start(2u))
+        send(ToPhone.Discard(2u))
+        assertEquals(emptyList(), closed)
+        transcribe(first, "One?")
+        assertEquals("One?", fake.messages().single()["content"].toString().trim('"'))
+        assertEquals(emptyList(), failures)
+    }
+
+    @Test
+    fun aConversationChangeLetsTheSentQuestionGoToItsEndInTheOldOne() {
+        fake.seed("chat9")
+        phoneTest {
+            connect()
+            val first = pending(1)
+            take()
+            send(ToPhone.NewConversation)
+            assertNull(all<FromPhone.Current>().last().id)
+            assertTrue(all<FromPhone.Messages>().last().items.isEmpty())
+            assertTrue(!bridges.single().closed)
+            transcribe(first, "Old?")
+            answer(first, "Old answer.")
+            pass(100)
+            assertEquals(listOf("Old?", "Old answer."), fake.messages("chat2").map { it["content"].toString().trim('"') })
+            assertTrue(all<FromPhone.Understood>().isEmpty() && answers.isEmpty() && speaking.isEmpty())
+            assertEquals(0L, speaker.total)
+            assertEquals(listOf(1), closed)
+        }
+    }
+
+    @Test
+    fun aTakeBegunWhileTheChangeWaitsGoesToTheNewConversation() {
+        fake.seed("chat9")
+        phoneTest {
+            connect()
+            val first = pending(1)
+            send(ToPhone.Select("chat9"))
+            take()
+            send(ToPhone.Start(2u))
+            phone.audio(link, 2, ByteArray(6400) { 1 })
+            run()
+            transcribe(first, "Old?")
+            answer(first, "Old answer.")
+            pass(100)
+            assertEquals(2, bridges.size)
+            server.hear("n", "New?")
+            send(ToPhone.Send(2u))
+            pass(2_000)
+            answer("n", "New answer.")
+            pass(100)
+            assertEquals(listOf("Earlier", "New?", "New answer."), fake.messages("chat9").map { it["content"].toString().trim('"') })
+            assertEquals(listOf(2 to "New answer."), answers)
+            assertEquals(emptyList(), closed)
+        }
+    }
+
+    @Test
+    fun discardingATakeThatWaitsForTheNewConversationKeepsTheCallOfTheOldQuestion() {
+        fake.seed("chat9")
+        phoneTest {
+            connect()
+            val first = pending(1)
+            send(ToPhone.Select("chat9"))
+            send(ToPhone.Start(2u))
+            send(ToPhone.Discard(2u))
+            assertTrue(!bridges.single().closed)
+            transcribe(first, "Old?")
+            assertEquals("Old?", fake.messages("chat2").single()["content"].toString().trim('"'))
+        }
+    }
+
+    @Test
+    fun aChangeWaitsThirtySecondsAtMost() {
+        fake.seed("chat9")
+        phoneTest {
+            connect()
+            val item = ask(1)
+            send(ToPhone.Select("chat9"))
+            pass(29_000)
+            assertTrue(!bridges.single().closed, item)
+            pass(2_000)
+            assertTrue(bridges.single().closed)
+        }
+    }
+
+    @Test
+    fun aSelectDuringADelegatedWorkKeepsItsAnswerInItsConversation() {
+        fake.seed("chat9")
+        phoneTest {
+            connect()
+            val answer = delegate(ask(1), "chat2")
+            send(ToPhone.Select("chat9"))
+            assertEquals(listOf(1), closed)
+            take()
+            fake.finish(answer, "Done.")
+            pass(3_000)
+            assertEquals(emptyList(), answers)
+            assertEquals("\"Done.\"", fake.message(answer)["content"].toString())
+        }
+    }
+
+    @Test
+    fun anUnexplainedFailureIsNotGivenTheCauseOfAnEarlierOne() = phoneTest {
+        connect()
+        openFailure = BridgeFailed()
+        ask(1, text = null)
+        pass(10_000)
+        openFailure = null
+        take()
+        send(ToPhone.Start(2u))
+        phone.audio(link, 2, ByteArray(6400) { 1 })
+        run()
+        server.hear("a", "Why?")
+        server.hear("b", null)
+        send(ToPhone.Send(2u))
+        pass(2_000)
+        assertEquals(listOf(2 to Failure.VoiceUnavailable), failures)
+    }
+
+    @Test
+    fun theEndOfAnOlderCallDoesNotCloseTheNewOne() = phoneTest {
+        connect()
+        exchange(1)
+        take()
+        bridges.single().lose(BridgeFailed(1006))
+        phone.receive(link, ToPhone.Start(2u))
+        run()
+        assertTrue(closed.all { it != 2 }, "$closed")
+    }
+
+    @Test
+    fun aSendWithoutItsStartIsNotUnderstood() = phoneTest {
+        connect()
+        send(ToPhone.Send(4u))
+        send(ToPhone.Send(4u))
+        assertEquals(listOf(4 to Failure.NotUnderstood), failures)
+    }
+
+    @Test
+    fun earphonesPluggedDuringADiscreetVoiceStaySilentUntilTheNextResponse() = phoneTest {
+        connect()
+        send(ToPhone.Output(ear = false, speaker = false))
+        val item = ask(1)
+        server.created("r", "input_item_id" to item)
+        server.speak("r", "a", 100)
+        run()
+        send(ToPhone.Output(ear = true, speaker = false))
+        server.speak("r", "b", 100)
+        server.done("r")
+        run()
+        assertEquals(0L, speaker.total)
+        exchange(2)
+        assertEquals(2_400L, speaker.total)
+    }
+
+    @Test
+    fun theListsAreReadAgainAfterAPairingAndWhenTheDayChanges() {
+        listed.chats = """[{"id":"a","title":"Sky","updated_at":${START / 1000}}]"""
+        phoneTest {
+            connect()
+            pass(100)
+            listed.chats = """[{"id":"b","title":"Sea","updated_at":${START / 1000}}]"""
+            send(ToPhone.ForgetPhone)
+            pass(6_000)
+            assertEquals("b", all<FromPhone.Conversations>().last().items.single().id)
+            pass(12 * 3_600_000L)
+            assertEquals("Hier", all<FromPhone.Conversations>().last().items.single().`when`)
+        }
+    }
+
+    @Test
+    fun anErrorOfASideReadFailsNothing() = phoneTest {
+        connect()
+        exchange(1)
+        ends = { error("broken") }
+        take()
+        pass(2_000)
+        assertEquals(emptyList(), failures)
+        pass(30_000)
+        assertEquals(listOf(1), closed)
+    }
+
+    @Test
+    fun anErrorFailsTheTurnOfTheFaultyActionAndClosesTheCall() = phoneTest {
+        connect()
+        send(ToPhone.Output(ear = false, speaker = false))
+        exchange(1)
+        speaker.broken = true
+        send(ToPhone.Replay)
+        assertEquals(listOf(1 to Failure.VoiceUnavailable), failures)
+        assertEquals(listOf(1), closed)
+        assertTrue(bridges.single().closed)
+    }
+
+    @Test
+    fun aTurnWithoutAnyNewsForThreeMinutesFails() = phoneTest {
+        connect()
+        ask(1)
+        pass(170_000)
+        assertEquals(emptyList(), failures)
+        pass(15_000)
+        assertEquals(listOf(1 to Failure.VoiceUnavailable), failures)
+    }
+
+    @Test
+    fun aConversationThatNoLongerAnswersFailsTheTurn() = phoneTest {
+        connect()
+        send(ToPhone.Start(1u))
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        server.hear("i1", "Why?")
+        conversationJob.cancel()
+        send(ToPhone.Send(1u))
+        pass(10_000)
+        assertEquals(listOf(1 to Failure.VoiceUnavailable), failures)
+    }
+
+    @Test
+    fun durationsDoNotFollowTheWallClock() = phoneTest {
+        connect()
+        jump = 3_600_000
+        exchange(1)
+        jump = 7_200_000
+        pass(1_000)
+        assertEquals(emptyList(), closed)
+    }
+
+    @Test
+    fun theMarkdownThatTheBadgeShowsBadlyIsRemoved() {
+        assertEquals(
+            "call __init__ and a__b__c, see wiki now",
+            plain("call `__init__` and a__b__c, see [wiki](https://example.invalid/A_(b)) __now__"),
+        )
+    }
+
+    @Test
+    fun aCutNeverSplitsACharacter() {
+        assertEquals("abc" to true, shorten("abce\u0301f", 4))
+        assertEquals("ab" to true, shorten("ab\uD83D\uDE00cd", 2))
     }
 
     @Test

@@ -3,6 +3,7 @@ package relay
 import java.io.ByteArrayOutputStream
 import java.time.Clock
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -10,7 +11,9 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -18,17 +21,16 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
-import relay.account.ServerUnreachable
-import relay.account.SessionExpired
 import relay.account.string
-import relay.call.BridgeFailed
 import relay.call.Call
 import relay.call.CallEvent
 import relay.call.Conversation
 import relay.call.Speaker
 import relay.call.Take
 import relay.call.TurnEvent
+import relay.call.callFailure
 import relay.link.Failure
 import relay.link.FromPhone
 import relay.link.Message
@@ -46,28 +48,47 @@ private val LOST_GRACE = 10.seconds
 private val CONVERSATION_KEPT = 600.seconds
 private val PAIRING = 5.seconds
 private val RENEWAL_MARGIN = 180.seconds
+/** How long a question that the badge left may still go on in its conversation. */
+private val SWITCH_WAIT = 30.seconds
+/** A turn that hears nothing for this long, outside an approval and a delegated work, has failed. */
+private val NO_NEWS = 180.seconds
+private val CONVERSATION_WAIT = 5.seconds
 /** The cause of a lost call reaches the phone just after the take that it ended. */
 private val CAUSE_DELAY = 200.milliseconds
 /** 5 minutes of PCM 16 bit mono at 24 kHz. */
 private const val MEMORY = 5 * 60 * 48_000
 
+/** One link of the badge, given by [Phone.connected]: what comes through an older one is ignored. */
+class Link internal constructor()
+
 /**
  * The speaker that the conversation sees. In discreet mode the voice counts as heard without being
- * played. It keeps the sound of the last response, for `replay`.
+ * played. It keeps the sound of the voice that answers the last take, for `replay`: neither what the
+ * voice says before delegating, nor an announcement.
  */
 private class Sound(private val real: Speaker) : Speaker {
     var discreet = false
         private set
     private var handed = 0L
     private var skipped = 0L
-    private var responseId: String? = null
+
+    /** The response whose sound is arriving, and the last one that started in discreet mode. */
+    private var current: String? = null
+    private var silent: String? = null
+
+    /** The input item and the delegation of the take, then the response that answers it. */
+    private var item: String? = null
+    private var callId: String? = null
+    private var target: String? = null
     private var memory = ByteArrayOutputStream()
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
 
     @Synchronized
     override fun play(pcm24k: ByteArray) {
         handed += pcm24k.size / 2
-        if (discreet) {
+        if (discreet) silent = current
+        // What started silently stays so, even with earphones plugged meanwhile.
+        if (discreet || (current != null && current == silent)) {
             skipped += pcm24k.size / 2
             idle.tryEmit(Unit)
         } else {
@@ -88,6 +109,7 @@ private class Sound(private val real: Speaker) : Speaker {
     @Synchronized
     fun setDiscreet(on: Boolean) {
         if (on && !discreet) {
+            silent = current
             real.stop()
             skipped = maxOf(skipped, handed - real.playedSamples())
             idle.tryEmit(Unit)
@@ -95,21 +117,46 @@ private class Sound(private val real: Speaker) : Speaker {
         discreet = on
     }
 
+    @Synchronized
+    fun expect(itemId: String) {
+        item = itemId
+    }
+
+    @Synchronized
+    fun started(id: String, itemId: String?, call: String?) {
+        val answers = if (call == null) itemId != null && itemId == item else call == callId
+        if (answers) {
+            target = id
+            memory = ByteArrayOutputStream()
+        }
+    }
+
+    /** What [id] said before delegating is no answer. */
+    @Synchronized
+    fun delegated(id: String, call: String, itemId: String?) {
+        if (itemId == null || itemId != item) return
+        callId = call
+        if (target == id) {
+            target = null
+            memory = ByteArrayOutputStream()
+        }
+    }
+
     /** True when it is the first sound in memory. */
     @Synchronized
     fun record(id: String, pcm: ByteArray): Boolean {
+        current = id
+        if (id != target) return false
         val empty = memory.size() == 0
-        if (id != responseId) {
-            responseId = id
-            memory = ByteArrayOutputStream()
-        }
         memory.write(pcm, 0, minOf(pcm.size, MEMORY - memory.size()))
         return empty
     }
 
     @Synchronized
     fun forget() {
-        responseId = null
+        item = null
+        callId = null
+        target = null
         memory = ByteArrayOutputStream()
     }
 
@@ -130,7 +177,8 @@ private class Sound(private val real: Speaker) : Speaker {
  * What the badge sees: its turns, the current conversation, the delays and the failures. It has the
  * rules of the fictitious phone. One coroutine owns the state: every method goes through its queue.
  * [open] makes the call and its conversation, with the speaker and the listener that the phone gives.
- * [accessEnds] is when the access of the open call expires.
+ * [ticks] is a monotonic time in milliseconds, for the delays; [clock] gives the dates. [accessEnds] is
+ * when the access of the open call expires.
  */
 class Phone(
     scope: CoroutineScope,
@@ -140,57 +188,76 @@ class Phone(
     private val clock: Clock,
     private val zone: ZoneId,
     private val name: String,
+    private val ticks: () -> Long,
     private val idleAfter: Duration = 20.seconds,
     private val accessEnds: () -> Instant? = { null },
 ) {
-    private class Turn(val number: UInt, val choice: Int) {
+    private class Turn(val number: UInt, val choice: Int, var newsAt: Long) {
         var muted = false
         /** Discarded, or of a badge that restarted: nothing of it is said any more. */
         var dropped = false
         var done = false
         var approval = false
-        /** The conversation has the take. */
-        var given = false
+        /** The chat model has the request. */
+        var delegated = false
+        /** The voice of a take that waits for the conversation it goes to. */
+        var held: ByteArrayOutputStream? = null
+        var sent = false
+        /** Why the call of this take was lost. */
+        var lost: Failure? = null
     }
 
+    /** A conversation that the badge chose and that [Talk.conversation] is not in yet. */
+    private class Switch(val choice: Int, val id: String?, val deadline: Long)
+
     private val own = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
-    private val inbox = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val inbox = Channel<Pair<UInt?, suspend () -> Unit>>(Channel.UNLIMITED)
     private val out = Channel<FromPhone>(Channel.UNLIMITED)
     val messages: Flow<FromPhone> = out.receiveAsFlow()
 
     private val sound = Sound(speaker)
+
+    /** The [CallEvent.Closed] seen, counted on the coroutine of the conversation. */
+    private var closings = 0
     private val talk = open(sound, ::onCall)
     private val call = talk.call
     private val conversation = talk.conversation
 
+    private var link: Link? = null
     private var session: String? = null
     private var linked = false
     /** When the link was lost, while it is. */
-    private var lostAt: Instant? = null
+    private var lostAt: Long? = null
     private var expired = false
-    /** The `answer` or `failed` of the last turn sent, that the badge missed. */
-    private var missed: FromPhone? = null
 
     private val turns = mutableListOf<Turn>()
+    /** The take whose microphone is open. */
+    private var mic: Turn? = null
     private var lastStart = 0u
     private var lastSent = 0u
-    private var listening = false
-    /** Counts the choices of a conversation. */
+    /** The last `send` that had no `start`. */
+    private var refused = 0u
+    /** Counts the choices of a conversation, and the one [Talk.conversation] is in. */
     private var choice = 0
+    private var applied = 0
+    private val switches = ArrayDeque<Switch>()
 
     private var currentId: String? = null
     private var title = NEW_CONVERSATION
     private var list = emptyList<Listed>()
+    private var listDay: LocalDate? = null
     private var shown = emptyList<Message>()
     private var reads = 0
-    private var usedAt: Instant? = null
+    private var usedAt: Long? = null
 
     private var callOpen = false
     /** The server said it was ready. */
     private var opened = false
     private var renewed = false
+    /** [Call.closings] when the last take started. */
+    private var startedAfter = 0
     private var closeFailure: Failure? = null
-    private var activeAt = Instant.MIN
+    private var activeAt = 0L
 
     /** The turn whose voice is being said, and what the badge was last told. */
     private var voice: UInt? = null
@@ -200,19 +267,19 @@ class Phone(
     private var answered: UInt? = null
     private var toldReplay = false
 
-    private var pairingUntil: Instant? = null
+    private var pairingUntil: Long? = null
     private var code: UInt? = null
-    private var codeShown = false
 
     init {
         own.launch {
-            for (action in inbox) {
+            for ((turn, action) in inbox) {
                 try {
                     action()
+                    advance()
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (error: Exception) {
-                    broken(error)
+                    turn?.let { broken(it, error) }
                 }
             }
         }
@@ -225,68 +292,85 @@ class Phone(
         }
     }
 
-    private fun post(action: suspend () -> Unit) {
-        inbox.trySend(action)
+    /** [turn] is the one that fails if the [action] does. */
+    private fun post(turn: UInt? = null, action: suspend () -> Unit) {
+        inbox.trySend(turn to action)
     }
 
-    /** The badge is there. The same [sessionId] within 10 s goes on, any other one is a restarted badge. */
-    fun connected(sessionId: String) = post {
-        val now = clock.instant()
-        val resumed = sessionId == session && (linked || !longSince(lostAt, LOST_GRACE))
-        if (!resumed && session != null) restart()
-        session = sessionId
-        linked = true
-        lostAt = null
-        expired = false
-        if (usedAt == null) usedAt = now
-        leaveIfOld()
-        send(FromPhone.Link(true))
-        sendData()
-        send(FromPhone.Messages(shown))
-        // The real state of the voice, whatever the badge believes.
-        told?.takeIf { it != voice }?.let { send(FromPhone.Speaking(it, false)) }
-        told = null
-        syncVoice()
-        missed?.let(::send)
-        missed = null
-        if (pairingUntil != null) {
+    /**
+     * The badge is there. The same [sessionId] within 10 s goes on, any other one is a restarted badge.
+     * What comes next is given with the returned link.
+     */
+    fun connected(sessionId: String): Link {
+        val opening = Link()
+        post {
+            link = opening
+            val resumed = sessionId == session && (linked || !longSince(lostAt, LOST_GRACE))
+            if (!resumed && session != null) restart()
+            session = sessionId
+            linked = true
+            lostAt = null
+            expired = false
+            if (usedAt == null) usedAt = ticks()
+            leaveIfOld()
+            send(FromPhone.Link(true))
+            sendData()
+            send(FromPhone.Messages(shown))
+            // The real state of the voice, whatever the badge believes.
+            told?.takeIf { it != voice }?.let { send(FromPhone.Speaking(it, false)) }
+            told = null
+            syncVoice()
             send(FromPhone.PairingCode(code))
-        } else if (codeShown) {
-            send(FromPhone.PairingCode(null))
+            refresh()
         }
-        codeShown = pairingUntil != null
-        refresh()
+        return opening
     }
 
     /** The link is gone. The call lives 10 s more. */
-    fun lost() = post {
-        if (linked) {
+    fun lost(link: Link) = post {
+        if (link === this.link && linked) {
             linked = false
-            lostAt = clock.instant()
+            lostAt = ticks()
         }
     }
 
-    fun receive(message: ToPhone) = post {
-        when (message) {
-            is ToPhone.Start -> start(message.turn)
-            is ToPhone.Send -> endTake(message.turn)
-            is ToPhone.Discard -> discard(message.turn)
-            is ToPhone.Mute -> mute(message.turn)
-            ToPhone.Replay -> replay()
-            is ToPhone.Select -> select(message.id)
-            ToPhone.NewConversation -> select(null)
-            ToPhone.AskMessages -> send(FromPhone.Messages(shown))
-            ToPhone.ForgetPhone -> forget()
-            is ToPhone.Output -> output(!message.ear && !message.speaker)
-            // The local server answers it.
-            is ToPhone.Hello -> Unit
+    fun receive(link: Link, message: ToPhone) {
+        val turn = when (message) {
+            is ToPhone.Start -> message.turn
+            is ToPhone.Send -> message.turn
+            is ToPhone.Discard -> message.turn
+            is ToPhone.Mute -> message.turn
+            else -> null
+        }
+        post(turn) {
+            if (link !== this.link) return@post
+            when (message) {
+                is ToPhone.Start -> start(message.turn)
+                is ToPhone.Send -> endTake(message.turn)
+                is ToPhone.Discard -> discard(message.turn)
+                is ToPhone.Mute -> mute(message.turn)
+                // Its failure is that of the turn said again.
+                ToPhone.Replay -> answered?.let { number -> post(number) { replay(number) } }
+                is ToPhone.Select -> select(message.id)
+                ToPhone.NewConversation -> select(null)
+                ToPhone.AskMessages -> send(FromPhone.Messages(shown))
+                ToPhone.ForgetPhone -> forget()
+                is ToPhone.Output -> output(!message.ear && !message.speaker)
+                // The local server answers it.
+                is ToPhone.Hello -> Unit
+            }
         }
     }
 
     /** The voice of the microphone, PCM 16 bit mono at 16 kHz. */
-    fun audio(turn: Int, pcm16k: ByteArray) {
+    fun audio(link: Link, turn: Int, pcm16k: ByteArray) {
         val copy = pcm16k.copyOf()
-        post { if (listening && turn.toUInt() == lastStart) call.audio(copy) }
+        post(turn.toUInt()) {
+            val open = mic
+            if (link !== this.link || open == null || turn.toUInt() != open.number) return@post
+            val held = open.held
+            if (held == null) call.audio(copy) else if (held.size() < MEMORY) held.write(copy)
+        }
     }
 
     private fun send(message: FromPhone) {
@@ -300,7 +384,7 @@ class Phone(
         send(FromPhone.Conversations(list))
     }
 
-    private fun canReplay() = sound.discreet && sound.remembers()
+    private fun canReplay() = sound.discreet && answered != null && sound.remembers()
 
     private fun syncPhone() {
         if (canReplay() != toldReplay) {
@@ -316,10 +400,18 @@ class Phone(
         told = voice
     }
 
-    private fun longSince(since: Instant?, time: Duration) =
-        since != null && clock.millis() - since.toEpochMilli() >= time.inWholeMilliseconds
+    private fun longSince(since: Long?, time: Duration) = since != null && ticks() - since >= time.inWholeMilliseconds
 
-    private fun turn(number: UInt) = turns.lastOrNull { it.number == number && !it.dropped }
+    private fun turn(number: UInt) =
+        mic?.takeIf { it.number == number } ?: turns.lastOrNull { it.number == number && !it.dropped }
+
+    private fun here(turn: Turn) = turn.choice == choice
+
+    /** A wait on the conversation, which must not hold the phone for ever. Null when it did not come. */
+    private suspend fun <T> bounded(wait: suspend () -> T): T? {
+        val result: Deferred<T> = own.async { wait() }
+        return withTimeoutOrNull(CONVERSATION_WAIT) { result.await() }
+    }
 
     private fun stopReplay() {
         if (replayEnd == null) return
@@ -333,26 +425,48 @@ class Phone(
         if (number == lastStart) return
         stopReplay()
         lastStart = number
-        listening = true
         callOpen = true
-        missed = null
         closeFailure = null
-        activeAt = clock.instant()
+        activeAt = ticks()
         voice = null
         syncVoice()
+        answered = null
+        sound.forget()
+        syncPhone()
         turns.forEach { it.muted = true }
+        val turn = Turn(number, choice, ticks())
+        mic = turn
+        // While a question ends in the conversation left, this one waits for the new one.
+        if (turn.choice == applied) begin() else turn.held = ByteArrayOutputStream()
+    }
+
+    private suspend fun begin() {
         conversation.interrupt()
-        call.startTake()
+        startedAfter = call.startTake().await()
     }
 
     private fun endTake(number: UInt) {
-        if (!listening || number != lastStart) return
-        listening = false
+        val turn = mic?.takeIf { it.number == number }
+        if (turn == null) {
+            // A repeated `send` does nothing more; one that was never started gets its end.
+            if (number != lastSent && number != refused) {
+                refused = number
+                send(FromPhone.Failed(number, Failure.NotUnderstood))
+            }
+            return
+        }
+        mic = null
         lastSent = number
-        activeAt = clock.instant()
-        turns.removeAll { (it.done || it.dropped) && !it.given }
-        val turn = Turn(number, choice)
+        activeAt = ticks()
+        turn.newsAt = activeAt
+        turn.sent = true
+        turn.lost = closeFailure
+        turns.removeAll { it.done || it.dropped }
         turns += turn
+        if (turn.held == null) transcribe(turn)
+    }
+
+    private fun transcribe(turn: Turn) {
         // Started at once: the call must end this take before a following `start` opens another one.
         own.launch(start = CoroutineStart.UNDISPATCHED) {
             val take = try {
@@ -360,51 +474,56 @@ class Phone(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                post { throw error }
+                post(turn.number) { throw error }
                 return@launch
             }
-            post { taken(turn, take) }
+            post(turn.number) { taken(turn, take) }
         }
     }
 
     private suspend fun taken(turn: Turn, take: Take) {
-        if (turn.dropped) return
+        if (turn.dropped || turn.done) return
+        turn.newsAt = ticks()
         when (take) {
             is Take.Understood -> understood(turn, take)
             Take.NotUnderstood -> finish(turn, FromPhone.Failed(turn.number, Failure.NotUnderstood))
             Take.Unavailable ->
-                finish(turn, FromPhone.Failed(turn.number, closeFailure ?: Failure.VoiceUnavailable))
+                finish(turn, FromPhone.Failed(turn.number, turn.lost ?: Failure.VoiceUnavailable))
         }
     }
 
     private suspend fun understood(turn: Turn, take: Take.Understood) {
-        usedAt = clock.instant()
-        send(FromPhone.Understood(turn.number, shorten(take.text, TEXT_LIMIT).first))
-        val events = conversation.take(take)
-        turn.given = true
-        // Muted before it was understood, or already followed by another take.
-        if (turn.muted || turn.number != lastStart) conversation.mute()
-        own.launch {
-            events.collect { event -> post { happened(turn, event) } }
-            post {
-                // A report that ends without an outcome: the badge must not wait for the last turn sent.
-                if (!turn.done && !turn.dropped && !turn.approval && turn.number == lastSent && turn.choice == choice) {
-                    finish(turn, FromPhone.Failed(turn.number, Failure.ModelFailed))
-                }
-                turn.done = true
-                turns.remove(turn)
-                refresh()
-            }
+        if (here(turn)) {
+            usedAt = ticks()
+            send(FromPhone.Understood(turn.number, shorten(take.text, TEXT_LIMIT).first))
+            if (turn.number == lastStart) sound.expect(take.lastItemId)
         }
+        val events = bounded { conversation.take(take) }
+            ?: return finish(turn, FromPhone.Failed(turn.number, Failure.VoiceUnavailable))
+        // Muted before it was understood, or already followed by another take.
+        if (turn.muted || turn.number != lastStart || !here(turn)) conversation.mute()
+        own.launch {
+            events.collect { event -> post(turn.number) { happened(turn, event) } }
+            post(turn.number) { reported(turn) }
+        }
+    }
+
+    /** Nothing more comes for this turn. */
+    private fun reported(turn: Turn) {
+        // Without an outcome, the badge must not wait for the last turn sent.
+        if (!turn.done && !turn.dropped && !turn.approval && turn.number == lastSent) {
+            finish(turn, FromPhone.Failed(turn.number, Failure.ModelFailed))
+        }
+        turn.done = true
+        turns.remove(turn)
+        refresh()
     }
 
     private fun happened(turn: Turn, event: TurnEvent) {
         if (turn.dropped) return
-        val here = turn.choice == choice
-        // The `else` lets an outcome added to TurnEvent, such as a replaced take, end by the report alone.
-        @Suppress("REDUNDANT_ELSE_IN_WHEN")
+        turn.newsAt = ticks()
         when (event) {
-            is TurnEvent.Current -> if (here) {
+            is TurnEvent.Current -> if (here(turn)) {
                 currentId = event.id
                 title = titled(event.title)
                 send(FromPhone.Current(currentId, title))
@@ -412,29 +531,32 @@ class Phone(
             }
             is TurnEvent.Spoken -> {
                 if (event.on) {
-                    if (here && !turn.muted && !sound.discreet) {
+                    if (here(turn) && !turn.muted && !sound.discreet) {
                         stopReplay()
                         voice = turn.number
                     }
                 } else if (voice == turn.number && replayEnd == null) {
                     voice = null
-                    activeAt = clock.instant()
+                    activeAt = ticks()
                 }
                 syncVoice()
             }
-            TurnEvent.Working -> turn.approval = false
-            TurnEvent.Approval -> {
-                turn.approval = true
-                if (here) send(FromPhone.Approval(turn.number))
+            TurnEvent.Working, TurnEvent.Approval -> {
+                turn.delegated = true
+                turn.approval = event == TurnEvent.Approval
+                // The approval is announced, and the work resumed, before the call may close.
+                activeAt = ticks()
+                if (turn.approval && here(turn)) send(FromPhone.Approval(turn.number))
             }
             is TurnEvent.Answer -> {
-                turn.done = true
-                activeAt = clock.instant()
-                if (here) {
-                    usedAt = activeAt
-                    answered = turn.number
+                if (here(turn)) {
+                    usedAt = ticks()
+                    if (turn.number == lastStart) answered = turn.number
                     val (text, cut) = shorten(plain(event.text), TEXT_LIMIT)
-                    deliver(turn, FromPhone.Answer(turn.number, text, cut))
+                    finish(turn, FromPhone.Answer(turn.number, text, cut))
+                    syncPhone()
+                } else {
+                    turn.done = true
                 }
                 refresh()
             }
@@ -443,31 +565,24 @@ class Phone(
                 refresh()
             }
             // The end of the report says the rest.
-            else -> Unit
+            TurnEvent.Replaced -> Unit
         }
     }
 
+    /** `answer` or `failed`, unless the badge left the conversation: it reads the messages there. */
     private fun finish(turn: Turn, last: FromPhone) {
         turn.done = true
-        activeAt = clock.instant()
-        deliver(turn, last)
-    }
-
-    /** `answer` or `failed`: kept for the return of the badge when it is the last turn sent. */
-    private fun deliver(turn: Turn, last: FromPhone) {
-        if (linked) send(last) else if (turn.number == lastSent) missed = last
+        activeAt = ticks()
+        if (here(turn)) send(last)
     }
 
     private suspend fun discard(number: UInt) {
-        val turn = turn(number)
-        turn?.dropped = true
-        if (number != lastStart) return
-        missed = null
-        // A turn that was never sent, nor known, has nothing but the open microphone.
-        if (!listening && turn == null) return
-        listening = false
-        call.discard()
-        closeCall()
+        val turn = turn(number) ?: return
+        turn.dropped = true
+        if (turn === mic) mic = null
+        if (number != lastStart || turn.held != null) return
+        // False while an earlier take awaits its result: the call goes on with it.
+        if (call.discard()) closeCall()
     }
 
     private fun closeCall() {
@@ -477,7 +592,7 @@ class Phone(
     }
 
     private fun mute(number: UInt) {
-        activeAt = clock.instant()
+        activeAt = ticks()
         if (voice == number) stopReplay()
         turn(number)?.muted = true
         if (voice == number || number == lastStart) conversation.mute()
@@ -485,10 +600,9 @@ class Phone(
         syncVoice()
     }
 
-    private fun replay() {
-        val number = answered ?: return
-        if (!canReplay() || voice != null || listening) return
-        activeAt = clock.instant()
+    private fun replay(number: UInt) {
+        if (!canReplay() || voice != null || mic != null) return
+        activeAt = ticks()
         voice = number
         replayEnd = sound.replay()
         syncVoice()
@@ -500,7 +614,7 @@ class Phone(
         if (sound.playedSamples() < end) return
         replayEnd = null
         voice = null
-        activeAt = clock.instant()
+        activeAt = ticks()
         syncVoice()
     }
 
@@ -508,7 +622,7 @@ class Phone(
         if (discreet && !sound.discreet) {
             replayEnd = null
             voice = null
-            activeAt = clock.instant()
+            activeAt = ticks()
             syncVoice()
         }
         sound.setDiscreet(discreet)
@@ -516,15 +630,21 @@ class Phone(
         send(FromPhone.Phone(name, toldReplay))
     }
 
-    /** The badge leaves the conversation: what is under way is only written. */
-    private fun leave() {
+    /** The badge leaves the conversation: a question already sent goes on there, without sound. */
+    private suspend fun leave() {
         stopReplay()
+        conversation.mute()
         voice = null
         syncVoice()
+        val asking = turns.any { !it.done && !it.dropped && !it.delegated }
+        val open = mic
+        mic = null
+        if (open != null && open.held == null) {
+            // Closing the call would lose the answer still awaited: the open take is ended and ignored.
+            if (asking) own.launch(start = CoroutineStart.UNDISPATCHED) { call.endTake() } else call.discard()
+        }
         choice++
-        listening = false
-        // A take that no conversation has yet is lost with the call.
-        turns.filter { !it.given }.forEach { it.dropped = true }
+        turns.forEach { it.muted = true }
         answered = null
         sound.forget()
         shown = emptyList()
@@ -535,85 +655,114 @@ class Phone(
         leave()
         currentId = id
         title = list.firstOrNull { it.id == id }?.title ?: NEW_CONVERSATION
-        if (id != null) usedAt = clock.instant()
+        if (id != null) usedAt = ticks()
         send(FromPhone.Current(currentId, title))
-        if (id == null) send(FromPhone.Messages(shown))
-        conversation.select(id)
-        closeCall()
+        send(FromPhone.Messages(shown))
+        switches += Switch(choice, id, ticks() + SWITCH_WAIT.inWholeMilliseconds)
         refresh()
+    }
+
+    /**
+     * Moves [Talk.conversation] to the conversations chosen, each one once the questions sent before are
+     * answered or delegated, then lets the takes that waited for it go.
+     */
+    private suspend fun advance() {
+        while (true) {
+            val next = switches.firstOrNull() ?: return
+            val waited = turns.filter { it.choice < next.choice && !it.done && !it.dropped && !it.delegated }
+            if (waited.isNotEmpty() && ticks() < next.deadline) return
+            waited.forEach { it.dropped = true }
+            switches.removeFirst()
+            applied = next.choice
+            bounded { conversation.select(next.id) }
+            val held = (turns.filter { !it.dropped } + listOfNotNull(mic))
+                .filter { it.choice == applied && it.held != null }
+            for (turn in held) {
+                val voice = turn.held?.toByteArray() ?: continue
+                turn.held = null
+                turn.newsAt = ticks()
+                begin()
+                call.audio(voice)
+                if (turn.sent) transcribe(turn)
+            }
+            // The call of the conversation left is closed, unless a take opens the next one.
+            if (held.isEmpty() && mic == null && turns.none { it.held != null && !it.dropped }) closeCall()
+        }
     }
 
     /** Leaves a conversation unused for too long. The badge can only be told while linked. */
     private suspend fun leaveIfOld() {
         if (!linked || callOpen || currentId == null || !longSince(usedAt, CONVERSATION_KEPT)) return
-        if (turns.any { it.choice == choice && !it.done && !it.approval && !it.dropped }) return
-        leave()
-        currentId = null
-        title = NEW_CONVERSATION
-        send(FromPhone.Current(null, title))
-        send(FromPhone.Messages(shown))
-        conversation.select(null)
+        if (switches.isNotEmpty() || turns.any { here(it) && !it.done && !it.approval && !it.dropped }) return
+        select(null)
     }
 
-    private suspend fun forget() {
+    /** Nothing of the turns under way is said any more, and the conversation chosen is taken at once. */
+    private suspend fun abandon() {
         leave()
         turns.forEach { it.dropped = true }
         conversation.interrupt()
         call.close()
         callOpen = false
+        switches.lastOrNull()?.let {
+            switches.clear()
+            applied = it.choice
+            bounded { conversation.select(it.id) }
+        }
+        applied = choice
+    }
+
+    private suspend fun forget() {
+        abandon()
         // Any six digits do: nothing is really paired.
         code = (100_000 + Math.floorMod(clock.millis() * 7_919, 900_000L)).toUInt()
         send(FromPhone.PairingCode(code))
-        codeShown = linked
-        pairingUntil = clock.instant().plusMillis(PAIRING.inWholeMilliseconds)
+        pairingUntil = ticks() + PAIRING.inWholeMilliseconds
     }
 
     /** The badge restarted: turn numbers start again at 1, and nothing of before must reach it. */
     private suspend fun restart() {
-        leave()
-        turns.forEach { it.dropped = true }
+        abandon()
         lastStart = 0u
         lastSent = 0u
+        refused = 0u
         told = null
-        missed = null
-        codeShown = false
-        conversation.interrupt()
-        call.close()
-        callOpen = false
     }
 
     private suspend fun tick() {
-        val now = clock.instant()
         if (!linked && !expired && longSince(lostAt, LOST_GRACE)) {
             expired = true
-            if (listening) {
-                listening = false
-                call.discard()
-            } else {
-                call.close()
-            }
+            val open = mic
+            mic = null
+            if (open == null) call.close() else if (open.held == null) call.discard()
             callOpen = false
         }
-        pairingUntil?.takeIf { !now.isBefore(it) }?.let {
+        pairingUntil?.takeIf { ticks() >= it }?.let {
             pairingUntil = null
+            code = null
             send(FromPhone.PairingCode(null))
             if (linked) {
-                codeShown = false
                 send(FromPhone.Link(true))
                 sendData()
+                refresh()
             }
         }
+        turns.filter { !it.done && !it.dropped && !it.delegated && longSince(it.newsAt, NO_NEWS) }.forEach {
+            finish(it, FromPhone.Failed(it.number, Failure.VoiceUnavailable))
+            it.dropped = true
+        }
+        if (linked && listDay != null && listDay != today()) refresh()
         rest()
     }
 
+    private fun today() = clock.instant().atZone(zone).toLocalDate()
+
     /** What is done in a pause: renewing the call, closing it, then leaving the conversation. */
     private suspend fun rest() {
-        val ends = accessEnds()
-        val busy = listening || voice != null || turns.any { !it.done && !it.approval && !it.dropped }
+        val busy = mic != null || voice != null || switches.isNotEmpty() ||
+            turns.any { !it.done && !it.approval && !it.dropped }
         if (busy) return
-        if (opened && !renewed && ends != null &&
-            ends.toEpochMilli() - clock.millis() < RENEWAL_MARGIN.inWholeMilliseconds
-        ) {
+        if (opened && !renewed && endsSoon()) {
             // The next take opens a new call. The badge is not told.
             renewed = true
             call.close()
@@ -625,6 +774,15 @@ class Phone(
         leaveIfOld()
     }
 
+    private fun endsSoon(): Boolean {
+        val ends = try {
+            accessEnds()
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return ends.toEpochMilli() - clock.millis() < RENEWAL_MARGIN.inWholeMilliseconds
+    }
+
     /** Runs on the coroutine of the conversation: it must not wait. */
     private fun onCall(event: CallEvent) {
         when (event) {
@@ -632,38 +790,49 @@ class Phone(
                 opened = true
                 renewed = false
             }
+            is CallEvent.ResponseStarted -> sound.started(event.responseId, event.itemId, event.callId)
+            is CallEvent.FunctionRequested -> {
+                sound.delegated(event.responseId, event.callId, event.itemId)
+                post { syncPhone() }
+            }
             is CallEvent.Audio -> if (sound.record(event.responseId, event.pcm)) post { syncPhone() }
-            is CallEvent.Closed -> post { closed(event.cause) }
+            is CallEvent.Closed -> {
+                val number = ++closings
+                post { closed(number, event.cause) }
+            }
             else -> Unit
         }
     }
 
-    private fun closed(cause: Throwable?) {
-        val wasOpen = opened
+    private fun closed(number: Int, cause: Throwable?) {
         opened = false
-        // Closed on purpose: whoever closed it has told the badge what it had to.
-        if (cause == null) return
-        closeFailure = when {
-            cause is SessionExpired -> Failure.SessionExpired
-            cause is ServerUnreachable -> Failure.NoNetwork
-            // A connection that never opened, without an answer from the server.
-            !wasOpen && cause is BridgeFailed && cause.code == null && cause.refusal == null -> Failure.NoNetwork
-            else -> Failure.VoiceUnavailable
-        }
+        // Of a call before the last take, or closed on purpose by who told the badge what it had to.
+        if (number <= startedAfter || cause == null) return
+        val failure = callFailure(cause)
+        closeFailure = failure
+        turns.filter { !it.done }.forEach { it.lost = failure }
         closeCall()
     }
 
-    private fun broken(error: Exception) {
-        val turn = turn(lastStart)
-        if (!listening && (turn == null || turn.done)) return
-        listening = false
-        turn?.done = true
-        val failure = when (error) {
-            is SessionExpired -> Failure.SessionExpired
-            is ServerUnreachable -> Failure.NoNetwork
-            else -> Failure.VoiceUnavailable
+    /** An action of turn [number] failed: that turn ends, and its call with it. */
+    private suspend fun broken(number: UInt, error: Exception) {
+        // A turn already answered has left the list: replaying it can still fail.
+        turn(number)?.let {
+            it.dropped = true
+            if (it === mic) mic = null
         }
-        send(FromPhone.Failed(lastStart, failure))
+        send(FromPhone.Failed(number, callFailure(error)))
+        voice = null
+        replayEnd = null
+        syncVoice()
+        try {
+            call.close()
+            closeCall()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // The badge already has the failure.
+        }
     }
 
     private fun titled(raw: String?) =
@@ -673,6 +842,7 @@ class Phone(
     private fun refresh() {
         val read = ++reads
         val id = currentId
+        listDay = today()
         own.launch {
             val chats = attempt {
                 web.recent(LISTED).sortedByDescending { it.updatedAt }.take(LISTED).map {

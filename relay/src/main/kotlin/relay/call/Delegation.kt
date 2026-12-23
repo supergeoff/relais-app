@@ -1,15 +1,21 @@
 package relay.call
 
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -23,11 +29,12 @@ import relay.webui.Added
 import relay.webui.AnswerState
 import relay.webui.Asked
 import relay.webui.Busy
-import relay.webui.Progress
 import relay.webui.Unsupported
 import relay.webui.WebUi
 import relay.webui.answerState
 import relay.webui.branch
+import relay.webui.hasSeveralModels
+import relay.webui.visibleText
 import relay.webui.voiceContext
 
 /** Where the voice is played. */
@@ -58,6 +65,9 @@ sealed interface TurnEvent {
     data class Spoken(val on: Boolean) : TurnEvent
     data object Working : TurnEvent
     data object Approval : TurnEvent
+
+    /** Nothing more comes for this take: a newer one took its place, or the conversation closed. */
+    data object Replaced : TurnEvent
     class Answer(val text: String) : TurnEvent {
         override fun equals(other: Any?) = other is Answer && other.text == text
         override fun hashCode() = text.hashCode()
@@ -70,10 +80,21 @@ sealed interface TurnEvent {
 private const val NEW_TITLE = "New Chat"
 private const val KEPT_TURNS = 20
 
+/** How long [Conversation.close] waits for what is being written. */
+private const val CLOSING = 5_000L
+
 private fun failureOf(error: Exception?) = when (error) {
     is SessionExpired -> Failure.SessionExpired
     is ServerUnreachable -> Failure.NoNetwork
     else -> Failure.ModelFailed
+}
+
+/** What a lost call means for the badge: only a loss of the network is told as such. */
+fun callFailure(cause: Throwable?): Failure = when {
+    cause is SessionExpired -> Failure.SessionExpired
+    cause is ServerUnreachable || cause is IOException || (cause as? BridgeFailed)?.loss == Loss.NETWORK ->
+        Failure.NoNetwork
+    else -> Failure.VoiceUnavailable
 }
 
 /**
@@ -116,15 +137,15 @@ class Conversation(
         /** The calls lost before this delegation: once one more is, its result can no longer be said. */
         var calls = 0
 
-        /** A stop was asked and never confirmed: [WebUi] then reports the finished work as cancelled. */
-        var stopUnconfirmed = false
+        /** The replies of the voice still to be written. */
+        var writing = 0
 
         /** What the voice said about the delegated work, until its message exists. */
         val speech = mutableListOf<Voice>()
     }
 
     /** One response of the voice. */
-    private class Voice(val id: String, val turn: Turn?, val delegatedWork: Boolean) {
+    private class Voice(val id: String, val turn: Turn?, val delegatedWork: Boolean, val followUp: Boolean) {
         val texts = LinkedHashMap<String, String>()
         var delegated = false
         var done = false
@@ -149,6 +170,10 @@ class Conversation(
 
     val chatId: String? get() = thread.id
 
+    @Volatile private var closing = false
+    private val closed = CompletableDeferred<Unit>()
+    private val closings = MutableStateFlow(0)
+
     private val turns = mutableListOf<Turn>()
     private val voices = mutableMapOf<String, Voice>()
     private var playing: Voice? = null
@@ -159,8 +184,18 @@ class Conversation(
     private var voiceModel = ""
     private var callUuid = ""
 
+    private val owner: Job
+
     init {
-        own.launch { for (action in inbox) action() }
+        owner = own.launch {
+            for (action in inbox) {
+                try {
+                    action()
+                } catch (_: Exception) {
+                    // Whoever can tell which take it was has already ended it.
+                }
+            }
+        }
         own.launch {
             for (write in writes) {
                 try {
@@ -183,7 +218,7 @@ class Conversation(
 
     private suspend fun <T> state(action: () -> T): T {
         val result = CompletableDeferred<T>()
-        post { result.complete(action()) }
+        if (!inbox.trySend { result.completeWith(runCatching(action)) }.isSuccess) throw CancellationException("closed")
         return result.await()
     }
 
@@ -192,6 +227,7 @@ class Conversation(
 
     /** Leaves for another conversation, or a new one with null. The call closes; works go on. */
     suspend fun select(chatId: String?) {
+        if (closing) return
         state { stopVoices(cancel = true) }
         call.close()
         state {
@@ -201,37 +237,67 @@ class Conversation(
         }
     }
 
-    suspend fun take(take: Take.Understood): Flow<TurnEvent> = state {
-        // A take that the voice never began to answer is given up: its question stays in the chat.
-        turns.filter { old -> !old.ended && old.asked && old.callId == null && voices.values.none { it.turn === old } }
-            .forEach(::end)
+    suspend fun take(take: Take.Understood): Flow<TurnEvent> {
+        if (closing) return flowOf(TurnEvent.Failed(Failure.VoiceUnavailable))
+        return state { begin(take) }
+    }
+
+    private fun begin(take: Take.Understood): Flow<TurnEvent> {
+        // A take without any response under way is given up: its question stays in the chat.
+        turns.filter { old ->
+            old.asked && old.callId == null && old.writing == 0 && voices.values.none { it.turn === old && !it.done }
+        }.forEach { end(it, TurnEvent.Replaced) }
         cut = null
         val turn = Turn(take, thread)
         turns += turn
         while (turns.size > KEPT_TURNS && turns.first().ended) turns.removeAt(0)
         writes.trySend { ask(turn) }
-        turn.out.receiveAsFlow()
+        return turn.out.receiveAsFlow()
     }
 
     /** The sound stops. Nothing is cancelled: the answer is still written and shown. */
     fun mute() = post {
-        val voice = playing ?: voices.values.lastOrNull { !it.done }
+        val voice = playing ?: cut ?: voices.values.lastOrNull { !it.done }
         val played = voice?.base?.let { speaker.playedSamples() - it } ?: 0
         call.mute(voice?.id, played)
-        cut = playing
+        cut = playing ?: cut
         stopVoices(cancel = false)
     }
 
     /** A new take starts: the voice of the earlier ones is cancelled. Their delegated work goes on. */
     fun interrupt() = post { stopVoices(cancel = true) }
 
+    /** Cancels the voice, then keeps what was said, within [CLOSING] ms. */
     suspend fun close() {
-        state { stopVoices(cancel = true) }
-        call.close()
-        state {
-            turns.forEach { it.out.close() }
+        if (synchronized(closed) { closing.also { closing = true } }) return closed.await()
+        try {
+            state { stopVoices(cancel = true) }
+            call.close()
+            withTimeoutOrNull(CLOSING) {
+                closings.first { it >= call.closings }
+                // A write may queue another one.
+                repeat(2) { written() }
+            }
+            state {
+                turns.forEach {
+                    end(it, TurnEvent.Replaced)
+                    it.out.close()
+                }
+            }
+            inbox.close()
+            owner.join()
+        } finally {
+            own.coroutineContext.job.cancel()
+            closed.complete(Unit)
         }
-        own.coroutineContext.job.cancel()
+    }
+
+    /** Returns once the writes queued so far are done, and what they reported is taken in. */
+    private suspend fun written() {
+        val done = CompletableDeferred<Unit>()
+        writes.trySend { done.complete(Unit) }
+        done.await()
+        state {}
     }
 
     private fun stopVoices(cancel: Boolean) {
@@ -290,45 +356,62 @@ class Conversation(
 
     /** The flow closes once nothing more can come. */
     private fun settle(turn: Turn) {
-        if (turn.ended && !turn.titling && !turn.awaitingVoice && voices.values.none { it.turn === turn && !it.finished }) {
+        if (turn.ended && !turn.titling && !turn.awaitingVoice && turn.writing == 0 && voices.values.none { it.turn === turn && !it.finished }) {
             turn.out.close()
         }
     }
 
     /** Writes the question, then asks the voice. */
     private suspend fun ask(turn: Turn) {
+        try {
+            writeQuestion(turn)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            post { fail(turn, failureOf(error)) }
+        } finally {
+            turn.written.complete(null)
+        }
+    }
+
+    private suspend fun writeQuestion(turn: Turn) {
+        // The call that heard the take is gone, by a cut or for another conversation: nothing to write.
+        if (!call.knows(turn.take.lastItemId)) return state { fail(turn, Failure.VoiceUnavailable) }
         val meta = buildJsonObject {
             put("call_id", state { callUuid })
             put("input_item_id", turn.take.lastItemId)
             put("model", state { voiceModel })
         }
-        val added = try {
-            val chatId = turn.thread.id
-            if (chatId == null) {
-                val chatModel = model()
-                web.create(turn.take.text, meta, chatModel).also { added ->
-                    state {
-                        turn.thread.id = added.chatId
-                        turn.thread.title = NEW_TITLE
-                        turn.titling = true
-                        emit(turn, TurnEvent.Current(added.chatId, NEW_TITLE))
-                    }
-                    own.launch { title(turn, added.chatId, chatModel) }
+        val chatId = turn.thread.id
+        val added = if (chatId == null) {
+            val chatModel = model()
+            web.create(turn.take.text, meta, chatModel).also { added ->
+                state {
+                    turn.thread.id = added.chatId
+                    turn.thread.title = NEW_TITLE
+                    turn.titling = true
+                    emit(turn, TurnEvent.Current(added.chatId, NEW_TITLE))
                 }
-            } else {
-                Added(chatId, web.addMessage(chatId, "user", turn.take.text, meta))
+                own.launch { title(turn, added.chatId, chatModel) }
             }
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (error: Exception) {
-            turn.written.complete(null)
-            post { fail(turn, failureOf(error)) }
-            return
+        } else {
+            if (hasSeveralModels(web.chat(chatId))) return state { fail(turn, Failure.ModelFailed) }
+            Added(chatId, web.addMessage(chatId, "user", turn.take.text, meta))
         }
         turn.written.complete(added)
-        readBack(turn.thread)
-        state { turn.asked = true }
-        if (!call.respond(turn.take)) post { fail(turn, Failure.VoiceUnavailable) }
+        try {
+            readBack(turn.thread)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // The voice keeps the lines it had.
+        }
+        // A newer take asks for the answer instead: it hears this one too.
+        val current = state {
+            turn.asked = true
+            (turns.lastOrNull() === turn).also { if (!it) end(turn, TurnEvent.Replaced) }
+        }
+        if (current && !call.respond(turn.take)) state { fail(turn, Failure.VoiceUnavailable) }
     }
 
     /** In the background: the answer never waits for it, and its failure changes nothing. */
@@ -371,7 +454,35 @@ class Conversation(
     }
 
     private fun receive(event: CallEvent) {
-        onCall(event)
+        try {
+            onCall(event)
+        } catch (_: Exception) {
+            // A listener changes nothing here.
+        }
+        try {
+            take(event)
+        } catch (_: Exception) {
+            turnOf(event)?.let(::broken)
+        }
+    }
+
+    private fun turnOf(event: CallEvent): Turn? = when (event) {
+        is CallEvent.Audio -> voices[event.responseId]?.turn
+        is CallEvent.ResponseDone -> voices[event.responseId]?.turn
+        is CallEvent.FunctionRequested -> turns.lastOrNull { it.take.lastItemId == event.itemId }
+        else -> null
+    }
+
+    /** Something failed while handling an event of this take. */
+    private fun broken(turn: Turn) {
+        playing?.takeIf { it.turn === turn }?.let {
+            it.silenced = true
+            stopHearing(it)
+        }
+        fail(turn, Failure.VoiceUnavailable)
+    }
+
+    private fun take(event: CallEvent) {
         when (event) {
             is CallEvent.Opened -> {
                 voiceModel = event.model
@@ -403,7 +514,7 @@ class Conversation(
         val turn = byCall ?: byItem ?: working?.takeIf { event.requested }
         val aboutWork = byCall != null || (byItem == null && turn != null)
         if (byCall != null) byCall.awaitingVoice = false
-        voices[event.responseId] = Voice(event.responseId, turn, aboutWork)
+        voices[event.responseId] = Voice(event.responseId, turn, aboutWork, byCall != null)
     }
 
     private fun play(voice: Voice, pcm: ByteArray) {
@@ -427,20 +538,28 @@ class Conversation(
         refresh(thread)
         val turn = voice.turn ?: return
         when {
-            voice.delegatedWork || voice.delegated -> {
-                turn.speech += voice
-                saveSpeech(turn)
-            }
+            voice.delegatedWork || voice.delegated -> keep(turn, voice)
             !event.continues -> reply(turn, voice, event.status)
         }
         settle(turn)
+    }
+
+    /** What the voice said about a delegated work. */
+    private fun keep(turn: Turn, voice: Voice) {
+        // Nothing was submitted: what the voice explains becomes a message of its own, as in the page.
+        if (voice.followUp && turn.messageId == null) {
+            if (voice.texts.isNotEmpty()) writeReply(turn, voice) {}
+        } else {
+            turn.speech += voice
+            saveSpeech(turn)
+        }
     }
 
     /** The voice answered by itself: what it said becomes the message of the assistant. */
     private fun reply(turn: Turn, voice: Voice, status: String) {
         val text = voice.texts.values.joinToString("\n")
         if (text.isBlank()) {
-            if (!voice.interrupted) fail(turn, Failure.VoiceUnavailable)
+            if (voice.interrupted) end(turn, TurnEvent.Replaced) else fail(turn, Failure.VoiceUnavailable)
             return
         }
         // Decided now: nothing more will be said about this take.
@@ -473,25 +592,34 @@ class Conversation(
     }
 
     private fun writeReply(turn: Turn, voice: Voice, then: (Exception?) -> Unit) {
-        val meta = speechOf(voice, voice.interrupted, null)
+        val meta = speechOf(voice, voice.interrupted, turn.callId)
         val text = voice.texts.values.joinToString("\n")
+        val cut = voice.interrupted
+        turn.writing++
         writes.trySend {
-            val added = turn.written.await() ?: return@trySend
+            var failure: Exception? = null
+            var written = false
             try {
+                val added = turn.written.await() ?: return@trySend
                 val id = web.addMessage(added.chatId, "assistant", text, meta, added.messageId)
                 state {
                     voice.writtenTo = added.chatId to id
                     // It may have been cut while being written.
-                    if (voice.interrupted) rewrite(voice)
+                    if (voice.interrupted && !cut) rewrite(voice)
                 }
+                written = true
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                post { then(error) }
-                return@trySend
+                failure = error
+            } finally {
+                post {
+                    turn.writing--
+                    if (written || failure != null) then(failure)
+                    settle(turn)
+                }
             }
-            post { then(null) }
-            readBack(turn.thread)
+            if (written) readBack(turn.thread)
         }
     }
 
@@ -536,7 +664,6 @@ class Conversation(
         turn.calls = lostCalls
         val previous = working?.takeIf { it.thread === turn.thread && !it.ended }
         working = turn
-        call.dropUnspokenResults()
         val before = delegation
         delegation = own.launch {
             before?.join()
@@ -588,22 +715,46 @@ class Conversation(
         val follower = state { previous.follower.takeUnless { previous.ended } } ?: return true
         follower.cancel()
         follower.join()
-        if (!web.cancel(chatId)) {
+        val messageId = state { previous.messageId } ?: return true
+        // Read before the stop: afterwards, a stopped answer without tool call reads as a finished one.
+        val message = try {
+            branch(web.chat(chatId), messageId).lastOrNull()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
+        if (message != null && answerState(message) == AnswerState.Completed) {
+            freshen(previous.thread)
+            val text = visibleText(message)
+            state { finish(previous, "completed", text, TurnEvent.Answer(text)) }
+        } else if (web.cancel(chatId)) {
             state {
-                previous.stopUnconfirmed = true
-                val messageId = previous.messageId ?: return@state
+                call.result(previous.callId!!, "cancelled", "Superseded by a new request.", speak = false)
+                writes.trySend { web.saveVoice(chatId, messageId, buildJsonObject { put("superseded", true) }) }
+                end(previous, TurnEvent.Replaced)
+            }
+        } else {
+            state {
                 previous.follower = own.launch { follow(previous, chatId, messageId) }
                 working = previous
             }
             return false
         }
-        state {
-            call.result(previous.callId!!, "cancelled", "Superseded by a new request.", speak = false)
-            val messageId = previous.messageId!!
-            writes.trySend { web.saveVoice(chatId, messageId, buildJsonObject { put("superseded", true) }) }
-            end(previous)
-        }
         return true
+    }
+
+    /** Reads the chat again before going on; a failure keeps the lines known. */
+    private suspend fun freshen(of: Thread) {
+        val done = CompletableDeferred<Unit>()
+        writes.trySend {
+            try {
+                readBack(of)
+            } finally {
+                done.complete(Unit)
+            }
+        }
+        done.await()
     }
 
     /** Ends a delegated request that brought no answer, and lets the voice say so. */
@@ -624,15 +775,12 @@ class Conversation(
         val failed = "The backend request did not complete successfully."
         try {
             var approval = false
-            web.follow(chatId, messageId).collect { seen ->
-                var progress = seen
-                if (seen.state == AnswerState.Cancelled && state { turn.stopUnconfirmed }) {
-                    // The stop never happened: the message itself says whether it was.
-                    val message = branch(web.chat(chatId), messageId).lastOrNull()
-                    progress = Progress(seen.text, answerState(message))
-                }
+            web.follow(chatId, messageId).collect { progress ->
+                // The voice knows the outcome before it is asked to say it.
+                if (progress.state != AnswerState.Working && progress.state != AnswerState.Approval) freshen(turn.thread)
                 state {
                     val waiting = progress.state == AnswerState.Approval
+                    if (approval && progress.state == AnswerState.Working) emit(turn, TurnEvent.Working)
                     if (waiting && !approval) {
                         emit(turn, TurnEvent.Approval)
                         if (!turn.muted) call.announce("approval")
@@ -647,7 +795,6 @@ class Conversation(
                     }
                 }
             }
-            refresh(turn.thread)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
@@ -661,14 +808,30 @@ class Conversation(
         silence()
         lostCalls++
         turns.forEach { it.awaitingVoice = false }
-        open.filter { !it.done && !it.delegatedWork && !it.delegated }.forEach { voice ->
+        voices.clear()
+        open.filter { !it.done }.forEach { voice ->
             val turn = voice.turn ?: return@forEach
             voice.interrupted = true
-            if (voice.texts.isNotEmpty()) writeReply(turn, voice) {}
+            if (voice.delegatedWork || voice.delegated) {
+                keep(turn, voice)
+            } else if (voice.texts.isNotEmpty()) {
+                writeReply(turn, voice) { error -> reported(turn, voice, error, callFailure(cause)) }
+            }
         }
-        voices.clear()
-        val failure = if (cause is SessionExpired) Failure.SessionExpired else Failure.VoiceUnavailable
-        turns.filter { it.asked && it.callId == null && !it.ended }.forEach { fail(it, failure) }
+        val failure = callFailure(cause)
+        turns.filter { it.asked && it.callId == null && it.writing == 0 }.forEach { fail(it, failure) }
         turns.forEach(::settle)
+        closings.value++
+    }
+
+    /** A reply cut by the loss of the call: the badge still shows what was said, unless [closing] failed it. */
+    private fun reported(turn: Turn, voice: Voice, error: Exception?, lost: Failure) {
+        if (error != null) {
+            fail(turn, failureOf(error))
+        } else if (closing) {
+            end(turn, TurnEvent.Answer(voice.texts.values.joinToString("\n")))
+        } else {
+            fail(turn, lost)
+        }
     }
 }
