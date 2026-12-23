@@ -62,6 +62,18 @@ class HistoryTest {
     }
 
     @Test
+    fun withRunsThatNoMessageNamesOnlyAnExplicitlyOpenAnswerWithoutRunIsExpected() {
+        fun message(id: String, fields: String) = """"$id":{"role":"assistant"$fields}"""
+        val messages = listOf(
+            message("dead", ""","done":false,"meta":{"run_id":"old"}"""),
+            message("silent", ""),
+            message("live", ""","done":false"""),
+        ).joinToString()
+        val chat = obj("""{"run_ids":["r1"],"chat":{"history":{"messages":{$messages}}}}""")
+        assertEquals(setOf("live"), expectedAnswers(chat))
+    }
+
+    @Test
     fun aChatWithSeveralModelsIsKnownBeforeAnyWriting() {
         assertTrue(hasSeveralModels(obj("""{"chat":{"models":["a","b"]}}""")))
         assertTrue(hasSeveralModels(obj("""{"chat":{"models":["a","a"]}}""")))

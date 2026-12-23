@@ -137,6 +137,8 @@ internal fun expectedAnswers(chat: JsonObject): Set<String> {
     }
     val approvals = open.filter { answerState(it.second) == AnswerState.Approval }.map { it.first }
     if (runs.isEmpty()) return approvals.toSet()
-    val running = open.filter { it.second["meta"].field("run_id").text() in runs }.ifEmpty { open }
+    // Else, as `has_active_response` of the server: only an explicitly open reply that no run names.
+    val running = open.filter { it.second["meta"].field("run_id").text() in runs }
+        .ifEmpty { open.filter { it.second["done"].flag() == false && it.second["meta"].field("run_id").text() == null } }
     return (running.map { it.first } + approvals).toSet()
 }

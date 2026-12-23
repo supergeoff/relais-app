@@ -45,8 +45,6 @@ data class Line(val role: String, val content: String)
 /** The commands the server accepts, each with exactly its fields: any other one ends the call. */
 sealed class Command(private val type: String) {
     class Append(val pcm24k: ByteArray) : Command("input_audio_buffer.append")
-    data object Commit : Command("input_audio_buffer.commit")
-    data object Clear : Command("input_audio_buffer.clear")
     data object Ping : Command("bridge.ping")
     data class Cancel(val responseId: String) : Command("response.cancel")
     data class Truncate(val itemId: String, val contentIndex: Long, val audioEndMs: Long) :
@@ -63,7 +61,7 @@ sealed class Command(private val type: String) {
         put("type", type)
         when (val command = this@Command) {
             is Append -> put("audio", Base64.getEncoder().encodeToString(command.pcm24k))
-            Commit, Clear, Ping -> Unit
+            Ping -> Unit
             is Cancel -> put("response_id", command.responseId)
             is Truncate -> {
                 put("item_id", command.itemId)
@@ -122,7 +120,11 @@ interface Bridge {
 }
 
 class SocketBridge(http: OkHttpClient) : Bridge {
-    private val http = http.forCredentials().newBuilder().callTimeout(java.time.Duration.ZERO).build()
+    // The socket keeps the delays of the client it was given.
+    private val http = http.forCredentials().newBuilder()
+        .callTimeout(java.time.Duration.ZERO)
+        .readTimeout(java.time.Duration.ofMillis(http.readTimeoutMillis.toLong()))
+        .build()
     private val ready = CompletableDeferred<Ready>()
     private val incoming = Channel<JsonObject>(Channel.UNLIMITED)
     private var socket: WebSocket? = null

@@ -27,7 +27,12 @@ class TestClock : Clock() {
     fun advance(seconds: Long) {
         jumped.addAndGet(seconds * 1000)
     }
-    fun ticks() = System.nanoTime() / 1_000_000 + jumped.get()
+    /** How often the time of the delays was read: in an idle pause, once per tick of the phone. */
+    val reads = AtomicLong()
+    fun ticks(): Long {
+        reads.incrementAndGet()
+        return System.nanoTime() / 1_000_000 + jumped.get()
+    }
     override fun instant(): Instant = Instant.ofEpochMilli(System.currentTimeMillis() + jumped.get())
     override fun getZone(): ZoneId = ZoneOffset.UTC
     override fun withZone(zone: ZoneId): Clock = this

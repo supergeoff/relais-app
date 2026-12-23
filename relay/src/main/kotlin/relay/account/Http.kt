@@ -1,6 +1,8 @@
 package relay.account
 
 import java.io.IOException
+import java.net.ConnectException
+import java.net.UnknownHostException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -18,7 +20,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** The server answered, but not with what was expected. */
 class ServerError(val status: Int) : Exception("HTTP $status")
 
-class ServerUnreachable : Exception("server unreachable")
+/** [unsent] says that the request surely never left: the connection itself was refused. */
+class ServerUnreachable(val unsent: Boolean = false) : Exception("server unreachable")
 
 /** A redirect or a cookie could send a token elsewhere, or make the server take the app for a browser. */
 internal fun OkHttpClient.forCredentials(): OkHttpClient = newBuilder()
@@ -27,6 +30,8 @@ internal fun OkHttpClient.forCredentials(): OkHttpClient = newBuilder()
     // OkHttp would silently send a POST again when its reply is lost.
     .retryOnConnectionFailure(false)
     .cookieJar(CookieJar.NO_COOKIES)
+    // A title or a first byte may take longer than the 10 s that OkHttp allows.
+    .readTimeout(java.time.Duration.ofSeconds(30))
     .callTimeout(java.time.Duration.ofSeconds(30))
     .build()
 
@@ -45,8 +50,8 @@ internal fun OkHttpClient.send(request: Request): Pair<Int, String> = try {
 
 private fun OkHttpClient.sendOnce(request: Request): Pair<Int, String> = try {
     newCall(request).execute().use { it.code to it.body.string() }
-} catch (_: IOException) {
-    throw ServerUnreachable()
+} catch (failure: IOException) {
+    throw ServerUnreachable(unsent = failure is ConnectException || failure is UnknownHostException)
 }
 
 internal fun Pair<Int, String>.json(): JsonObject {

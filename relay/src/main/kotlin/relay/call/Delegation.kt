@@ -25,6 +25,7 @@ import relay.account.ServerUnreachable
 import relay.account.SessionExpired
 import relay.account.string
 import relay.link.Failure
+import relay.webui.NEW_TITLE
 import relay.webui.Added
 import relay.webui.AnswerState
 import relay.webui.Asked
@@ -80,7 +81,6 @@ sealed interface TurnEvent {
     data class Failed(val failure: Failure) : TurnEvent
 }
 
-private const val NEW_TITLE = "New Chat"
 private const val KEPT_TURNS = 20
 
 /** How long [Conversation.close] waits for what is being written. */

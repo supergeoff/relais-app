@@ -342,6 +342,9 @@ class EndToEndTest {
         repeat(28) {
             val before = pings()
             clock.advance(30)
+            // Two reads: the second one is of a tick that began after the advance.
+            val read = clock.reads.get()
+            until("a tick of the phone") { clock.reads.get() >= read + 2 }
             until("a ping or the renewal") { pings() > before || first.closed }
             if (!first.closed) minutes = (it + 1) / 2
         }

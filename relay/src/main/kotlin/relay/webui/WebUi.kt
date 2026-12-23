@@ -60,7 +60,7 @@ data class CallTarget(val model: String, val machine: String?)
 sealed interface AskResult
 
 /** [messageId] is the message of the assistant, to be followed. */
-data class Asked(val chatId: String, val messageId: String, val runIds: List<String>) : AskResult
+data class Asked(val chatId: String, val messageId: String) : AskResult
 
 /** Another answer is in progress in this chat. */
 data object Busy : AskResult
@@ -76,7 +76,10 @@ data class Progress(val text: String, val state: AnswerState) {
 private const val POLL = 700L
 private const val SLOW_POLL = 2_000L
 private const val PATIENCE = 30_000L
-private const val NEW_TITLE = "New Chat"
+/** The pauses before each reading of a write that got no reply. */
+private val READ_BACK = longArrayOf(1_000, 2_000, 2_000)
+/** The title the page gives a chat before it has one. */
+internal const val NEW_TITLE = "New Chat"
 
 /**
  * The HTTP requests to Open WebUI. The methods throw [ServerUnreachable] without network,
@@ -139,6 +142,33 @@ class WebUi(
             // Refused when the first one arrived after the reading.
             found(again) ?: throw again
         }
+    }
+
+    /**
+     * A write that must not happen twice. Only one that never left is sent again. Without a reply,
+     * [find] reads the server back a few times: the first request may still be on its way.
+     */
+    private suspend fun <T : Any> once(find: suspend () -> T?, post: suspend () -> T): T {
+        val lost = try {
+            try {
+                return post()
+            } catch (refused: ServerUnreachable) {
+                if (!refused.unsent) throw refused
+            }
+            return post()
+        } catch (failure: Exception) {
+            if (!failure.isPassing() || (failure is ServerUnreachable && failure.unsent)) throw failure
+            failure
+        }
+        for (pause in READ_BACK) {
+            delay(pause)
+            try {
+                find()?.let { return it }
+            } catch (_: ServerUnreachable) {
+            } catch (_: ServerError) {
+            }
+        }
+        throw lost
     }
 
     private fun Exception.isPassing() = this is ServerUnreachable || (this is ServerError && status >= 500)
@@ -246,7 +276,7 @@ class WebUi(
             put("variables", JsonNull)
             put("task_id", JsonNull)
         }
-        return delivered(find = { recent().firstOrNull { id in chatMessages(chat(it.id)) }?.let { Added(it.id, id) } }) {
+        return once(find = { recent().firstOrNull { id in chatMessages(chat(it.id)) }?.let { Added(it.id, id) } }) {
             val chatId = exchange("/api/v1/chats/new", body).field("id").word() ?: throw ServerError(200)
             Added(chatId, id)
         }
@@ -384,21 +414,16 @@ class WebUi(
         val session = sessionId
         val responseId = newId()
         val body = completion(chatId, content, thread, question, model, entries[model], responseId, session)
-        return delivered(
-            find = {
-                val after = chat(chatId)
-                Asked(chatId, responseId, after["run_ids"].items().mapNotNull { it.word() })
-                    .takeIf { responseId in chatMessages(after) }
-            },
-        ) { submit(chatId, responseId, body) }
+        return once(find = { Asked(chatId, responseId).takeIf { responseId in chatMessages(chat(chatId)) } }) {
+            submit(chatId, responseId, body)
+        }
     }
 
     private suspend fun submit(chatId: String, responseId: String, body: JsonObject): AskResult {
         val reply = exchange("/api/chat/completions", body).obj()
         if (reply["queued"].flag() == true) return Busy
         if (reply["error"] != null && reply["error"] != JsonNull) throw ServerError(200)
-        val runs = reply["run_ids"].items().mapNotNull { it.word() }.ifEmpty { listOfNotNull(reply["run_id"].word()) }
-        return Asked(chatId, responseId, runs)
+        return Asked(chatId, responseId)
     }
 
     private suspend fun completion(
@@ -632,7 +657,7 @@ class WebUi(
      * Titles and tags a chat created by the voice, as `generateVoiceChatMetadata` does, unless its
      * title changed. A failure changes nothing for the exchange, so nothing is thrown.
      */
-    suspend fun title(chatId: String, model: String, content: String, initialTitle: String = NEW_TITLE) {
+    suspend fun title(chatId: String, model: String, content: String) {
         try {
             val ui = settings()
             val request = buildJsonObject {
@@ -650,12 +675,14 @@ class WebUi(
                     generate("title", request)["title"].word()
                 } catch (_: ServerError) {
                     null
+                } catch (_: ServerUnreachable) {
+                    null
                 }
             } else {
                 null
             }
             val path = "/api/v1/chats/${segment(chatId)}"
-            if (chat(chatId).string("title") == initialTitle) {
+            if (chat(chatId).string("title") == NEW_TITLE) {
                 exchange(path, buildJsonObject { putJsonObject("chat") { put("title", title ?: content.take(100)) } })
             }
             if (ui["autoTags"].flag() ?: true) {

@@ -24,7 +24,7 @@ import relay.account.string
 
 /** What one take, from `start` to `send`, gave. */
 sealed interface Take {
-    data class Understood(val text: String, val lastItemId: String, val itemIds: List<String>) : Take
+    data class Understood(val text: String, val lastItemId: String) : Take
     data object NotUnderstood : Take
 
     /** The call failed, or the text would be partial. */
@@ -554,7 +554,7 @@ class Call(
         return when {
             spoken.isEmpty() -> Take.NotUnderstood
             ended.partial || segments.any { it.failed } -> Take.Unavailable
-            else -> Take.Understood(spoken.joinToString(" ") { it.text }, spoken.last().itemId, spoken.map { it.itemId })
+            else -> Take.Understood(spoken.joinToString(" ") { it.text }, spoken.last().itemId)
         }
     }
 

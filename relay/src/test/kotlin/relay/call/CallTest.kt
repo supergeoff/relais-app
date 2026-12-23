@@ -135,7 +135,6 @@ class CallTest {
         val take = assertIs<Take.Understood>(result.await())
         assertEquals("the first half the second half", take.text)
         assertEquals("b", take.lastItemId)
-        assertEquals(listOf("a", "b"), take.itemIds)
         assertTrue(rig.sent.isEmpty(), "nothing is asked before the caller asks")
         rig.call.respond(take)
         runCurrent()
@@ -593,7 +592,7 @@ class CallTest {
     fun respondSaysNoForAnUnknownTakeOrAClosedCall() = runTest {
         val rig = Rig(this)
         val take = rig.understood("a", "one")
-        assertFalse(rig.call.respond(Take.Understood("x", "never", listOf("never"))))
+        assertFalse(rig.call.respond(Take.Understood("x", "never")))
         rig.call.close()
         assertFalse(rig.call.respond(take))
     }

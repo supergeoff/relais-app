@@ -37,6 +37,12 @@ class HttpTest {
     }
 
     @Test
+    fun theServerHasThirtySecondsToAnswer() {
+        assertEquals(30_000, http.readTimeoutMillis)
+        assertEquals(30_000, http.callTimeoutMillis)
+    }
+
+    @Test
     fun aGetIsSentOnceMore() {
         server.enqueue(lost())
         server.enqueue(reply("ok"))

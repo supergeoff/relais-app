@@ -35,6 +35,7 @@ import relay.link.Failure
 import relay.link.FromPhone
 import relay.link.Message
 import relay.link.ToPhone
+import relay.webui.NEW_TITLE
 import relay.webui.WebUi
 import relay.webui.branch
 import relay.webui.visibleText
@@ -765,7 +766,8 @@ class Phone(
         val busy = mic != null || voice != null || switches.isNotEmpty() ||
             turns.any { !it.done && !it.approval && !it.dropped }
         if (busy) return
-        if (opened && !renewed && endsSoon()) {
+        // A turn already answered stays in the list while the voice has not said it: the call must last.
+        if (opened && !renewed && turns.none { !it.approval && !it.dropped } && endsSoon()) {
             // The next take opens a new call. The badge is not told.
             renewed = true
             call.close()
@@ -839,7 +841,7 @@ class Phone(
     }
 
     private fun titled(raw: String?) =
-        shorten(raw.orEmpty().takeUnless { it.isBlank() || it == "New Chat" } ?: NEW_CONVERSATION, TITLE_LIMIT).first
+        shorten(raw.orEmpty().takeUnless { it.isBlank() || it == NEW_TITLE } ?: NEW_CONVERSATION, TITLE_LIMIT).first
 
     /** Reads the lists again. A failed read leaves the old ones. */
     private fun refresh() {

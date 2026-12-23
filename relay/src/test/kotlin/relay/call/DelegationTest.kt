@@ -289,6 +289,9 @@ class DelegationTest {
         fake.failing += "/api/v1/chats/new"
         val rig = Rig(this)
         val turn = rig.ask("Why?")
+        // The recent chats are read back first: the request may have arrived.
+        advanceTimeBy(5_000)
+        runCurrent()
         assertEquals(listOf(Failure.ModelFailed), turn.failures)
         assertTrue(rig.sent("bridge.respond").isEmpty())
         assertTrue(turn.closed)
@@ -585,7 +588,7 @@ class DelegationTest {
     fun nothingWaitsForeverAfterClose() = runTest {
         val rig = Rig(this)
         val turn = rig.ask("one")
-        val take = Take.Understood("x", turn.item, listOf(turn.item))
+        val take = Take.Understood("x", turn.item)
         rig.conversation.close()
         var returned = 0
         backgroundScope.launch { rig.conversation.close(); returned++ }
@@ -664,7 +667,7 @@ class DelegationTest {
         rig.run()
         val before = fake.messages().size
         val turn = mutableListOf<TurnEvent>()
-        val flow = rig.conversation.take(Take.Understood("late", first.item, listOf(first.item)))
+        val flow = rig.conversation.take(Take.Understood("late", first.item))
         backgroundScope.launch { flow.collect { turn += it } }
         rig.run()
         assertEquals(before, fake.messages().size)

@@ -626,6 +626,8 @@ class PhoneTest {
         connect()
         fake.failing += "/api/chat/completions"
         delegate_(ask(1))
+        // The chat is read back first: the request may have arrived.
+        pass(5_000)
         assertEquals(listOf(1 to Failure.ModelFailed), failures)
     }
 
@@ -681,6 +683,26 @@ class PhoneTest {
         ends = { null }
         exchange(2)
         assertEquals(2, bridges.size)
+    }
+
+    @Test
+    fun theRenewalWaitsForTheVoiceOfADelegatedAnswer() = phoneTest {
+        connect()
+        val item = ask(1)
+        val answer = delegate(item)
+        val end = clock.instant().plusSeconds(170)
+        ends = { end }
+        fake.finish(answer, "Done.")
+        pass(3_000)
+        assertEquals(listOf(1 to "Done."), answers)
+        assertTrue(!bridges.single().closed, "the voice has not said the answer yet")
+        server.created("r", "call_id" to "call-$item")
+        server.speak("r", "Done.")
+        server.done("r")
+        run()
+        speaker.finish()
+        pass(1_000)
+        assertTrue(bridges.single().closed)
     }
 
     @Test

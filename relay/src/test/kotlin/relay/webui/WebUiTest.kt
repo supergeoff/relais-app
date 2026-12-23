@@ -65,6 +65,8 @@ class WebUiTest {
     private val asked = mutableListOf<String>()
     private val bodies = mutableMapOf<String, MutableList<JsonObject>>()
     private var offline: () -> Boolean = { false }
+    /** Requests whose connection is refused: they never leave. */
+    private var refused: (okhttp3.Request) -> Boolean = { false }
     private var ids = 0
 
     @BeforeTest
@@ -98,7 +100,10 @@ class WebUiTest {
             override fun withZone(zone: ZoneId): Clock = this
         }
         val http = OkHttpClient.Builder()
-            .addInterceptor { if (offline()) throw IOException("host.example") else it.proceed(it.request()) }
+            .addInterceptor {
+                if (refused(it.request())) throw java.net.ConnectException("host.example")
+                if (offline()) throw IOException("host.example") else it.proceed(it.request())
+            }
             .build()
         val address = server.url("/").toString().trimEnd('/')
         val store = MemoryStore(Stored(address, "s", "access", 4_102_444_800, "refresh"))
@@ -140,7 +145,7 @@ class WebUiTest {
         on("GET /api/v1/chats/c1", chat("q", """"q":$question""", more = """"models":["m"],"machine_id":"box","""))
         on("POST /api/chat/completions", """{"status":true,"chat_id":"c1","run_ids":["r1"]}""")
 
-        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
+        assertEquals(Asked("c1", "id2"), web.ask("c1", "q"))
         val expected = """{"stream":true,"model":"m","messages":[{"role":"system","content":"Be brief."}],
             "params":{"temperature":0.5,"stop":["END","STOP"],"model_controls":{}},
             "filter_ids":["f1"],"tool_ids":["t1","server:x"],"skill_ids":["s1"],"machine_id":"box",
@@ -161,7 +166,7 @@ class WebUiTest {
         on("GET /api/v1/chats/c1", chat("q2", history, more = """"models":["m"],"""))
         on("POST /api/chat/completions", """{"status":true,"run_id":"r2"}""")
 
-        assertEquals(Asked("c1", "id2", listOf("r2")), web.ask("c1", "q2"))
+        assertEquals(Asked("c1", "id2"), web.ask("c1", "q2"))
         val sent = body("POST /api/chat/completions")
         assertEquals(json("""{"follow_up_generation":true}"""), sent["background_tasks"])
         assertEquals("\"m\"", sent["model"].toString())
@@ -388,6 +393,19 @@ class WebUiTest {
         web.title("c1", "m", "Why?")
     }
 
+    @Test
+    fun aTitleThatTakesTooLongLeavesTheQuestionAndTheTags() = test { web ->
+        on("GET /api/v1/users/user/settings", """{"ui":{}}""")
+        on("POST /api/v1/system_model/tags/completions", """{"choices":[{"message":{"content":"{\"tags\":[\"Science\"]}"}}]}""")
+        on("GET /api/v1/chats/c1", done("x"))
+        on("POST /api/v1/chats/c1", "{}")
+        on("POST /api/v1/chats/c1/tags", "[]")
+        refused = { "system_model/title" in it.url.encodedPath }
+        web.title("c1", "m", "Why?")
+        assertEquals(json("""{"chat":{"title":"Why?"}}"""), body("POST /api/v1/chats/c1"))
+        assertEquals(json("""{"name":"Science"}"""), body("POST /api/v1/chats/c1/tags"))
+    }
+
     private val completions = "POST /api/chat/completions"
 
     private fun posts(key: String) = asked.count { it == key }
@@ -403,34 +421,40 @@ class WebUiTest {
         account()
         on("GET /api/v1/chats/c1", open(), accepted())
         replies[completions] = ArrayDeque(listOf(lost()))
-        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
+        assertEquals(Asked("c1", "id2"), web.ask("c1", "q"))
+        assertEquals(1, posts(completions))
+    }
+
+    /** Refuses the first connection to [path] only. */
+    private fun refuseOnce(path: String) {
+        var first = true
+        refused = { it.url.encodedPath == path && first.also { _ -> first = false } }
+    }
+
+    @Test
+    fun aRequestThatNeverLeftIsSentOnceMore() = test { web ->
+        account()
+        on("GET /api/v1/chats/c1", open())
+        on(completions, """{"run_ids":["r1"]}""")
+        refuseOnce("/api/chat/completions")
+        assertEquals(Asked("c1", "id2"), web.ask("c1", "q"))
         assertEquals(1, posts(completions))
     }
 
     @Test
-    fun aRequestThatDidNotArriveIsSentOnceMoreWithTheSameId() = test { web ->
+    fun aRequestWithoutReplyIsReadBackAndNeverSentAgain() = test { web ->
         account()
-        on("GET /api/v1/chats/c1", open())
-        replies[completions] = ArrayDeque(listOf(lost(), reply("""{"run_ids":["r1"]}""")))
-        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
-        val sent = bodies.getValue(completions)
-        assertEquals(2, sent.size)
-        assertEquals(sent[0], sent[1])
-    }
-
-    @Test
-    fun aRequestLostTwiceFailsUnlessTheChatShowsIt() = test { web ->
-        account()
-        on("GET /api/v1/chats/c1", open())
+        on("GET /api/v1/chats/c1", open(), open(), open(), accepted())
         replies[completions] = ArrayDeque(listOf(lost()))
-        assertFailsWith<ServerUnreachable> { web.ask("c1", "q") }
-        assertEquals(2, posts(completions))
+        assertEquals(Asked("c1", "id2"), web.ask("c1", "q"))
+        assertEquals(1, posts(completions))
+        assertEquals(5_000, testScheduler.currentTime)
 
-        // The second one is refused because the first arrived after the reading.
         ids = 1
-        on("GET /api/v1/chats/c1", open(), open(), accepted())
-        replies[completions] = ArrayDeque(listOf(lost(), reply("{}", 409)))
-        assertEquals(Asked("c1", "id2", listOf("r1")), web.ask("c1", "q"))
+        on("GET /api/v1/chats/c1", open())
+        replies[completions] = ArrayDeque(listOf(reply("{}", 504)))
+        assertFailsWith<ServerError> { web.ask("c1", "q") }
+        assertEquals(2, posts(completions))
     }
 
     @Test
@@ -471,10 +495,14 @@ class WebUiTest {
         assertEquals(Added("c9", "id1"), web.create("Why?", json(VOICE), "m"))
         assertEquals(1, posts(key))
 
-        replies[key] = ArrayDeque(listOf(lost(), reply("""{"id":"c10"}""")))
-        assertEquals(Added("c10", "id2"), web.create("Why?", json(VOICE), "m"))
-        val sent = bodies.getValue(key).takeLast(2)
-        assertEquals(sent[0], sent[1])
+        on("GET /api/v1/chats/c9", chat("q", QUESTION))
+        assertFailsWith<ServerUnreachable> { web.create("Why?", json(VOICE), "m") }
+        assertEquals(2, posts(key))
+
+        on(key, """{"id":"c10"}""")
+        refuseOnce("/api/v1/chats/new")
+        assertEquals(Added("c10", "id3"), web.create("Why?", json(VOICE), "m"))
+        assertEquals(3, posts(key))
     }
 
     @Test
