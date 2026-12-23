@@ -31,7 +31,8 @@ import relay.webui.WebUi
 
 private const val HELP = """Usage: badge-relais <commande>
 
-  relais               relie la page du simulateur à Open WebUI ; c'est la commande sans argument
+  relais [--muet]      relie la page du simulateur à Open WebUI ; c'est la commande sans argument
+                       (--muet : la réponse se déroule sans aucun son)
   connexion <adresse>  se connecte à Open WebUI avec le navigateur
   etat                 affiche le compte, l'expiration et la version du serveur
   deconnexion          révoque la session et l'efface
@@ -44,9 +45,14 @@ private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connex
 
 fun main(args: Array<String>) {
     val directory = Path.of(System.getProperty("user.home"), "Library", "Application Support", "badge-relais")
-    val relay = Relay(PORT, CompletableDeferred(), ::defaultLine, ::hasOutput)
+    val relay = if ("--muet" in args) {
+        // As on a Mac without an output: the voice goes on at the real pace, unheard.
+        Relay(PORT, CompletableDeferred(), { null }, { false })
+    } else {
+        Relay(PORT, CompletableDeferred(), ::defaultLine, ::hasOutput)
+    }
     val finished = CountDownLatch(1)
-    if (args.isEmpty() || args.toList() == listOf("relais")) {
+    if (args.isEmpty() || args[0] == "relais") {
         // Ctrl-C: the relay closes its link, its call and its sound before the program ends.
         Runtime.getRuntime().addShutdownHook(
             Thread {
@@ -71,7 +77,7 @@ internal fun succeeds(program: List<String>, seconds: Long = 5): Boolean = runCa
 internal fun command(args: List<String>, directory: Path, out: (String) -> Unit, relay: Relay? = null, open: (String) -> Boolean): Int {
     val name = args.firstOrNull() ?: "relais"
     val known = when (name) {
-        "relais" -> args.size <= 1
+        "relais" -> args.size <= 1 || args.drop(1) == listOf("--muet")
         "connexion" -> args.size == 2
         "etat", "deconnexion", "modeles" -> args.size == 1
         "essai" -> if (args.getOrNull(1) == "--modele") args.size > 3 else args.size > 1

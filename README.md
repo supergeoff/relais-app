@@ -35,7 +35,7 @@ Le navigateur s'ouvre et vous approuvez la connexion.
 mise exec -- mac/build/install/badge-relais/bin/badge-relais relais      # « relais » peut être omis
 ```
 
-Ctrl-C arrête le relais. Il n'écoute que sur `127.0.0.1:8766` et n'accepte que la page du simulateur. La voix sort sur la sortie audio par défaut du Mac.
+Ctrl-C arrête le relais. Il n'écoute que sur `127.0.0.1:8766` et n'accepte que la page du simulateur. La voix sort sur la sortie audio par défaut du Mac. Avec `relais --muet`, la réponse se déroule sans aucun son.
 
 ## Lancer le simulateur
 
