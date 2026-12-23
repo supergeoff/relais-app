@@ -1,28 +1,16 @@
 package relay.mac
 
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Clock
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import relay.account.ServerError
-import relay.account.ServerUnreachable
 import relay.call.BridgeFailed
 import relay.call.Call
 import relay.call.CallEvent
@@ -58,61 +46,6 @@ internal fun readWav(file: ByteArray): ByteArray? {
         at = start + size + size % 2
     }
     return null
-}
-
-/** [listed] is all the server has; [usable] leaves out what a call cannot or should not take. */
-internal class Models(
-    val listed: Set<String>,
-    val usable: List<String>,
-    val chosen: String?,
-    /** The default choices that were passed over, with why. */
-    val discarded: List<Pair<String, String>>,
-)
-
-/**
- * The server's models, and the default choice: the account's first default, else the server's, else
- * the first one listed. As in the web page (`resolveDefaultModelIds`), a default must be listed and
- * not hidden. An `agent:` model needs a machine.
- */
-internal suspend fun models(http: OkHttpClient, server: String, token: String, choose: Boolean = true): Models {
-    val client = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
-    suspend fun get(path: String): JsonElement = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url("$server$path").header("Authorization", "Bearer $token").build()
-        val (status, body) = try {
-            client.newCall(request).execute().use { it.code to it.body.string() }
-        } catch (_: IOException) {
-            throw ServerUnreachable()
-        }
-        if (status != 200) throw ServerError(status)
-        runCatching { Json.parseToJsonElement(body) }.getOrElse { throw ServerError(status) }
-    }
-    fun JsonElement?.field(name: String) = (this as? JsonObject)?.get(name)
-    fun JsonElement?.items() = (this as? JsonArray).orEmpty()
-    fun JsonElement?.text() = (this as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
-
-    val entries = get("/api/models").field("data").items().mapNotNull { model ->
-        val hidden = model.field("info").field("meta").field("hidden") as? JsonPrimitive
-        model.field("id").text()?.let { it to (hidden?.booleanOrNull == true) }
-    }.toMap()
-    val usable = entries.filter { (id, hidden) -> !hidden && !id.startsWith("agent:") }.keys.toList()
-
-    val discarded = linkedMapOf<String, String>()
-    fun first(preferences: List<String>): String? = preferences.firstOrNull { id ->
-        val reason = when {
-            id.startsWith("agent:") -> "agent"
-            id !in entries -> "absent de la liste"
-            entries[id] == true -> "caché"
-            else -> null
-        }
-        if (reason != null) discarded[id] = reason
-        reason == null
-    }
-
-    // With a model given by the user, the defaults are not even asked for.
-    val chosen = if (!choose) null else first(get("/api/v1/users/user/settings").field("ui").field("models").items().mapNotNull { it.text() })
-        ?: first(get("/api/config").field("default_models").text().orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() })
-        ?: usable.firstOrNull()
-    return Models(entries.keys, usable, chosen, discarded.toList())
 }
 
 private class Seen {

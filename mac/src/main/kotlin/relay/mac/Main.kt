@@ -6,6 +6,7 @@ import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.minutes
@@ -24,6 +25,7 @@ import relay.account.revoke
 import relay.call.Auth
 import relay.call.Call
 import relay.call.SocketBridge
+import relay.webui.WebUi
 
 private const val HELP = """Usage: badge-relais <commande>
 
@@ -120,7 +122,10 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                     }
                     "modeles", "essai" -> {
                         val server = store.load()?.server ?: return@runBlocking fail(HOW_TO_SIGN_IN)
-                        val known = models(http, server, session.token(5.minutes), choose = model == null)
+                        // Renewed here when needed, as the call asks for the same margin.
+                        session.token(5.minutes)
+                        val known = WebUi(session, http, clock, { UUID.randomUUID().toString() })
+                            .models(choose = model == null)
                         if (model != null && model !in known.listed) {
                             return@runBlocking fail(
                                 "Le modèle $model n'est pas dans la liste du serveur. Voyez : badge-relais modeles",

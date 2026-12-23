@@ -123,6 +123,9 @@ class Session(private val store: SessionStore, http: OkHttpClient, private val c
         return reply.credentials(stored.server).also(store::save)
     }
 
+    /** The address of the signed-in server, without trailing slash. */
+    fun server(): String = store.load()?.server ?: throw SessionExpired()
+
     suspend fun accountName(): String {
         val reply = authorized { server, request -> request.url("$server/api/v1/auths/") }
         if (reply.first == 401) throw SessionExpired()
