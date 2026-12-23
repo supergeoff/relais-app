@@ -102,6 +102,7 @@ internal suspend fun trial(call: Call, files: List<Pair<String, ByteArray>>, clo
                 }
                 is CallEvent.Opened -> say("Appel ouvert.")
                 is CallEvent.SegmentStarted -> seen.segments++
+                is CallEvent.Interrupted -> Unit
                 is CallEvent.ResponseStarted -> {
                     if (!event.requested) say("Réponse arrivée sans demande.")
                     if (event.itemId != null && event.itemId == seen.itemId && event.callId == null) {

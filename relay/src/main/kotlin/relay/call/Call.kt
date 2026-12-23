@@ -58,6 +58,9 @@ sealed interface CallEvent {
     data class FunctionRequested(val responseId: String, val callId: String, val itemId: String?, val request: String) :
         CallEvent
 
+    /** [Call.interrupt] cancelled this response: its sound is dropped from now on. */
+    data class Interrupted(val responseId: String) : CallEvent
+
     /** A non-fatal error from the server. */
     data object Warning : CallEvent
 
@@ -83,6 +86,8 @@ private val RETRIES = listOf(2_000L, 4_000L)
 private val LASTING = setOf(Refusal.DISABLED, Refusal.NOT_ALLOWED, Refusal.MODEL, Refusal.SETUP)
 private const val VOICE_BLOCK = 1_920 // 40 ms at 24 kHz
 private const val MAX_HELD = 30 * 48_000
+/** A `mute` older than this was not the first half of an interruption. */
+private const val MUTE_THEN_START = 1_000L
 
 /**
  * One voice call at a time with the server, opened by the first take and again after it closed.
@@ -124,14 +129,21 @@ class Call(
         var silences = 0
     }
 
-    private class Response(val inputId: String?, val callId: String?) {
+    private class Response(val id: String, val inputId: String?, val callId: String?, val status: Boolean) {
         var done = false
+        var interrupted = false
+        /** Samples received, per item and content index. */
+        val sound = LinkedHashMap<Pair<String, Long>, Long>()
+        /** Transcripts that have no final text yet. */
+        val drafts = LinkedHashMap<String, String>()
         var audio = false
         var idle = false
         var spoke = false
         var animation = false
         var delegated = false
     }
+
+    private class Muted(val responseId: String, val samples: Long, val at: Long)
 
     /** The state of one connection, dropped as a whole. */
     private inner class Connection {
@@ -145,6 +157,9 @@ class Call(
         val functions = mutableSetOf<String>()
         val queue = ArrayDeque<Command>()
         var requested = false
+        var sent: Command? = null
+        var cancelNext = false
+        var muted: Muted? = null
         var current: Response? = null
         var sentContext = emptyList<Line>()
         var lastPing = 0L
@@ -258,6 +273,58 @@ class Call(
     fun playbackIdle(responseId: String) = act {
         connection?.responses?.get(responseId)?.idle = true
         flush()
+    }
+
+    /** The sound was cut after [playedSamples] of this response: nothing is cancelled. */
+    fun mute(responseId: String?, playedSamples: Long) = act {
+        val open = connection ?: return@act
+        open.muted = responseId?.let { Muted(it, playedSamples, clock.millis()) }
+    }
+
+    /**
+     * Cancels the response under way, at `response.created` if it is still awaited, and drops its sound.
+     * Right after a [mute], the server is also told how much of that response was heard.
+     */
+    fun interrupt() = act {
+        val open = connection ?: return@act
+        val bridge = open.bridge ?: return@act
+        open.queue.removeAll { it is Command.Status || it is Command.AnimationRespond }
+        if (open.requested) open.cancelNext = true
+        open.current?.takeIf { !it.done && !it.interrupted }?.let { cancel(bridge, it) }
+        open.responses.values.forEach { it.idle = true }
+        val muted = open.muted
+        open.muted = null
+        val heard = muted?.takeIf { clock.millis() - it.at <= MUTE_THEN_START }
+        val response = open.responses[heard?.responseId]
+        // An announcement of the state is never truncated.
+        if (heard != null && response != null && !response.status) {
+            var left = heard.samples.coerceAtLeast(0)
+            response.sound.forEach { (item, samples) ->
+                val played = minOf(left, samples)
+                left -= played
+                bridge.send(Command.Truncate(item.first, item.second, played * 1000 / 24_000))
+            }
+        }
+        flush()
+    }
+
+    private fun cancel(bridge: Bridge, response: Response) {
+        response.interrupted = true
+        response.idle = true
+        bridge.send(Command.Cancel(response.id))
+        out.trySend(CallEvent.Interrupted(response.id))
+    }
+
+    /** Asks the voice to announce a state of the delegated work. */
+    fun announce(status: String) = act {
+        val open = connection ?: return@act
+        if (Command.Status(status) !in open.queue) open.queue.add(Command.Status(status))
+        flush()
+    }
+
+    /** A newer delegation replaces the results that still wait to be spoken. */
+    fun dropUnspokenResults() = act {
+        connection?.queue?.removeAll { it is Command.RespondResult }
     }
 
     /** Throws the take away with its call: nothing of it can be written, and the next call is new. */
@@ -447,6 +514,7 @@ class Call(
         val command = open.queue.removeFirstOrNull() ?: return
         syncContext(open)
         open.requested = true
+        open.sent = command
         bridge.send(command)
     }
 
@@ -533,23 +601,45 @@ class Call(
                 val callId = metadata?.string("call_id")
                 val ours = open.requested
                 open.requested = false
-                open.current = Response(inputId, callId).also { open.responses[id] = it }
+                val created = Response(id, inputId, callId, ours && open.sent is Command.Status)
+                open.current = created
+                open.responses[id] = created
                 out.trySend(CallEvent.ResponseStarted(id, inputId, callId, ours))
+                if (open.cancelNext) {
+                    open.cancelNext = false
+                    open.bridge?.let { cancel(it, created) }
+                }
             }
             "response.output_audio.delta" -> {
                 val id = event.text("response_id")
-                open.responses[id]?.let {
-                    it.audio = true
-                    it.idle = false
-                }
                 val pcm = Base64.getDecoder().decode(event.text("delta"))
                 val index = event.long("content_index") ?: 0
-                out.trySend(CallEvent.Audio(id, event.text("item_id"), index, pcm))
+                val item = event.text("item_id")
+                open.responses[id]?.let {
+                    if (it.interrupted) return
+                    it.audio = true
+                    it.idle = false
+                    it.sound[item to index] = (it.sound[item to index] ?: 0) + pcm.size / 2
+                }
+                out.trySend(CallEvent.Audio(id, item, index, pcm))
             }
             "response.output_audio_transcript.done" -> {
                 val id = event.text("response_id")
-                open.responses[id]?.spoke = true
-                out.trySend(CallEvent.Said(id, event.text("item_id"), event.text("transcript")))
+                val item = event.text("item_id")
+                open.responses[id]?.let {
+                    it.spoke = true
+                    it.drafts -= item
+                }
+                out.trySend(CallEvent.Said(id, item, event.text("transcript")))
+            }
+            "response.output_audio_transcript.delta" -> {
+                // Only kept in case the response is cut: a partial event is no reason to end the call.
+                val item = event.string("item_id")
+                val delta = event.string("delta")
+                val response = open.responses[event.string("response_id")]
+                if (item != null && delta != null && response != null) {
+                    response.drafts[item] = response.drafts[item].orEmpty() + delta
+                }
             }
             "response.output_item.done" -> item(open, event)
             "response.done" -> {
@@ -559,8 +649,11 @@ class Call(
                 var continues = false
                 open.responses[id]?.let {
                     it.done = true
+                    // A cut response may end without the final text of what it said.
+                    it.drafts.forEach { (item, text) -> out.trySend(CallEvent.Said(id, item, text)) }
+                    it.drafts.clear()
                     // A gesture alone answers nothing: the voice is asked to go on.
-                    if (it.animation && !it.spoke && !it.delegated && status == "completed") {
+                    if (it.animation && !it.spoke && !it.delegated && !it.interrupted && status == "completed") {
                         open.queue.add(Command.AnimationRespond(id))
                         continues = true
                     }
