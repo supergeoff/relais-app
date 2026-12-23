@@ -67,7 +67,9 @@ fun answerState(message: JsonObject?): AnswerState {
     return when {
         pending.any { it.string("status") in WAITING || it.string("name") == "ask_user" } -> AnswerState.Approval
         // A stopped call stays without result, so this comes before the pending calls.
-        message["done"].flag() == true && output.any { it.string("status") == "incomplete" } -> AnswerState.Cancelled
+        // A text cut by the length limit is "incomplete" too: only a tool call tells a stop.
+        message["done"].flag() == true &&
+            output.any { it.string("type") == "function_call" && it.string("status") == "incomplete" } -> AnswerState.Cancelled
         pending.isNotEmpty() || message["done"].flag() != true -> AnswerState.Working
         else -> AnswerState.Completed
     }
@@ -117,4 +119,24 @@ private fun line(role: String, message: JsonObject): String {
     val source = if (spoken) "Historical voice transcript, not current task status" else "Chat model"
     val head = "[$source; message_id=${message.string("id")}; state=$label]\n${if (label == "completed") content else ""}"
     return if (speech.isEmpty()) head else "$head\n[Historical voice transcript, not current task status]\n$speech"
+}
+
+/** Several answers side by side, which the relay does not do. Known before writing a question. */
+fun hasSeveralModels(chat: JsonObject): Boolean =
+    chat["chat"].field("models").items().count { !it.text().isNullOrBlank() } > 1
+
+/**
+ * The answers of the assistant that are still expected. Without any run, only one that waits for an
+ * approval still is: the others are dead. With runs, those of these runs are, when the messages say so.
+ */
+internal fun expectedAnswers(chat: JsonObject): Set<String> {
+    val runs = chat["run_ids"].items().mapNotNull { it.text() }.toSet()
+    val open = chatMessages(chat).mapNotNull { (id, value) ->
+        val message = value as? JsonObject ?: return@mapNotNull null
+        if (message.string("role") != "assistant" || message["done"].flag() == true) null else id to message
+    }
+    val approvals = open.filter { answerState(it.second) == AnswerState.Approval }.map { it.first }
+    if (runs.isEmpty()) return approvals.toSet()
+    val running = open.filter { it.second["meta"].field("run_id").text() in runs }.ifEmpty { open }
+    return (running.map { it.first } + approvals).toSet()
 }

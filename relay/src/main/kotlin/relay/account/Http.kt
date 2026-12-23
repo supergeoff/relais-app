@@ -24,6 +24,8 @@ class ServerUnreachable : Exception("server unreachable")
 internal fun OkHttpClient.forCredentials(): OkHttpClient = newBuilder()
     .followRedirects(false)
     .followSslRedirects(false)
+    // OkHttp would silently send a POST again when its reply is lost.
+    .retryOnConnectionFailure(false)
     .cookieJar(CookieJar.NO_COOKIES)
     .callTimeout(java.time.Duration.ofSeconds(30))
     .build()
@@ -31,8 +33,17 @@ internal fun OkHttpClient.forCredentials(): OkHttpClient = newBuilder()
 internal fun post(url: String, body: JsonObject): Request =
     Request.Builder().url(url).post(body.toString().toRequestBody("application/json".toMediaType())).build()
 
-/** Blocking. Returns the status and the body. */
+/**
+ * Blocking. Returns the status and the body. A connection kept for reuse may be dead, so a request that
+ * changes nothing is sent once more.
+ */
 internal fun OkHttpClient.send(request: Request): Pair<Int, String> = try {
+    sendOnce(request)
+} catch (lost: ServerUnreachable) {
+    if (request.method == "GET") sendOnce(request) else throw lost
+}
+
+private fun OkHttpClient.sendOnce(request: Request): Pair<Int, String> = try {
     newCall(request).execute().use { it.code to it.body.string() }
 } catch (_: IOException) {
     throw ServerUnreachable()

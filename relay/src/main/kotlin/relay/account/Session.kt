@@ -107,15 +107,19 @@ class Session(private val store: SessionStore, http: OkHttpClient, private val c
     private fun refresh(stored: Stored): Stored {
         val requestId = stored.pendingRequestId ?: UUID.randomUUID().toString()
         store.save(stored.copy(pendingRequestId = requestId))
-        val reply = http.send(
-            post(
-                "${stored.server}/api/v1/auths/sessions/refresh",
-                buildJsonObject {
-                    put("refresh_token", stored.refreshToken)
-                    put("request_id", requestId)
-                },
-            ),
+        val request = post(
+            "${stored.server}/api/v1/auths/sessions/refresh",
+            buildJsonObject {
+                put("refresh_token", stored.refreshToken)
+                put("request_id", requestId)
+            },
         )
+        // With the same request id, the server answers a repeated renewal with the same reply.
+        val reply = try {
+            http.send(request)
+        } catch (_: ServerUnreachable) {
+            http.send(request)
+        }
         if (reply.first == 401) {
             store.clear()
             throw SessionExpired()

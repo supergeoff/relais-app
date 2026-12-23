@@ -54,6 +54,16 @@ class SessionTest {
     }
 
     @Test
+    fun aLostRenewalIsSentOnceMoreWithTheSameRequestId() {
+        server.enqueue(lost())
+        server.enqueue(credentials("access-2", "refresh-2", now + 900))
+        assertEquals("access-2", token())
+        val first = server.takeRequest()
+        assertEquals(first.field("request_id"), server.takeRequest().field("request_id"))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
     fun theRequestIdIsStoredBeforeTheRefreshLeaves() {
         var storedAtReceipt: Stored? = null
         server.dispatcher = object : Dispatcher() {
