@@ -113,4 +113,15 @@ class MainTest {
         assertFalse(isNewer("0.14.2"))
         assertFalse(isNewer("0.9.9"))
     }
+
+    @Test
+    fun aTrialRefusesAnotherSoundFormatBeforeAnyCall() {
+        val file = directory.resolve("music.wav")
+        Files.write(file, "not a WAV".toByteArray())
+        assertEquals(1, relay("essai", file.toString()))
+        assertTrue("music.wav n'est pas un fichier WAV PCM 16 bits mono à 16 kHz." in output)
+        assertFalse(directory.toString() in output)
+        assertEquals(2, relay("essai"))
+        assertEquals(2, relay("essai", "--modele", "m"))
+    }
 }

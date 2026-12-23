@@ -1,11 +1,16 @@
 package relay.mac
 
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.system.exitProcess
+import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import relay.account.ServerError
@@ -14,12 +19,17 @@ import relay.account.Session
 import relay.account.SessionExpired
 import relay.account.SignIn
 import relay.account.SignInFailed
+import relay.call.Auth
+import relay.call.Call
+import relay.call.SocketBridge
 
 private const val HELP = """Usage: badge-relais <commande>
 
   connexion <adresse>  se connecte à Open WebUI avec le navigateur
   etat                 affiche le compte, l'expiration et la version du serveur
-  deconnexion          révoque la session et l'efface"""
+  deconnexion          révoque la session et l'efface
+  essai [--modele <id>] <fichier.wav>…
+                       mène un appel vocal avec ces fichiers, sans rien écrire dans le compte"""
 
 private const val SUPPORTED_VERSION = "0.14.2"
 private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connexion <adresse>"
@@ -38,6 +48,7 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
     val known = when (args.firstOrNull()) {
         "connexion" -> args.size == 2
         "etat", "deconnexion" -> args.size == 1
+        "essai" -> if (args.getOrNull(1) == "--modele") args.size > 3 else args.size > 1
         else -> false
     }
     if (!known) {
@@ -47,6 +58,18 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
     fun fail(text: String): Int {
         out(text)
         return 1
+    }
+    val model = args.getOrNull(2).takeIf { args[0] == "essai" && args[1] == "--modele" }
+    val files = if (args[0] != "essai") {
+        emptyList()
+    } else {
+        args.drop(if (model == null) 1 else 3).map { path ->
+            // The name alone: the output is often pasted elsewhere.
+            val name = Path.of(path).fileName.toString()
+            val bytes = runCatching { Files.readAllBytes(Path.of(path)) }.getOrNull()
+                ?: return fail("Fichier illisible : $name")
+            name to (readWav(bytes) ?: return fail("$name n'est pas un fichier WAV PCM 16 bits mono à 16 kHz."))
+        }
     }
     return try {
         val held = lock(directory) ?: return fail("Un relais utilise déjà la session. Arrêtez-le, puis recommencez.")
@@ -80,6 +103,24 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                             out("Attention : ce serveur est plus récent que $SUPPORTED_VERSION, la version prise en charge.")
                         }
                         0
+                    }
+                    "essai" -> {
+                        val server = store.load()?.server ?: return@runBlocking fail(HOW_TO_SIGN_IN)
+                        val chosen = model ?: defaultModel(http, server, session.token(5.minutes))
+                            ?: return@runBlocking fail("Aucun modèle disponible sur ce compte.")
+                        out("Modèle : $chosen")
+                        val calls = Job(coroutineContext.job)
+                        val call = Call(
+                            CoroutineScope(coroutineContext + calls),
+                            clock,
+                            { SocketBridge(http) },
+                            { Auth(server, session.token(5.minutes), chosen) },
+                        )
+                        try {
+                            trial(call, files, clock, out)
+                        } finally {
+                            calls.cancel()
+                        }
                     }
                     else -> when {
                         store.load() == null -> {
