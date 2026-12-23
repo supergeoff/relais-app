@@ -144,30 +144,32 @@ class CallTest {
     }
 
     @Test
-    fun silenceFollowsSendAtTheRealPaceAndTheTakeEndsAfter800Ms() = runTest {
+    fun twoSecondsOfSilenceFollowSendAtOnceAndTheTakeEndsAfter800Ms() = runTest {
         val rig = Rig(this)
         rig.start()
         rig.server.hear("a", "hello")
         val result = rig.end()
-        assertEquals(1, rig.silences())
-        rig.pass(200)
-        assertEquals(2, rig.silences())
-        rig.pass(500)
-        assertEquals(4, rig.silences())
+        assertEquals(10, rig.silences())
+        rig.pass(700)
         assertTrue(result.isActive)
         rig.pass(100)
         assertTrue(result.isCompleted)
         rig.pass(2000)
-        assertEquals(4, rig.silences())
+        assertEquals(10, rig.silences())
         rig.clean()
     }
 
     @Test
-    fun silenceGoesOnWhileASegmentIsOpenThreeSecondsAtMost() = runTest {
+    fun whileASegmentStaysOpenSilenceGoesOnAtTheRealPaceThreeSecondsAtMost() = runTest {
         val rig = Rig(this)
         rig.start()
         rig.server.started("a")
         val result = rig.end()
+        assertEquals(10, rig.silences())
+        rig.pass(200)
+        assertEquals(11, rig.silences())
+        rig.pass(200)
+        assertEquals(12, rig.silences())
         rig.pass(5000)
         assertEquals(15, rig.silences())
         rig.server.transcribed("a", "at last")
@@ -431,7 +433,7 @@ class CallTest {
         assertEquals(0, rig.server.bytesOf(2))
         rig.server.hear("a", "first")
         rig.pass(400)
-        assertEquals(3, rig.silences())
+        assertEquals(10, rig.silences())
         assertEquals(0, rig.server.bytesOf(2))
         rig.pass(400)
         assertEquals("first", assertIs<Take.Understood>(first.await()).text)
@@ -453,7 +455,7 @@ class CallTest {
         rig.say(2)
         rig.pass(600)
         assertEquals(0, rig.server.bytesOf(2))
-        assertEquals(4, rig.silences(), "the first take still needs its silence")
+        assertEquals(13, rig.silences(), "the first take still needs its silence")
         rig.server.stopped("a")
         rig.server.transcribed("a", "first")
         rig.pass(800)
@@ -530,7 +532,9 @@ class CallTest {
         rig.understood("a", "one")
         val before = rig.silences()
         rig.server.started("late")
-        rig.pass(2900)
+        rig.pass(150)
+        assertEquals(before + 10, rig.silences())
+        rig.pass(2750)
         assertEquals(before + 15, rig.silences())
         assertTrue(rig.events.none { it is CallEvent.Closed })
         rig.pass(200)
@@ -539,16 +543,36 @@ class CallTest {
     }
 
     @Test
-    fun noSilenceForALateSegmentUnderTheVoiceOfANewTake() = runTest {
+    fun theVoiceOfANewTakeWaitsForTheEndOfALateSegment() = runTest {
         val rig = Rig(this)
         rig.understood("a", "one")
         rig.server.started("late")
         runCurrent()
-        rig.start()
-        val before = rig.silences()
-        rig.pass(5000)
-        assertEquals(before, rig.silences())
-        assertTrue(rig.events.none { it is CallEvent.Closed }, "the voice of the new take keeps the segment open")
+        rig.call.startTake()
+        rig.say(2)
+        rig.pass(500)
+        assertEquals(0, rig.server.bytesOf(2))
+        rig.server.stopped("late")
+        runCurrent()
+        assertTrue(rig.server.bytesOf(2) > 0)
+        rig.server.transcribed("late", "noise")
+        rig.server.hear("b", "two")
+        assertEquals("two", assertIs<Take.Understood>(rig.end().await()).text)
+        rig.clean()
+    }
+
+    @Test
+    fun aLateSegmentThatStaysOpenEndsTheCallEvenWithATakeWaiting() = runTest {
+        val rig = Rig(this)
+        rig.understood("a", "one")
+        rig.server.started("late")
+        runCurrent()
+        rig.call.startTake()
+        rig.say(2)
+        val result = rig.end()
+        rig.pass(3200)
+        assertEquals(Take.Unavailable, result.await())
+        assertEquals(0, rig.server.bytesOf(2))
     }
 
     @Test

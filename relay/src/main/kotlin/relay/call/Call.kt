@@ -70,6 +70,8 @@ private const val TICK = 100L
 private const val SILENCE_BLOCK = 200L
 private const val MIN_SILENCE = 800L
 private const val MAX_SILENCE = 3_000L
+/** Sent at once when the voice stops: the voice then answers 0.5 to 2 s sooner than at the real pace. */
+private const val SILENCE_BURST = (2_000L / SILENCE_BLOCK).toInt()
 private const val QUIET = 700L
 private const val NO_SPEECH = 1_500L
 private const val TRANSCRIPTION = 15_000L
@@ -333,9 +335,12 @@ class Call(
     /** The take whose voice is being sent: the oldest one without a result. */
     private fun head(): OpenTake? = ending.firstOrNull() ?: take?.takeIf { !it.result.isCompleted }
 
+    /** A segment of no take is still open: the voice sent now would become part of it. */
+    private fun lateOpen() = connection?.late?.values?.any { !it.stopped } == true
+
     private fun voice(of: OpenTake, block: ByteArray) {
         val bridge = connection?.bridge
-        if (bridge != null && of === head()) {
+        if (bridge != null && of === head() && !lateOpen()) {
             bridge.send(Command.Append(block))
         } else if (of.heldBytes + block.size <= MAX_HELD) {
             of.held.add(block)
@@ -348,6 +353,7 @@ class Call(
     /** Sends what the head take holds. If it has ended, its delays start here. */
     private fun release() {
         val bridge = connection?.bridge ?: return
+        if (lateOpen()) return
         val head = head() ?: return
         while (head.held.isNotEmpty()) bridge.send(Command.Append(head.held.removeFirst()))
         head.heldBytes = 0
@@ -381,13 +387,7 @@ class Call(
             val since = ended.since ?: break
             val elapsed = now - since
             val segments = ended.segments.values
-            // Silence at the real pace: the server detects the end of speech in the audio it receives.
-            val more = elapsed < MAX_SILENCE &&
-                (ended.silences * SILENCE_BLOCK < MIN_SILENCE || segments.any { !it.stopped })
-            if (more && elapsed >= ended.silences * SILENCE_BLOCK) {
-                ended.silences++
-                bridge.send(silence())
-            }
+            ended.silences = sendSilence(bridge, ended.silences, elapsed, segments.any { !it.stopped })
             val result = when {
                 segments.isEmpty() -> Take.NotUnderstood.takeIf { elapsed >= NO_SPEECH }
                 segments.any { !it.done } -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed()) else null
@@ -397,17 +397,29 @@ class Call(
             finish(ended, result)
         }
         if (open.late.values.any { it.stopped && now - it.since >= TRANSCRIPTION }) return drop(BridgeFailed())
-        // Never under the voice of a take, which also keeps such a segment open: only silence counts.
         val late = open.late.values.firstOrNull { !it.stopped }
-        if (late != null && head() == null && now - late.since >= late.silences * SILENCE_BLOCK) {
-            if (late.silences * SILENCE_BLOCK >= MAX_SILENCE) return drop(BridgeFailed())
-            late.silences++
-            bridge.send(silence())
+        if (late != null) {
+            if (now - late.since >= MAX_SILENCE) return drop(BridgeFailed())
+            late.silences = sendSilence(bridge, late.silences, now - late.since, open = true)
         }
         flush()
     }
 
-    private fun silence() = Command.Append(ByteArray((SILENCE_BLOCK * 48).toInt()))
+    /**
+     * The server detects the end of speech in the audio it receives. The first 2 s of silence leave at
+     * once, then, while a segment stays [open], the rest at the real pace, 3 s of silence at most.
+     * Returns how many blocks have left, after [sent] of them, [elapsed] ms after the first ones.
+     */
+    private fun sendSilence(bridge: Bridge, sent: Int, elapsed: Long, open: Boolean): Int {
+        var count = sent
+        while (count < MAX_SILENCE / SILENCE_BLOCK && (count < SILENCE_BURST || open) &&
+            elapsed >= (count - SILENCE_BURST + 1) * SILENCE_BLOCK
+        ) {
+            bridge.send(Command.Append(ByteArray((SILENCE_BLOCK * 48).toInt())))
+            count++
+        }
+        return count
+    }
 
     private fun understood(ended: OpenTake): Take {
         val segments = ended.segments.values
@@ -480,7 +492,8 @@ class Call(
                 val id = event.text("item_id")
                 open.hearing += id
                 val head = head()
-                if (head == null) {
+                // A take held behind a late segment has sent nothing that could be heard.
+                if (head == null || lateOpen()) {
                     open.late[id] = Late(clock.millis())
                 } else {
                     head.segments[id] = Segment(id)
@@ -492,6 +505,7 @@ class Call(
                 val id = event.text("item_id")
                 open.late[id]?.stopped = true
                 segment(id)?.stopped = true
+                release()
             }
             "conversation.item.input_audio_transcription.completed",
             "conversation.item.input_audio_transcription.failed",
@@ -501,6 +515,7 @@ class Call(
                 val text = if (failed) "" else event.text("transcript").trim()
                 open.hearing -= id
                 open.late -= id
+                release()
                 if (text.isNotEmpty()) open.heard += id
                 segment(id)?.let {
                     it.stopped = true
