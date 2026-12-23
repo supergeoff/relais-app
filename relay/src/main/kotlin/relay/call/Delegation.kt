@@ -1,5 +1,6 @@
 package relay.call
 
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -86,6 +87,14 @@ private fun failureOf(error: Exception?) = when (error) {
     is SessionExpired -> Failure.SessionExpired
     is ServerUnreachable -> Failure.NoNetwork
     else -> Failure.ModelFailed
+}
+
+/** What a lost call means for the badge: only a loss of the network is told as such. */
+fun callFailure(cause: Throwable?): Failure = when {
+    cause is SessionExpired -> Failure.SessionExpired
+    cause is ServerUnreachable || cause is IOException || (cause as? BridgeFailed)?.loss == Loss.NETWORK ->
+        Failure.NoNetwork
+    else -> Failure.VoiceUnavailable
 }
 
 /**
@@ -771,6 +780,7 @@ class Conversation(
                 if (progress.state != AnswerState.Working && progress.state != AnswerState.Approval) freshen(turn.thread)
                 state {
                     val waiting = progress.state == AnswerState.Approval
+                    if (approval && progress.state == AnswerState.Working) emit(turn, TurnEvent.Working)
                     if (waiting && !approval) {
                         emit(turn, TurnEvent.Approval)
                         if (!turn.muted) call.announce("approval")
@@ -805,23 +815,23 @@ class Conversation(
             if (voice.delegatedWork || voice.delegated) {
                 keep(turn, voice)
             } else if (voice.texts.isNotEmpty()) {
-                writeReply(turn, voice) { error -> reported(turn, voice, error) }
+                writeReply(turn, voice) { error -> reported(turn, voice, error, callFailure(cause)) }
             }
         }
-        val failure = if (cause is SessionExpired) Failure.SessionExpired else Failure.VoiceUnavailable
+        val failure = callFailure(cause)
         turns.filter { it.asked && it.callId == null && it.writing == 0 }.forEach { fail(it, failure) }
         turns.forEach(::settle)
         closings.value++
     }
 
     /** A reply cut by the loss of the call: the badge still shows what was said, unless [closing] failed it. */
-    private fun reported(turn: Turn, voice: Voice, error: Exception?) {
+    private fun reported(turn: Turn, voice: Voice, error: Exception?, lost: Failure) {
         if (error != null) {
             fail(turn, failureOf(error))
         } else if (closing) {
             end(turn, TurnEvent.Answer(voice.texts.values.joinToString("\n")))
         } else {
-            fail(turn, Failure.VoiceUnavailable)
+            fail(turn, lost)
         }
     }
 }

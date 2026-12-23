@@ -80,7 +80,8 @@ private const val NO_SPEECH = 1_500L
 private const val TRANSCRIPTION = 15_000L
 private const val PING = 10_000L
 private const val PONG = 45_000L
-private const val OPENING = 45_000L
+/** For the whole opening, retries included. */
+private const val OPENING = 25_000L
 private val RETRIES = listOf(2_000L, 4_000L)
 /** Refusals that another try would only get again. */
 private val LASTING = setOf(Refusal.DISABLED, Refusal.NOT_ALLOWED, Refusal.MODEL, Refusal.SETUP)
@@ -340,8 +341,29 @@ class Call(
         flush()
     }
 
-    /** Throws the take away with its call: nothing of it can be written, and the next call is new. */
-    suspend fun discard() = close()
+    /**
+     * Throws the take away. While an earlier one, already sent, awaits its result, the voice of the new
+     * one has not left: it is only forgotten, and the call stays. Else the call closes with it, since
+     * the server has heard it, and the next call is new. True when the call was closed.
+     */
+    suspend fun discard(): Boolean {
+        val closes = CompletableDeferred<Boolean>()
+        act {
+            val dropped = take
+            val head = head()
+            if (dropped == null || head == null || head === dropped || dropped.result.isCompleted) {
+                closes.complete(true)
+            } else {
+                ending.remove(dropped)
+                dropped.result.complete(Take.Unavailable)
+                take = null
+                closes.complete(false)
+            }
+        }
+        if (!closes.await()) return false
+        close()
+        return true
+    }
 
     suspend fun close() {
         val closed = CompletableDeferred<Unit>()
@@ -361,26 +383,30 @@ class Call(
         val opening = Connection()
         connection = opening
         opening.jobs += scope.launch {
-            var failure: Throwable = BridgeFailed()
-            for (attempt in 0..RETRIES.size) {
-                if (attempt > 0) delay(RETRIES[attempt - 1])
-                val bridge = bridges()
-                var opened = false
-                try {
-                    val ready = withTimeoutOrNull(OPENING) { bridge.open(auth()) } ?: throw BridgeFailed()
-                    opened = true
-                    act { if (connection === opening) ready(opening, bridge, ready) else scope.launch { bridge.close() } }
-                    return@launch
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (error: Exception) {
-                    failure = error
-                    if (error is SessionExpired || (error as? BridgeFailed)?.refusal in LASTING) break
-                } finally {
-                    if (!opened) withContext(NonCancellable) { bridge.close() }
+            var failure: Throwable? = null
+            var done = false
+            withTimeoutOrNull(OPENING) {
+                for (attempt in 0..RETRIES.size) {
+                    if (attempt > 0) delay(RETRIES[attempt - 1])
+                    val bridge = bridges()
+                    var opened = false
+                    try {
+                        val ready = bridge.open(auth())
+                        opened = true
+                        done = true
+                        act { if (connection === opening) ready(opening, bridge, ready) else scope.launch { bridge.close() } }
+                        break
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (error: Exception) {
+                        failure = error
+                        if (error is SessionExpired || (error as? BridgeFailed)?.refusal in LASTING) break
+                    } finally {
+                        if (!opened) withContext(NonCancellable) { bridge.close() }
+                    }
                 }
             }
-            act { if (connection === opening) drop(failure) }
+            if (!done) act { if (connection === opening) drop(failure ?: BridgeFailed(loss = Loss.TIMEOUT)) }
         }
     }
 
@@ -478,16 +504,16 @@ class Call(
             ended.silences = sendSilence(bridge, ended.silences, elapsed, segments.any { !it.stopped })
             val result = when {
                 segments.isEmpty() -> Take.NotUnderstood.takeIf { elapsed >= NO_SPEECH }
-                segments.any { !it.done } -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed()) else null
+                segments.any { !it.done } -> if (elapsed >= TRANSCRIPTION) return drop(BridgeFailed(loss = Loss.TIMEOUT)) else null
                 elapsed >= MIN_SILENCE && now - maxOf(since, ended.lastStart) >= QUIET -> understood(ended)
                 else -> null
             } ?: break
             finish(ended, result)
         }
-        if (open.late.values.any { it.stopped && now - it.since >= TRANSCRIPTION }) return drop(BridgeFailed())
+        if (open.late.values.any { it.stopped && now - it.since >= TRANSCRIPTION }) return drop(BridgeFailed(loss = Loss.TIMEOUT))
         val late = open.late.values.firstOrNull { !it.stopped }
         if (late != null) {
-            if (now - late.since >= MAX_SILENCE) return drop(BridgeFailed())
+            if (now - late.since >= MAX_SILENCE) return drop(BridgeFailed(loss = Loss.TIMEOUT))
             late.silences = sendSilence(bridge, late.silences, now - late.since, open = true)
         }
         flush()
@@ -556,9 +582,9 @@ class Call(
         try {
             handle(open, event)
         } catch (_: IllegalArgumentException) {
-            drop(BridgeFailed())
+            drop(BridgeFailed(loss = Loss.PROTOCOL))
         } catch (_: NoSuchElementException) {
-            drop(BridgeFailed())
+            drop(BridgeFailed(loss = Loss.PROTOCOL))
         }
         flush()
     }

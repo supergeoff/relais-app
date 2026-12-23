@@ -62,6 +62,12 @@ class FakeWebUi : Dispatcher() {
         if (status == "pending") settle(id)
     }
 
+    /** The tool runs again after the approval. */
+    fun resume(id: String) {
+        tool(id, "completed")
+        chats.values.first { id in it.messages }.runs += "resumed"
+    }
+
     /** The work disappears without finishing. */
     fun stall(id: String) = settle(id)
 

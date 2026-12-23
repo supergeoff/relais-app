@@ -29,10 +29,13 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.IOException
 import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
 import relay.account.MemoryStore
+import relay.account.ServerUnreachable
 import relay.account.Session
+import relay.account.SessionExpired
 import relay.account.Stored
 import relay.link.Failure
 import relay.webui.FakeWebUi
@@ -516,7 +519,7 @@ class DelegationTest {
         val turn = rig.ask("one")
         rig.bridges.single().lose(BridgeFailed(1006))
         rig.run()
-        assertEquals(listOf(Failure.VoiceUnavailable), turn.failures)
+        assertEquals(listOf(Failure.NoNetwork), turn.failures)
         assertTrue(turn.closed)
     }
 
@@ -722,6 +725,58 @@ class DelegationTest {
         assertEquals(listOf("Because."), turn.answers)
         assertEquals(emptyList(), turn.failures)
         assertTrue(turn.closed)
+    }
+
+    @Test
+    fun aTakeWhoseReplyIsStillBeingWrittenIsNotReplaced() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.server.speak("r1", "Because.")
+        rig.run()
+        rig.gate.holdNext = true
+        rig.server.done("r1")
+        rig.run()
+        rig.speaker.finish()
+        rig.run()
+        rig.ask("two")
+        rig.gate.release()
+        rig.run()
+        assertEquals(listOf("Because."), turn.answers)
+        assertTrue(TurnEvent.Replaced !in turn.events)
+    }
+
+    @Test
+    fun workThatResumesAfterAnApprovalIsReported() = runTest {
+        val rig = Rig(this)
+        val (turn, answer) = rig.working()
+        fake.tool(answer, "pending")
+        rig.pass(3_000)
+        fake.resume(answer)
+        rig.pass(3_000)
+        assertEquals(listOf(TurnEvent.Working, TurnEvent.Approval, TurnEvent.Working), turn.events.filter { it == TurnEvent.Working || it == TurnEvent.Approval })
+        assertEquals(emptyList(), turn.failures)
+    }
+
+    @Test
+    fun aCallRefusedMidwayIsNotReportedAsANetworkLoss() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.bridges.single().lose(BridgeFailed(refusal = Refusal.PROVIDER_LOST))
+        rig.run()
+        assertEquals(listOf(Failure.VoiceUnavailable), turn.failures)
+    }
+
+    @Test
+    fun theCauseOfALostCallGivesOneFailure() {
+        assertEquals(Failure.NoNetwork, callFailure(BridgeFailed(1006)))
+        assertEquals(Failure.NoNetwork, callFailure(IOException()))
+        assertEquals(Failure.NoNetwork, callFailure(ServerUnreachable()))
+        assertEquals(Failure.SessionExpired, callFailure(SessionExpired()))
+        for (loss in listOf(Loss.TIMEOUT, Loss.PROTOCOL, Loss.REFUSED)) {
+            assertEquals(Failure.VoiceUnavailable, callFailure(BridgeFailed(loss = loss)), loss.name)
+        }
+        assertEquals(Failure.VoiceUnavailable, callFailure(null))
     }
 
     @Test
