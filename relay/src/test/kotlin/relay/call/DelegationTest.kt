@@ -12,6 +12,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
@@ -40,9 +42,11 @@ private class FakeSpeaker : Speaker {
     var queued = 0L
     var played = 0L
     var stops = 0
+    var broken = false
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 100)
 
     override fun play(pcm24k: ByteArray) {
+        check(!broken) { "no output" }
         queued += pcm24k.size / 2
     }
 
@@ -61,6 +65,27 @@ private class FakeSpeaker : Speaker {
     fun finish() {
         played = queued
         idle.tryEmit(Unit)
+    }
+}
+
+/** Holds back the next request, and whoever waits for it. */
+private class Gate(private val inner: CoroutineDispatcher) : CoroutineDispatcher() {
+    var holdNext = false
+    private var held: Pair<CoroutineContext, Runnable>? = null
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        if (holdNext) {
+            holdNext = false
+            held = context to block
+        } else {
+            inner.dispatch(context, block)
+        }
+    }
+
+    fun release() {
+        val (context, block) = held!!
+        held = null
+        inner.dispatch(context, block)
     }
 }
 
@@ -89,12 +114,13 @@ class DelegationTest {
         }
         private val http = OkHttpClient()
         private val address = this@DelegationTest.server.url("/").toString().trimEnd('/')
+        val gate = Gate(StandardTestDispatcher(test.testScheduler))
         private val web = WebUi(
             Session(MemoryStore(Stored(address, "s", "access", 4_102_444_800, "refresh")), http, clock),
             http,
             clock,
             { "w${++ids}" },
-            StandardTestDispatcher(test.testScheduler),
+            gate,
         )
         val call: Call = Call(
             test.backgroundScope,
@@ -391,6 +417,7 @@ class DelegationTest {
         rig.pass(3_000)
         assertEquals(listOf("Done."), second.answers)
         assertEquals(emptyList(), first.answers)
+        assertEquals(TurnEvent.Replaced, first.events.last())
         assertEquals("true", voice(old).str("superseded"))
         rig.clean()
     }
@@ -399,7 +426,7 @@ class DelegationTest {
     fun aStopThatIsNotConfirmedFailsTheNewRequest() = runTest {
         val rig = Rig(this)
         val (first, old) = rig.working()
-        fake.cancelWorks = false
+        fake.failing += "/api/v1/chats/chat1/runs/cancel"
         rig.conversation.interrupt()
         val (second, _) = rig.working("two", "call-2")
         rig.pass(16_000)
@@ -503,6 +530,274 @@ class DelegationTest {
         rig.run()
         assertNull(rig.conversation.chatId)
         assertEquals(emptyList(), rig.conversation.context())
+    }
+
+    @Test
+    fun aReadThatFailsAfterTheQuestionStillAsksTheVoice() = runTest {
+        fake.failing += "/api/v1/chats/chat1"
+        val rig = Rig(this)
+        rig.ask("one")
+        assertEquals(1, rig.sent("bridge.respond").size)
+    }
+
+    @Test
+    fun aResponseCutBeforeItsFirstWordEndsTheTake() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.run()
+        rig.conversation.interrupt()
+        rig.run()
+        rig.server.done("r1", "cancelled")
+        rig.run()
+        assertEquals(TurnEvent.Replaced, turn.events.last())
+        assertTrue(turn.closed)
+    }
+
+    @Test
+    fun aTakeWhoseVoiceNeverBeganIsReplacedByTheNextOne() = runTest {
+        val rig = Rig(this)
+        val first = rig.ask("one")
+        rig.ask("two")
+        assertEquals(TurnEvent.Replaced, first.events.last())
+        assertTrue(first.closed)
+    }
+
+    @Test
+    fun aGestureWhoseFollowUpWasDroppedEndsAtTheNextTake() = runTest {
+        val rig = Rig(this)
+        val first = rig.ask("wave")
+        rig.server.created("r1", "input_item_id" to first.item)
+        rig.server.gesture("r1", "g")
+        rig.server.done("r1")
+        rig.run()
+        rig.conversation.interrupt()
+        rig.ask("two")
+        assertEquals(TurnEvent.Replaced, first.events.last())
+        assertTrue(first.closed)
+    }
+
+    @Test
+    fun nothingWaitsForeverAfterClose() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        val take = Take.Understood("x", turn.item, listOf(turn.item))
+        rig.conversation.close()
+        var returned = 0
+        backgroundScope.launch { rig.conversation.close(); returned++ }
+        backgroundScope.launch { rig.conversation.select(null); returned++ }
+        backgroundScope.launch { rig.conversation.take(take).collect {}; returned++ }
+        rig.pass(10_000)
+        assertEquals(3, returned)
+        assertTrue(turn.closed)
+    }
+
+    private fun Rig.draft(response: String, text: String) {
+        server.emit(
+            event("response.output_audio_transcript.delta") {
+                put("response_id", response)
+                put("item_id", "speech-$response")
+                put("delta", text)
+            },
+        )
+        run()
+    }
+
+    @Test
+    fun closeKeepsWhatWasAlreadySaid() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.draft("r1", "Half a")
+        rig.conversation.close()
+        assertEquals(listOf("one", "Half a"), fake.messages().map { it.str("content") })
+        assertEquals(listOf("Half a"), turn.answers)
+        assertEquals(emptyList(), turn.failures)
+    }
+
+    @Test
+    fun aCallLostInTheMiddleOfADelegatedReplyKeepsWhatWasSaid() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.server.delegate("r1", "call-1", "x")
+        rig.run()
+        rig.draft("r1", "Let me")
+        rig.bridges.single().lose(BridgeFailed(1006))
+        rig.pass(100)
+        assertEquals("Let me", speech(fake.messages().last().str("id")!!).single().str("transcript"))
+    }
+
+    @Test
+    fun theSpokenExplanationOfARequestNotSubmittedIsWritten() = runTest {
+        fake.seed("chat1", busy = true)
+        val rig = Rig(this, chatId = "chat1")
+        val turn = rig.ask("one")
+        rig.delegates(turn, "r1", "call-1", speech = "Let me see.")
+        rig.answersCall("r2", "call-1", "Another answer is running.")
+        val written = fake.messages().last()
+        assertEquals("Another answer is running.", written.str("content"))
+        assertEquals("assistant", written.str("role"))
+        val question = fake.messages().single { it.str("content") == "one" }
+        assertEquals(question.str("id"), written.str("parentId"))
+    }
+
+    private fun Rig.answersCall(response: String, callId: String, text: String) {
+        server.created(response, "call_id" to callId)
+        server.speak(response, text)
+        server.done(response)
+        run()
+        speaker.finish()
+        run()
+    }
+
+    @Test
+    fun aTakeWhoseCallIsGoneIsNotWritten() = runTest {
+        val rig = Rig(this)
+        val first = rig.ask("one")
+        rig.answers(first, "r1", "Because.")
+        rig.call.close()
+        rig.run()
+        val before = fake.messages().size
+        val turn = mutableListOf<TurnEvent>()
+        val flow = rig.conversation.take(Take.Understood("late", first.item, listOf(first.item)))
+        backgroundScope.launch { flow.collect { turn += it } }
+        rig.run()
+        assertEquals(before, fake.messages().size)
+        assertEquals(listOf<TurnEvent>(TurnEvent.Failed(Failure.VoiceUnavailable)), turn)
+    }
+
+    @Test
+    fun aChatWithSeveralModelsIsLeftUntouched() = runTest {
+        fake.seed("chat1")
+        fake.models = """["m","n"]"""
+        val rig = Rig(this, chatId = "chat1")
+        val turn = rig.ask("one")
+        assertEquals(listOf(Failure.ModelFailed), turn.failures)
+        assertEquals(1, fake.messages().size)
+        assertTrue(rig.sent("bridge.respond").isEmpty())
+    }
+
+    @Test
+    fun theVoiceKnowsTheAnswerBeforeItIsAskedToSayIt() = runTest {
+        val rig = Rig(this)
+        val (_, answer) = rig.working()
+        fake.finish(answer, "Sunny.")
+        rig.pass(1_000)
+        val received = rig.server.received
+        val say = received.indexOfLast { it.kind() == "bridge.respond" }
+        val context = received.take(say).last { it.kind() == "bridge.context" }
+        assertTrue("Sunny." in context.toString())
+    }
+
+    @Test
+    fun aWorkFinishedJustBeforeTheStopIsAnswered() = runTest {
+        val rig = Rig(this)
+        val (first, old) = rig.working()
+        rig.conversation.interrupt()
+        rig.run()
+        val second = rig.ask("two")
+        fake.finish(old, "Full answer.")
+        rig.delegates(second, "r2", "call-2")
+        rig.pass(3_000)
+        assertEquals(listOf("Full answer."), first.answers)
+        assertTrue(TurnEvent.Replaced !in first.events)
+        assertTrue("superseded" !in fake.message(old).toString())
+    }
+
+    @Test
+    fun aCallLostWhileTheReplyIsBeingWrittenStillAnswers() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.server.speak("r1", "Because.")
+        rig.run()
+        rig.gate.holdNext = true
+        rig.server.done("r1")
+        rig.run()
+        rig.bridges.single().lose(BridgeFailed(1006))
+        rig.run()
+        rig.gate.release()
+        rig.run()
+        assertEquals(listOf("Because."), turn.answers)
+        assertEquals(emptyList(), turn.failures)
+        assertTrue(turn.closed)
+    }
+
+    @Test
+    fun aSecondMuteKeepsTheFirstPosition() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.server.speak("r1", "long", 5_000)
+        rig.run()
+        rig.speaker.hear(3_000)
+        rig.conversation.mute()
+        rig.pass(2_000)
+        rig.conversation.mute()
+        rig.conversation.interrupt()
+        rig.run()
+        assertEquals("3000", rig.sent("conversation.item.truncate").single().str("audio_end_ms"))
+    }
+
+    @Test
+    fun aFailureInAnActionFailsItsTakeAndTheConversationGoesOn() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.speaker.broken = true
+        rig.answers(turn, "r1", "Because.")
+        assertEquals(listOf(Failure.VoiceUnavailable), turn.failures)
+        assertTrue(turn.closed)
+        rig.speaker.broken = false
+        val next = rig.ask("two")
+        rig.answers(next, "r2", "Fine.")
+        assertEquals(listOf("Fine."), next.answers)
+    }
+
+    @Test
+    fun theDelegatedRequestWaitsForTheWritesBeforeIt() = runTest {
+        val rig = Rig(this)
+        val first = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to first.item)
+        rig.server.speak("r1", "Because.")
+        rig.run()
+        val second = rig.ask("two")
+        rig.gate.holdNext = true
+        rig.server.done("r1")
+        rig.run()
+        rig.speaker.finish()
+        rig.run()
+        rig.delegates(second, "r2", "call-2")
+        assertEquals(emptyList(), fake.asked)
+        rig.gate.release()
+        rig.run()
+        assertEquals(listOf("two"), fake.asked)
+    }
+
+    @Test
+    fun anotherConversationClosesTheCall() = runTest {
+        val rig = Rig(this)
+        rig.ask("one")
+        rig.conversation.select(null)
+        assertTrue(rig.bridges.single().closed)
+    }
+
+    @Test
+    fun aReplyCutWhileItIsBeingWrittenIsMarkedInterrupted() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.server.created("r1", "input_item_id" to turn.item)
+        rig.server.speak("r1", "Because.", 500)
+        rig.run()
+        rig.gate.holdNext = true
+        rig.server.done("r1")
+        rig.run()
+        rig.conversation.mute()
+        rig.conversation.interrupt()
+        rig.run()
+        rig.gate.release()
+        rig.run()
+        assertEquals("true", speech(fake.messages().last().str("id")!!).single().str("interrupted"))
     }
 
     @Test

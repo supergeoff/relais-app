@@ -27,6 +27,7 @@ class FakeWebUi : Dispatcher() {
     /** The questions submitted to the chat model. */
     val asked = mutableListOf<String>()
     var cancels = 0
+    var models = """["m"]"""
     var cancelWorks = true
 
     fun messages(chat: String = "chat1") = chats.getValue(chat).messages.values.toList()
@@ -112,7 +113,7 @@ class FakeWebUi : Dispatcher() {
                 val runs = JsonArray(chat.runs.map { JsonPrimitive(it) })
                 reply(
                     """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"run_ids":$runs,
-                    "chat":{"models":["m"],"history":$history}}""",
+                    "chat":{"models":$models,"history":$history}}""",
                 )
             }
         }

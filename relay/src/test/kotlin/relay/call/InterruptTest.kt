@@ -156,6 +156,61 @@ class InterruptTest {
         rig.clean()
     }
 
+    private fun Rig.delegated() {
+        server.created("r1", "input_item_id" to "a")
+        server.delegate("r1", "call-1", "x")
+        server.done("r1")
+        run()
+    }
+
+    @Test
+    fun anInterruptionDropsTheResultWaitingToBeSaid() = runTest {
+        val rig = Rig(this)
+        rig.asked()
+        rig.delegated()
+        rig.call.startTake()
+        rig.call.result("call-1", "completed", "done")
+        rig.call.interrupt()
+        rig.server.hear("b", "noise")
+        rig.run()
+        backgroundScope.async { rig.call.endTake() }.await()
+        rig.run()
+        assertTrue(rig.server.received.none { it.kind() == "bridge.respond" && "call_id" in it })
+    }
+
+    @Test
+    fun aResultReplacesTheAnnouncementStillWaiting() = runTest {
+        val rig = Rig(this)
+        rig.asked()
+        rig.server.created("r1", "input_item_id" to "a")
+        rig.server.delegate("r1", "call-1", "x")
+        rig.run()
+        rig.call.announce("approval")
+        rig.call.result("call-1", "completed", "done")
+        rig.server.done("r1")
+        rig.run()
+        assertTrue(rig.server.received.none { it.kind() == "bridge.status" })
+    }
+
+    @Test
+    fun whatWasHeardOfAResponseIsReportedBeforeTheCallCloses() = runTest {
+        val rig = Rig(this)
+        rig.asked()
+        rig.server.created("r1", "input_item_id" to "a")
+        rig.server.emit(
+            event("response.output_audio_transcript.delta") {
+                put("response_id", "r1")
+                put("item_id", "i")
+                put("delta", "Half a")
+            },
+        )
+        rig.run()
+        rig.bridge.lose(BridgeFailed(1006))
+        rig.run()
+        val said = rig.events.indexOfFirst { it is CallEvent.Said }
+        assertTrue(said >= 0 && said < rig.events.indexOfFirst { it is CallEvent.Closed })
+    }
+
     @Test
     fun aCutTranscriptIsStillReported() = runTest {
         val rig = Rig(this)
