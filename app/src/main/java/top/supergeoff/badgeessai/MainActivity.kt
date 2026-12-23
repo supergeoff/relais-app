@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -25,6 +26,8 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var state: TextView
     private lateinit var listen: Button
+    private lateinit var resend: Button
+    private lateinit var keep: Button
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -68,6 +71,11 @@ class MainActivity : Activity() {
         button("Essai : 10 réveils") { command(Command.Start(1, 10, false, 10)) }
         button("Commencer") { command(Command.Start(20, 60, true, 48)) }
         button("Arrêter") { command(Command.Stop) }
+        resend = button("Renvoyer la commande") { Store.pending?.let(::command) }
+        keep = button("Ne pas renvoyer") {
+            Store.pending?.let { Store.applied(it, Store.attemptMs) }
+            Store.pending = null
+        }
         listen = button("Écouter") { VoiceTake.play() }
         button("Partager le relevé") {
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, Store.export())
@@ -137,7 +145,18 @@ class MainActivity : Activity() {
         if (Store.campaign?.overdue(timerWakes, System.currentTimeMillis()) == true) {
             lines += "Aucun réveil reçu depuis deux périodes (le badge est peut-être absent ou éteint)."
         }
-        if (Store.pending != null) lines += "Commande en attente. Appuie sur PWR pour l'appliquer."
+        // A write lasts less than 10 seconds: after that, its answer is lost.
+        val unanswered = Store.pending != null && Store.attemptMs != 0L &&
+            System.currentTimeMillis() - Store.attemptMs > 10_000
+        if (unanswered) {
+            lines += "Commande envoyée sans réponse du badge, qui l'a peut-être appliquée. La renvoyer " +
+                "relancerait la campagne."
+        } else if (Store.pending != null) {
+            lines += "Commande en attente. Appuie sur PWR pour l'appliquer, puis appuie de nouveau pour " +
+                "arrêter le micro."
+        }
+        resend.visibility = if (unanswered) View.VISIBLE else View.GONE
+        keep.visibility = resend.visibility
         if (!VoiceTake.isEmpty) lines += "Prise de voix gardée : ${VoiceTake.seconds} s."
         state.text = lines.joinToString("\n")
         listen.isEnabled = !VoiceTake.isEmpty

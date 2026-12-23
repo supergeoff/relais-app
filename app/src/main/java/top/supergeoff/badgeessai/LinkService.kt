@@ -45,23 +45,19 @@ import kotlin.concurrent.thread
 class LinkService : Service() {
     /** What the phone sees of one wake, over one connection or more. */
     private class Session(var connectedAt: Long, var conditions: Phone) {
-        val counter = BlockCounter()
+        val reception = Reception()
         var key: Pair<Int, Long>? = null
-        var firstAt: Long? = null
-        var lastAt: Long? = null
-        var kind: Int? = null
         var netMs: Long? = null
         var netError: String? = null
-        var ended = false
         var sawRecord = false
 
         fun phone() = conditions.copy(
-            received = counter.received,
-            duplicates = counter.duplicates,
-            span = counter.span,
-            kind = kind,
-            firstBlockMs = firstAt?.let { it - connectedAt },
-            durationMs = firstAt?.let { lastAt!! - it },
+            received = reception.counter.received,
+            duplicates = reception.counter.duplicates,
+            span = reception.counter.span,
+            kind = reception.kind,
+            firstBlockMs = reception.firstBlockAt?.let { it - connectedAt },
+            durationMs = reception.firstAt?.let { reception.lastAt!! - it },
             netMs = netMs,
             netError = netError,
         )
@@ -241,7 +237,14 @@ class LinkService : Service() {
             return
         }
         status = "En attente du badge"
-        connect(adapter.getRemoteDevice(address), auto = true)
+        // The bonded device knows that its address is a random static one.
+        val device = adapter.bondedDevices.orEmpty().firstOrNull { it.address == address }
+            ?: if (Build.VERSION.SDK_INT >= 33) {
+                adapter.getRemoteLeDevice(address, BluetoothDevice.ADDRESS_TYPE_RANDOM)
+            } else {
+                adapter.getRemoteDevice(address)
+            }
+        connect(device, auto = true)
     }
 
     private fun connect(device: BluetoothDevice, auto: Boolean) {
@@ -329,8 +332,11 @@ class LinkService : Service() {
             g.device.bondState == BluetoothDevice.BOND_BONDED -> setUp()
             !associating -> needsRepair()
             g.device.bondState == BluetoothDevice.BOND_NONE -> {
-                status = "Tape le code affiché par le badge"
-                if (!g.device.createBond()) associationFailed("Association impossible")
+                status = "Tape le code à six chiffres lu sur l'ordinateur"
+                // False while the system is already pairing: wait for the bond broadcast.
+                if (!g.device.createBond() && g.device.bondState != BluetoothDevice.BOND_BONDING) {
+                    associationFailed("Association impossible")
+                }
             }
         }
     }
@@ -380,29 +386,33 @@ class LinkService : Service() {
         }, done)
     }
 
-    /** Sends the command once: it is forgotten as soon as its write succeeds. */
+    /**
+     * Sends the command once. A write left without an answer may have been applied, and a second
+     * Start would restart the campaign: the screen then asks the user.
+     */
     @Suppress("DEPRECATION")
     private fun writePending() {
         val g = gatt ?: return
         if (!ready || writing) return
         val command = Store.pending ?: return
+        if (Store.attemptMs != 0L) return
         val c = g.getService(SERVICE)?.getCharacteristic(COMMAND) ?: return
         writing = true
         queue.add({
             val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            if (Build.VERSION.SDK_INT >= 33) {
+            Store.attemptMs = System.currentTimeMillis()
+            val started = if (Build.VERSION.SDK_INT >= 33) {
                 g.writeCharacteristic(c, command.toBytes(), type) == BluetoothStatusCodes.SUCCESS
             } else {
                 c.writeType = type
                 c.value = command.toBytes()
                 g.writeCharacteristic(c)
             }
+            if (!started) Store.attemptMs = 0
+            started
         }) {
             writing = false
-            Store.campaign = when (command) {
-                is Command.Start -> Campaign(System.currentTimeMillis(), command.periodMin, command.count)
-                Command.Stop -> null
-            }
+            Store.applied(command, System.currentTimeMillis())
             // Another button may have been touched during the write.
             if (Store.pending == command) Store.pending = null
             writePending()
@@ -419,7 +429,7 @@ class LinkService : Service() {
 
     private fun onRecord(s: Session, record: WakeRecord) {
         // The first record of a connection, still running, is the session being lived.
-        val live = !s.sawRecord && !s.ended && record.outcome == OUTCOME_RUNNING
+        val live = !s.sawRecord && !s.reception.ended && record.outcome == OUTCOME_RUNNING
         s.sawRecord = true
         if (live) {
             offset = clockOffset(record, System.currentTimeMillis())
@@ -441,17 +451,14 @@ class LinkService : Service() {
 
     private fun onVoice(s: Session, block: VoiceBlock) {
         if (block.kind == KIND_END) {
-            s.ended = true
+            s.reception.ended = true
             flush(s)
             return
         }
-        val now = SystemClock.elapsedRealtime()
-        s.counter.add(block.seq)
-        if (s.firstAt == null) s.firstAt = now
-        s.lastAt = now
-        s.kind = block.kind
-        if (block.kind == KIND_MIC) VoiceTake.put(s, block)
-        if (s.counter.received % 50 == 0) flush(s)
+        s.reception.add(block, SystemClock.elapsedRealtime())
+        // A new take has a new counter, which makes VoiceTake forget the previous one.
+        if (block.kind == KIND_MIC) VoiceTake.put(s.reception.counter, block)
+        if (s.reception.counter.received % 50 == 0) flush(s)
     }
 
     private fun flush(s: Session) {
@@ -506,6 +513,7 @@ class LinkService : Service() {
         return Phone(
             locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked,
             doze = power.isDeviceIdleMode,
+            lightDoze = if (Build.VERSION.SDK_INT >= 33) power.isDeviceLightIdleMode else null,
             charging = getSystemService(BatteryManager::class.java).isCharging,
             headset = getSystemService(AudioManager::class.java)
                 .getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in headsets },

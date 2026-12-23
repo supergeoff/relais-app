@@ -24,6 +24,39 @@ class BlockCounter {
     fun missing(sent: Int?) = maxOf(sent ?: 0, span) - received
 }
 
+/** Blocks of one link. On USB, several takes follow each other, each one numbered from zero. */
+class Reception {
+    var counter = BlockCounter()
+        private set
+
+    /** First block of the link, kept over the takes. */
+    var firstBlockAt: Long? = null
+        private set
+    var firstAt: Long? = null
+        private set
+    var lastAt: Long? = null
+        private set
+    var kind: Int? = null
+        private set
+
+    /** Set by the closing block. */
+    var ended = false
+
+    fun add(block: VoiceBlock, nowMs: Long) {
+        if (ended && block.kind == KIND_MIC) {
+            // A new take: the badge also counts `sent` and `dropped` from zero again.
+            counter = BlockCounter()
+            firstAt = null
+            ended = false
+        }
+        counter.add(block.seq)
+        if (firstBlockAt == null) firstBlockAt = nowMs
+        if (firstAt == null) firstAt = nowMs
+        lastAt = nowMs
+        kind = block.kind
+    }
+}
+
 /** What the phone saw of a session. */
 data class Phone(
     val received: Int? = null,
@@ -42,14 +75,19 @@ data class Phone(
     val exempt: Boolean? = null,
     val android: String = "",
     val span: Int? = null,
+    val lightDoze: Boolean? = null,
 )
 
 data class Row(val record: WakeRecord, val wakeMs: Long?, val phone: Phone? = null) {
+    /** Blocks the badge threw away during a PWR take. They leave holes in the numbering. */
+    val badgeDropped: Int? get() = record.dropped.takeIf { phone?.kind == KIND_MIC }
+
+    /** Blocks that never arrived, without those of [badgeDropped]. */
     val missing: Int?
         get() {
             val received = phone?.received ?: return null
             val sent = if (record.outcome == OUTCOME_RUNNING) 0 else record.sent
-            return (maxOf(sent, phone.span ?: 0) - received).coerceAtLeast(0)
+            return (maxOf(sent, (phone.span ?: 0) - (badgeDropped ?: 0)) - received).coerceAtLeast(0)
         }
 }
 
@@ -85,7 +123,7 @@ data class Campaign(val startedMs: Long, val periodMin: Int, val count: Int) {
 
 const val CSV_HEADER = "n,at_s,wake_ms,heure,cause,outcome,resultat,adv_ms,connected_ms,encrypted_ms," +
     "subscribed_ms,first_sent_ms,sent,dropped,interval_1250us,phy,battery,flags,boot_ms,received,missing," +
-    "duplicates,span,kind,first_block_ms,duration_ms,net_ms,net_error,locked,doze,charging,headset,exempt,android"
+    "duplicates,span,kind,first_block_ms,duration_ms,net_ms,net_error,locked,doze,charging,headset,exempt,android,light_doze,pwr_badge_dropped"
 
 /** All sessions, one per wake. A badge reset restarts `n`, so a wake is identified by `n` and `atS`. */
 class SessionLog {
@@ -126,7 +164,7 @@ class SessionLog {
                     r.subscribedMs, r.firstSentMs, r.sent, r.dropped, r.interval, r.phy, r.battery, r.flags,
                     r.bootMs, p?.received, row.missing, p?.duplicates, p?.span, p?.kind, p?.firstBlockMs,
                     p?.durationMs, p?.netMs, text(p?.netError), bit(p?.locked), bit(p?.doze), bit(p?.charging),
-                    bit(p?.headset), bit(p?.exempt), text(p?.android),
+                    bit(p?.headset), bit(p?.exempt), text(p?.android), bit(p?.lightDoze), row.badgeDropped,
                 )
                 append(cells.joinToString(",") { it?.toString() ?: "" }).append('\n')
             }
@@ -154,7 +192,7 @@ class SessionLog {
                 val phone = Phone(
                     int("received"), int("duplicates"), int("kind"), long("first_block_ms"), long("duration_ms"),
                     long("net_ms"), c.getValue("net_error").ifEmpty { null }, bool("locked"), bool("doze"),
-                    bool("charging"), bool("headset"), bool("exempt"), c.getValue("android"), int("span"),
+                    bool("charging"), bool("headset"), bool("exempt"), c.getValue("android"), int("span"), bool("light_doze"),
                 )
                 log.byKey[record.n to record.atS] = Row(record, long("wake_ms"), phone.takeIf { it != Phone() })
             }

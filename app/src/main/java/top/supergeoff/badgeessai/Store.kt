@@ -84,7 +84,21 @@ object Store {
     var pending: Command?
         get() = prefs.getString("pending", null)
             ?.let { hex -> Command.parse(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()) }
-        set(v) = prefs.edit().putString("pending", v?.toBytes()?.joinToString("") { "%02x".format(it) }).apply()
+        set(v) = prefs.edit().putString("pending", v?.toBytes()?.joinToString("") { "%02x".format(it) })
+            .putLong("attempt", 0).apply()
+
+    /** When the pending command was written without an answer yet, or 0. */
+    var attemptMs: Long
+        get() = prefs.getLong("attempt", 0)
+        set(v) = prefs.edit().putLong("attempt", v).apply()
+
+    /** The badge runs this command since [atMs]. */
+    fun applied(command: Command, atMs: Long) {
+        campaign = when (command) {
+            is Command.Start -> Campaign(atMs, command.periodMin, command.count)
+            Command.Stop -> null
+        }
+    }
 
     var campaign: Campaign?
         get() = prefs.getLong("campaignStart", 0).takeIf { it > 0 }

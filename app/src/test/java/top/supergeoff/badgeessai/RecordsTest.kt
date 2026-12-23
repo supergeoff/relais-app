@@ -26,6 +26,42 @@ class RecordsTest {
     }
 
     @Test
+    fun aSecondTakeOnTheSameLinkReplacesTheFirst() {
+        val log = SessionLog()
+        val reception = Reception()
+        log.merge(record(1, OUTCOME_RUNNING), 0L)
+        for (blocks in listOf(500, 400)) {
+            for (seq in 0 until blocks) {
+                val block = VoiceBlock(seq, 0, 0, KIND_MIC, ByteArray(160))
+                reception.add(block, seq * 20L)
+                VoiceTake.put(reception.counter, block)
+            }
+            reception.ended = true
+            log.merge(record(1, 0, sent = blocks), 0L)
+            log.update(1, record(1).atS) {
+                it.copy(phone = Phone(received = reception.counter.received, span = reception.counter.span, kind = KIND_MIC))
+            }
+        }
+        assertEquals(8, VoiceTake.seconds)
+        assertEquals(400, reception.counter.received)
+        assertEquals(0, log.rows[0].missing)
+    }
+
+    @Test
+    fun blocksDroppedByTheBadgeInATakeAreNotAlsoMissing() {
+        fun row(received: Int, span: Int, kind: Int) =
+            Row(record(1, sent = 400).copy(dropped = 100), 0L, Phone(received = received, span = span, kind = kind))
+        // Oldest blocks dropped from a full reserve: holes in the numbering.
+        assertEquals(0, row(400, 500, KIND_MIC).missing)
+        // Blocks given up at the end: never numbered as received.
+        assertEquals(0, row(400, 400, KIND_MIC).missing)
+        assertEquals(10, row(390, 500, KIND_MIC).missing)
+        assertEquals(100, row(400, 500, KIND_MIC).badgeDropped)
+        assertEquals(100, row(400, 500, KIND_SILENCE).missing)
+        assertNull(row(400, 500, KIND_SILENCE).badgeDropped)
+    }
+
+    @Test
     fun theFinalRecordReplacesTheRunningOneWithoutDuplicate() {
         val log = SessionLog()
         log.merge(record(1, OUTCOME_RUNNING), 5_000L)
