@@ -197,10 +197,22 @@ class Call(
         inbox.trySend(action)
     }
 
-    fun startTake() = act {
-        take?.takeIf { !it.ended }?.result?.complete(Take.Unavailable)
-        take = OpenTake()
-        if (connection == null) connect()
+    /**
+     * Gives [closings] as it is when the take starts: a [CallEvent.Closed] numbered up to it is about an
+     * earlier call.
+     */
+    fun startTake(): Deferred<Int> {
+        val before = CompletableDeferred<Int>()
+        act {
+            try {
+                take?.takeIf { !it.ended }?.result?.complete(Take.Unavailable)
+                take = OpenTake()
+                if (connection == null) connect()
+            } finally {
+                before.complete(closings)
+            }
+        }
+        return before
     }
 
     fun audio(pcm16k: ByteArray) {
