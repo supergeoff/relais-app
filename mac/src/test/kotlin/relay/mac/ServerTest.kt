@@ -309,16 +309,14 @@ class ServerTest {
             round++
             val old = Raw(racing.port).also(pages::add)
             old.hello("old$round")
-            assertTrue(old.input.read() >= 0)
+            until { "connected old$round" in phone.events }
             val new = Raw(racing.port).also(pages::add)
-            new.socket.soTimeout = 2_000
             val leaving = Thread { old.close() }
             leaving.start()
             new.hello("new$round")
-            val answered = runCatching { new.input.read() >= 0 }.getOrDefault(false)
-            assertTrue(answered, "blocked at round $round")
-            leaving.join()
+            // What the server did, not what the page read: the library may delay a write until the next one.
             until { "connected new$round" in phone.events }
+            leaving.join()
             new.close()
         }
         racing.stop()
