@@ -53,6 +53,7 @@ private class Sounds : Speaker {
     var total = 0L
     var stops = 0
     var broken = false
+    override var available = true
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 100)
 
     override fun play(pcm24k: ByteArray) {
@@ -490,6 +491,23 @@ class PhoneTest {
         assertTrue(!all<FromPhone.Phone>().last().canReplay)
         send(ToPhone.Replay)
         assertEquals(12_000L, speaker.total)
+    }
+
+    @Test
+    fun replayIsNotOfferedWithoutAnAudioOutput() = phoneTest {
+        connect()
+        send(ToPhone.Output(ear = false, speaker = false))
+        answer(ask(1))
+        assertTrue(all<FromPhone.Phone>().last().canReplay)
+        take()
+        speaker.available = false
+        pass(600)
+        assertEquals(listOf(false), all<FromPhone.Phone>().map { it.canReplay })
+        send(ToPhone.Replay)
+        assertEquals(0L, speaker.total)
+        speaker.available = true
+        pass(600)
+        assertEquals(listOf(false, true), all<FromPhone.Phone>().map { it.canReplay })
     }
 
     @Test

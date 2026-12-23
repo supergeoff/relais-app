@@ -48,6 +48,9 @@ interface Speaker {
     /** Samples heard since the speaker was made: it never goes back. */
     fun playedSamples(): Long
 
+    /** False when nothing can be heard: there is no audio output. */
+    val available: Boolean
+
     /** Emits each time the queue has been played to its end. */
     val idle: Flow<Unit>
 }
@@ -89,8 +92,12 @@ private fun failureOf(error: Exception?) = when (error) {
     else -> Failure.ModelFailed
 }
 
+/** No call is opened for a chat that answers with several models. */
+class SeveralModels : Exception("several models")
+
 /** What a lost call means for the badge: only a loss of the network is told as such. */
 fun callFailure(cause: Throwable?): Failure = when {
+    cause is SeveralModels -> Failure.ModelFailed
     cause is SessionExpired -> Failure.SessionExpired
     cause is ServerUnreachable || cause is IOException || (cause as? BridgeFailed)?.loss == Loss.NETWORK ->
         Failure.NoNetwork

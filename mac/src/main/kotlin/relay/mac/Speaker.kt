@@ -2,6 +2,7 @@ package relay.mac
 
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
+import javax.sound.sampled.DataLine
 import javax.sound.sampled.SourceDataLine
 import kotlinx.coroutines.flow.MutableSharedFlow
 import relay.call.Speaker
@@ -11,6 +12,7 @@ private const val RATE = 24_000
 private const val BUFFER = RATE / 10 * 2
 private const val STALLED = 2_000_000_000L
 private const val KEPT_OPEN = 1_000_000_000L
+private const val LOOK_AGAIN = 2_000_000_000L
 
 /** One opened output, PCM 16 bit mono at 24 kHz. */
 interface AudioLine {
@@ -48,6 +50,12 @@ fun defaultLine(): AudioLine? = try {
     null
 }
 
+/** Whether the Mac has an audio output at all. */
+fun hasOutput(): Boolean = runCatching {
+    val format = AudioFormat(RATE.toFloat(), 16, 1, true, false)
+    AudioSystem.isLineSupported(DataLine.Info(SourceDataLine::class.java, format))
+}.getOrDefault(false)
+
 /** Stands for a missing output: it takes the sound at its real pace and plays nothing. */
 private class NoLine(private val nanos: () -> Long) : AudioLine {
     private var written = 0L
@@ -81,9 +89,27 @@ private class NoLine(private val nanos: () -> Long) : AudioLine {
  * The voice on the Mac. Nothing here waits for the sound: [step] moves what fits into the line, and a
  * thread of its own calls it. The count of samples heard comes from the position of the line.
  */
-class MacSpeaker(private val open: () -> AudioLine?, private val nanos: () -> Long = System::nanoTime) :
-    Speaker, AutoCloseable {
+class MacSpeaker(
+    private val open: () -> AudioLine?,
+    private val nanos: () -> Long = System::nanoTime,
+    private val present: () -> Boolean = { true },
+) : Speaker, AutoCloseable {
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
+
+    private var lookedAt: Long? = null
+    private var found = false
+
+    /** Looked for again from time to time: an output may be plugged or removed. */
+    override val available: Boolean
+        @Synchronized get() {
+            val now = nanos()
+            val last = lookedAt
+            if (last == null || now - last >= LOOK_AGAIN) {
+                lookedAt = now
+                found = present()
+            }
+            return found
+        }
 
     private val lock = Object()
     private val queue = ArrayDeque<ByteArray>()

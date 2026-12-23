@@ -412,7 +412,8 @@ class Call(
                         throw cancellation
                     } catch (error: Exception) {
                         failure = error
-                        if (error is SessionExpired || (error as? BridgeFailed)?.refusal in LASTING) break
+                        val lasting = error is SessionExpired || error is SeveralModels || (error as? BridgeFailed)?.refusal in LASTING
+                        if (lasting) break
                     } finally {
                         if (!opened) withContext(NonCancellable) { bridge.close() }
                     }

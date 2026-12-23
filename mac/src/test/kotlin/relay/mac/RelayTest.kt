@@ -43,7 +43,14 @@ class RelayTest {
     private var models = """{"data":[{"id":"m"}]}"""
     private var expired = false
     private var refreshRefused = false
-    private val socket = FakeSocket { realtime ->
+    /** One for each call opened. */
+    private val sockets = CopyOnWriteArrayList<FakeSocket>()
+    private val socket get() = sockets.last()
+    private var machines = "[]"
+    private var features = """{}"""
+    private val chats = mutableMapOf<String, String>()
+
+    private fun answering() = FakeSocket { realtime ->
         var heard = false
         realtime.onCommand = { command ->
             when (command.kind()) {
@@ -76,13 +83,15 @@ class RelayTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.url.encodedPath
                 return when {
-                    path == "/api/v1/audio/realtime" -> socket.response()
+                    path == "/api/v1/audio/realtime" -> answering().also(sockets::add).response()
                     path == "/api/v1/auths/sessions/refresh" ->
                         if (refreshRefused) reply("{}", 401) else reply("{}", 500)
                     path == "/api/v1/auths/" -> if (expired) reply("{}", 401) else reply("""{"name":"Ada"}""")
                     path == "/api/models" -> reply(models)
                     path == "/api/v1/users/user/settings" -> reply("""{"ui":{}}""")
-                    path == "/api/config" -> reply("""{"features":{}}""")
+                    path == "/api/config" -> reply("""{"features":$features}""")
+                    path == "/api/v1/machines/" -> reply(machines)
+                    path.removePrefix("/api/v1/chats/") in chats -> reply(chats.getValue(path.removePrefix("/api/v1/chats/")))
                     path == "/api/v1/chats/" -> reply("[]")
                     path == "/api/v1/chats/new" || (path == "/api/v1/chats/secret-chat" && request.method == "POST") -> {
                         keep(request)
@@ -107,7 +116,7 @@ class RelayTest {
     }
 
     private fun run(vararg args: String) = CompletableFuture.supplyAsync {
-        command(args.toList(), directory, { output += it }, Relay(port, stop) { null }) { false }
+        command(args.toList(), directory, { output += it }, Relay(port, stop, { null })) { false }
     }
 
     private fun until(what: String, condition: () -> Boolean) {
@@ -168,6 +177,82 @@ class RelayTest {
         }
         assertTrue("secret" !in journal && "${server.port}" !in journal, journal)
         lock(directory)!!.close()
+    }
+
+    private fun seed(id: String, models: String, machine: String? = null) {
+        chats[id] = """{"id":"$id","title":"t","run_ids":[],"chat":{"models":$models,"machine_id":${machine?.let { "\"$it\"" }},"history":{"messages":{}}}}"""
+    }
+
+    private fun linked(): Page {
+        val page = Page()
+        assertTrue(page.connectBlocking(5, TimeUnit.SECONDS))
+        page.send("""{"type":"hello","version":1,"session":"p"}""")
+        page.until("messages")
+        return page
+    }
+
+    /** The first message of the call that this take opens. */
+    private fun Page.auth(turn: Int, chat: String? = null): String {
+        val before = sockets.size
+        if (chat != null) send("""{"type":"select","id":"$chat"}""")
+        send("""{"type":"start","turn":$turn}""")
+        until("call $turn") { sockets.size > before && sockets.last().auth != null }
+        return sockets.last().auth.toString().also { send("""{"type":"discard","turn":$turn}""") }
+    }
+
+    @Test
+    fun theCallIsOpenedWithTheModelAndTheMachineOfTheConversation() {
+        models = """{"data":[{"id":"m"},{"id":"n"},{"id":"bare","info":{"meta":{"capabilities":{"terminal":false}}}}]}"""
+        features = """{"enable_tool_servers":true}"""
+        machines = """[{"id":"box"}]"""
+        seed("plain", """["n"]""")
+        seed("onbox", """["n"]""", "box")
+        seed("gone", """["gone"]""", "box")
+        seed("lost", """["n"]""", "elsewhere")
+        seed("refuses", """["bare"]""", "box")
+        seed("agent", """["agent:box:x:y"]""", "box")
+        val done = run("relais")
+        said("Relais prêt")
+        val page = linked()
+        fun expected(model: String, chat: String? = null, machine: String? = null) =
+            """{"type":"auth","token":"secret-token","model_id":"$model"""" +
+                (chat?.let { ""","chat_id":"$it"""" } ?: "") + (machine?.let { ""","machine_id":"$it"""" } ?: "") + "}"
+        assertEquals(expected("m"), page.auth(1))
+        assertEquals(expected("n", "plain"), page.auth(2, "plain"))
+        assertEquals(expected("n", "onbox", "box"), page.auth(3, "onbox"))
+        assertEquals(expected("m", "gone", "box"), page.auth(4, "gone"))
+        assertEquals(expected("n", "lost"), page.auth(5, "lost"))
+        assertEquals(expected("bare", "refuses"), page.auth(6, "refuses"))
+        assertEquals(expected("agent:box:x:y", "agent", "box"), page.auth(7, "agent"))
+        stop.complete(Unit)
+        assertEquals(0, done.get(15, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun aNewConversationIsCalledWithTheMachineOfItsModel() {
+        models = """{"data":[{"id":"m","info":{"meta":{"machineId":"box"}}}]}"""
+        features = """{"enable_tool_servers":true}"""
+        machines = """[{"id":"box"}]"""
+        val done = run("relais")
+        said("Relais prêt")
+        assertEquals("""{"type":"auth","token":"secret-token","model_id":"m","machine_id":"box"}""", linked().auth(1))
+        stop.complete(Unit)
+        assertEquals(0, done.get(15, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun aConversationWithSeveralModelsOpensNoCall() {
+        seed("two", """["m","n"]""")
+        val done = run("relais")
+        said("Relais prêt")
+        val page = linked()
+        page.send("""{"type":"select","id":"two"}""")
+        page.send("""{"type":"start","turn":1}""")
+        page.send("""{"type":"send","turn":1}""")
+        assertTrue("model_failed" in page.until("failed"))
+        assertEquals(0, sockets.size)
+        stop.complete(Unit)
+        assertEquals(0, done.get(15, TimeUnit.SECONDS))
     }
 
     @Test

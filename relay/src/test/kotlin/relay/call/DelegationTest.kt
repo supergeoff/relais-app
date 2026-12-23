@@ -42,6 +42,7 @@ import relay.webui.FakeWebUi
 import relay.webui.WebUi
 
 private class FakeSpeaker : Speaker {
+    override val available = true
     var queued = 0L
     var played = 0L
     var stops = 0

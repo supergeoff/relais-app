@@ -82,6 +82,7 @@ private class Sound(private val real: Speaker) : Speaker {
     private var target: String? = null
     private var memory = ByteArrayOutputStream()
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
+    override val available get() = real.available
 
     @Synchronized
     override fun play(pcm24k: ByteArray) {
@@ -384,7 +385,7 @@ class Phone(
         send(FromPhone.Conversations(list))
     }
 
-    private fun canReplay() = sound.discreet && answered != null && sound.remembers()
+    private fun canReplay() = sound.discreet && sound.available && answered != null && sound.remembers()
 
     private fun syncPhone() {
         if (canReplay() != toldReplay) {
@@ -730,6 +731,8 @@ class Phone(
     }
 
     private suspend fun tick() {
+        // An audio output may come or go at any time.
+        syncPhone()
         if (!linked && !expired && longSince(lostAt, LOST_GRACE)) {
             expired = true
             val open = mic

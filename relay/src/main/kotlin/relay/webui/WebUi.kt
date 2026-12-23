@@ -54,6 +54,9 @@ data class ChatSummary(val id: String, val title: String, val updatedAt: Long) {
 
 data class Added(val chatId: String, val messageId: String)
 
+/** What a voice call is made with. */
+data class CallTarget(val model: String, val machine: String?)
+
 sealed interface AskResult
 
 /** [messageId] is the message of the assistant, to be followed. */
@@ -252,8 +255,36 @@ class WebUi(
     private suspend fun defaultMachine(model: JsonObject?, features: JsonObject): String? {
         val meta = model?.get("info").field("meta")
         val wanted = (meta.field("machineId") ?: meta.field("terminalId")).word() ?: return null
-        if (features["enable_tool_servers"].flag() != true || meta.field("capabilities").field("terminal").flag() == false) return null
-        return wanted.takeIf { id -> list("/api/v1/machines/").any { it.string("id") == id } }
+        return wanted.takeIf { acceptsMachine(model, features) && isListed(it) }
+    }
+
+    private fun acceptsMachine(model: JsonObject?, features: JsonObject) =
+        features["enable_tool_servers"].flag() == true &&
+            model?.get("info").field("meta").field("capabilities").field("terminal").flag() != false
+
+    private suspend fun isListed(machine: String) = list("/api/v1/machines/").any { it.string("id") == machine }
+
+    private fun machineOf(chat: JsonObject) = (chat["machine_id"] ?: chat["terminal_id"]).word()
+
+    /** The first model of the chat, when the server still has it. An agent is not in the list. */
+    private fun ownModel(chat: JsonObject, entries: Map<String, JsonObject>) =
+        chat["models"].items().firstNotNullOfOrNull { it.word() }?.takeIf { it.startsWith("agent:") || it in entries }
+
+    /**
+     * The model and the machine of a call, as the page takes them: those of the chat, else [fallback].
+     * Without a chat, those that [create] would give it. Null when the chat answers with several models.
+     */
+    suspend fun callTarget(chatId: String?, fallback: String): CallTarget? {
+        val chat = chatId?.let { chat(it) }
+        if (chat != null && hasSeveralModels(chat)) return null
+        val entries = entries()
+        val features = config()["features"].obj()
+        if (chat == null) return CallTarget(fallback, defaultMachine(entries[fallback], features))
+        val content = chat["chat"].obj()
+        val machine = machineOf(content)?.takeIf { features["enable_tool_servers"].flag() == true && isListed(it) }
+        // An agent only exists on a machine.
+        val model = ownModel(content, entries)?.takeIf { !it.startsWith("agent:") || machine != null } ?: fallback
+        return CallTarget(model, machine?.takeIf { acceptsMachine(entries[model], features) })
     }
 
     /** A list the account may not be allowed to read: the page then offers nothing from it. */
@@ -347,8 +378,7 @@ class WebUi(
         if ((thread + branch(chat)).any { it.string("id") in expected }) return Busy
         val content = chat["chat"].obj()
         val entries = entries()
-        val model = content["models"].items().firstNotNullOfOrNull { it.word() }
-            ?.takeIf { it.startsWith("agent:") || it in entries }
+        val model = ownModel(content, entries)
             ?: models(entries, choose = true).chosen
             ?: throw ServerError(404)
         val session = sessionId
@@ -421,8 +451,7 @@ class WebUi(
         val system = chatParams["system"].text()?.takeIf { it.isNotEmpty() }
             ?: ui["system"].text()?.takeIf { it.isNotEmpty() }
         val stop = stopTokens(chatParams["stop"] ?: accountParams["stop"])
-        val machine = (chat["machine_id"] ?: chat["terminal_id"]).word()
-            ?.takeIf { features["enable_tool_servers"].flag() == true && supports("terminal") }
+        val machine = machineOf(chat)?.takeIf { acceptsMachine(entry, features) }
         val files = files(chat, thread, question)
         // With a machine, its own tools run the code. The other engine runs it in the page, and none is there.
         val interpreter = byDefault("code_interpreter") && machine == null &&

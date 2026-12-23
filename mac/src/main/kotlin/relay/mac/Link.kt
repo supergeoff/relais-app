@@ -17,10 +17,12 @@ fun interface PhoneLink {
 
 /** The only place that calls the phone for the server. */
 internal fun Phone.link() = PhoneLink { sessionId ->
-    connected(sessionId)
+    val link = connected(sessionId)
     object : Liaison {
-        override fun lost() = this@link.lost()
-        override fun receive(message: ToPhone) = this@link.receive(message)
-        override fun audio(turn: Int, pcm16k: ByteArray) = this@link.audio(turn, pcm16k)
+        override fun lost() {
+            this@link.lost(link)
+        }
+        override fun receive(message: ToPhone) = this@link.receive(link, message)
+        override fun audio(turn: Int, pcm16k: ByteArray) = this@link.audio(link, turn, pcm16k)
     }
 }

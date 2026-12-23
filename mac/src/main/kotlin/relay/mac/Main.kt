@@ -44,7 +44,7 @@ private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connex
 
 fun main(args: Array<String>) {
     val directory = Path.of(System.getProperty("user.home"), "Library", "Application Support", "badge-relais")
-    val relay = Relay(PORT, CompletableDeferred(), ::defaultLine)
+    val relay = Relay(PORT, CompletableDeferred(), ::defaultLine, ::hasOutput)
     val finished = CountDownLatch(1)
     if (args.isEmpty() || args.toList() == listOf("relais")) {
         // Ctrl-C: the relay closes its link, its call and its sound before the program ends.

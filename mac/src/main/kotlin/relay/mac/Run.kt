@@ -24,6 +24,7 @@ import relay.call.Auth
 import relay.call.Call
 import relay.call.CallEvent
 import relay.call.Conversation
+import relay.call.SeveralModels
 import relay.call.SocketBridge
 import relay.webui.WebUi
 
@@ -32,7 +33,12 @@ internal const val PORT = 8766
 private const val PHONE_NAME = "Mac"
 
 /** What `relais` takes from outside: a test gives another port and no sound. */
-internal class Relay(val port: Int, val stop: CompletableDeferred<Unit>, val line: () -> AudioLine?)
+internal class Relay(
+    val port: Int,
+    val stop: CompletableDeferred<Unit>,
+    val line: () -> AudioLine?,
+    val output: () -> Boolean = { true },
+)
 
 /** Runs until [Relay.stop], then closes the link, the call and the sound. */
 internal suspend fun relay(
@@ -65,7 +71,7 @@ internal suspend fun relay(
 
     // One thread at a time, as the phone and the call were tested.
     val scope = CoroutineScope(Dispatchers.Default.limitedParallelism(1) + Job())
-    val speaker = MacSpeaker(relay.line)
+    val speaker = MacSpeaker(relay.line, present = relay.output)
     var talk: Talk? = null
     var server: Server? = null
     try {
@@ -83,7 +89,9 @@ internal suspend fun relay(
                         val token = session.token(5.minutes)
                         // A passing read error only delays the renewal of the call.
                         accessEnds = runCatching { store.load()?.let { Instant.ofEpochSecond(it.expiresAt) } }.getOrNull()
-                        Auth(session.server(), token, model, conversation.chatId)
+                        val chatId = conversation.chatId
+                        val target = web.callTarget(chatId, model) ?: throw SeveralModels()
+                        Auth(session.server(), token, target.model, chatId, target.machine)
                     },
                     { conversation.context() },
                 )
@@ -99,6 +107,7 @@ internal suspend fun relay(
             clock,
             ZoneId.systemDefault(),
             PHONE_NAME,
+            { System.nanoTime() / 1_000_000 },
             settings.idleSeconds.seconds,
             { accessEnds },
         )

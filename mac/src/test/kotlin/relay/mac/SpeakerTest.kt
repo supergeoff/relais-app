@@ -139,6 +139,19 @@ class SpeakerTest {
         assertEquals(1, idles)
     }
 
+    @Test
+    fun theOutputIsLookedForAgainAfterAWhile() {
+        var present = true
+        var looks = 0
+        val watched = MacSpeaker({ null }, { now }) { looks++; present }
+        assertTrue(watched.available)
+        present = false
+        assertTrue(watched.available)
+        assertEquals(1, looks)
+        now += 2_000_000_000L
+        assertTrue(!watched.available)
+    }
+
     /** Silence only: nothing is heard. */
     @Test
     fun theRealLineTakesSilence() {
