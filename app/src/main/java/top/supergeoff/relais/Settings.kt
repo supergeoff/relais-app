@@ -1,0 +1,94 @@
+package top.supergeoff.relais
+
+import android.content.SharedPreferences
+
+enum class Mode { DISCREET, LOUD }
+
+/** The audio device picked for the answers. Without one, it is the phone. */
+data class Chosen(val address: String, val name: String)
+
+/** What the app keeps besides the session. A value it does not understand reads as the default. */
+class Settings(private val prefs: SharedPreferences) {
+    var model: String?
+        get() = prefs.getString("model", null)
+        set(v) = put("model", v)
+
+    var mode: Mode
+        get() = Mode.entries.firstOrNull { it.name == prefs.getString("mode", null) } ?: Mode.DISCREET
+        set(v) = put("mode", v.name)
+
+    var device: Chosen?
+        get() {
+            val address = prefs.getString("deviceAddress", null) ?: return null
+            return Chosen(address, prefs.getString("deviceName", null) ?: return null)
+        }
+        set(v) = prefs.edit().putString("deviceAddress", v?.address).putString("deviceName", v?.name).apply()
+
+    var idleSeconds: Int
+        get() = prefs.getInt("idleSeconds", DEFAULT_IDLE).takeIf { it in IDLE_CHOICES } ?: DEFAULT_IDLE
+        set(v) = prefs.edit().putInt("idleSeconds", v).apply()
+
+    var beep: Boolean
+        get() = prefs.getBoolean("beep", true)
+        set(v) = put("beep", v)
+
+    var server: String?
+        get() = prefs.getString("server", null)
+        set(v) = put("server", v)
+
+    var account: String?
+        get() = prefs.getString("account", null)
+        set(v) = put("account", v)
+
+    /** Bluetooth address of the associated badge. */
+    var badge: String?
+        get() = prefs.getString("badge", null)
+        set(v) = put("badge", v)
+
+    var needsRepair: Boolean
+        get() = prefs.getBoolean("needsRepair", false)
+        set(v) = put("needsRepair", v)
+
+    var linkOn: Boolean
+        get() = prefs.getBoolean("linkOn", true)
+        set(v) = put("linkOn", v)
+
+    /** Percent. */
+    var battery: Int?
+        get() = prefs.getInt("battery", -1).takeIf { it in 0..100 }
+        set(v) {
+            val edit = prefs.edit()
+            if (v == null) edit.remove("battery") else edit.putInt("battery", v)
+            edit.apply()
+        }
+
+    var lastWake: Long?
+        get() = if (prefs.contains("lastWake")) prefs.getLong("lastWake", 0) else null
+        set(v) {
+            val edit = prefs.edit()
+            if (v == null) edit.remove("lastWake") else edit.putLong("lastWake", v)
+            edit.apply()
+        }
+
+    /** When it happened, and what is said of it. */
+    var lastError: Pair<Long, String>?
+        get() {
+            val text = prefs.getString("errorText", null) ?: return null
+            return prefs.getLong("errorTime", 0) to text
+        }
+        set(v) {
+            val edit = prefs.edit().putString("errorText", v?.second)
+            if (v == null) edit.remove("errorTime") else edit.putLong("errorTime", v.first)
+            edit.apply()
+        }
+
+    private fun put(key: String, value: String?) = prefs.edit().putString(key, value).apply()
+
+    private fun put(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
+
+    companion object {
+        /** Seconds without a word before a call ends. */
+        val IDLE_CHOICES = listOf(10, 20, 40, 60)
+        private const val DEFAULT_IDLE = 20
+    }
+}

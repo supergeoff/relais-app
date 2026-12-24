@@ -1,8 +1,7 @@
-package top.supergeoff.badgeessai
+package top.supergeoff.relais
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,43 +25,16 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
-import android.os.SystemClock
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
-import kotlin.concurrent.thread
 
 /** Keeps the link with the badge. Everything runs on one thread. */
 @SuppressLint("MissingPermission")
 class LinkService : Service() {
-    /** What the phone sees of one wake, over one connection or more. */
-    private class Session(var connectedAt: Long, var conditions: Phone) {
-        val reception = Reception()
-        var key: Pair<Int, Long>? = null
-        var netMs: Long? = null
-        var netError: String? = null
-        var sawRecord = false
-
-        fun phone() = conditions.copy(
-            received = reception.counter.received,
-            duplicates = reception.counter.duplicates,
-            span = reception.counter.span,
-            kind = reception.kind,
-            firstBlockMs = reception.firstBlockAt?.let { it - connectedAt },
-            durationMs = reception.firstAt?.let { reception.lastAt!! - it },
-            netMs = netMs,
-            netError = netError,
-        )
-    }
-
     private lateinit var handler: Handler
     private lateinit var worker: HandlerThread
     private lateinit var queue: GattQueue
@@ -72,13 +44,9 @@ class LinkService : Service() {
 
     private var gatt: BluetoothGatt? = null
     private var connected = false
-    private var ready = false
-    private var writing = false
     private var associating = false
     private var setupStarted = false
     private var scan: ScanCallback? = null
-    private var session: Session? = null
-    private var previous: Session? = null
 
     private val retry = Runnable { open() }
     private val scanTimeout = Runnable { associationFailed("Badge introuvable") }
@@ -127,9 +95,9 @@ class LinkService : Service() {
             else restartLater()
         }
         val power = getSystemService(PowerManager::class.java)
-        sessionLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "essai:session")
+        sessionLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relais:session")
             .apply { setReferenceCounted(false) }
-        retryLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "essai:retry")
+        retryLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relais:retry")
             .apply { setReferenceCounted(false) }
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
@@ -155,7 +123,6 @@ class LinkService : Service() {
                     handler.removeCallbacks(retry)
                     open()
                 }
-                else -> writePending()
             }
         }
         return START_STICKY
@@ -231,11 +198,11 @@ class LinkService : Service() {
         associating = false
         closeGatt()
         status = reason
-        if (Store.address == null || Store.needsRepair) finish() else restartLater()
+        if (settings.badge == null || settings.needsRepair) finish() else restartLater()
     }
 
     private fun needsRepair() {
-        Store.needsRepair = true
+        settings.needsRepair = true
         handler.removeCallbacks(retry)
         closeGatt()
         status = "À associer de nouveau"
@@ -243,8 +210,8 @@ class LinkService : Service() {
     }
 
     private fun open() {
-        if (gatt != null || associating || Store.needsRepair) return
-        val address = Store.address ?: return
+        if (gatt != null || associating || settings.needsRepair) return
+        val address = settings.badge ?: return
         val adapter = adapter?.takeIf { it.isEnabled } ?: run {
             status = "Bluetooth coupé"
             return
@@ -273,10 +240,7 @@ class LinkService : Service() {
         gatt?.close()
         gatt = null
         connected = false
-        ready = false
-        writing = false
         setupStarted = false
-        endSession()
         if (sessionLock.isHeld) sessionLock.release()
     }
 
@@ -319,27 +283,12 @@ class LinkService : Service() {
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
             if (g === gatt) queue.finished(status)
         }
-
-        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            if (g === gatt) queue.finished(status)
-        }
-
-        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            if (g === gatt) received(c.uuid, value)
-        }
-
-        @Deprecated("Before Android 13")
-        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            if (Build.VERSION.SDK_INT < 33 && g === gatt) received(c.uuid, c.value ?: return)
-        }
     }
 
     private fun onConnected(g: BluetoothGatt) {
         connected = true
         sessionLock.acquire(90_000)
         handler.removeCallbacks(retry)
-        session = Session(SystemClock.elapsedRealtime(), conditions())
         status = "Badge relié"
         when {
             g.device.bondState == BluetoothDevice.BOND_BONDED -> setUp()
@@ -362,23 +311,19 @@ class LinkService : Service() {
             g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
         }
         queue.add({ g.discoverServices() }) {
-            val service = g.getService(SERVICE)
-            val record = service?.getCharacteristic(RECORD)
-            val voice = service?.getCharacteristic(VOICE)
-            if (record == null || voice == null) {
+            val toPhone = g.getService(SERVICE)?.getCharacteristic(TO_PHONE)
+            if (toPhone == null) {
                 if (associating) associationFailed("Service du badge absent") else restartLater()
             } else {
-                // The record first: it must be listened to when the voice subscription starts the session.
-                subscribe(g, record) {}
-                subscribe(g, voice) {
-                    ready = true
+                // Subscribing needs the encrypted link: the badge is kept once it has succeeded.
+                // What it notifies is not read yet.
+                subscribe(g, toPhone) {
                     if (associating) {
                         associating = false
                         handler.removeCallbacks(bondTimeout)
-                        Store.address = g.device.address
-                        Store.needsRepair = false
+                        settings.badge = g.device.address
+                        settings.needsRepair = false
                     }
-                    writePending()
                 }
             }
         }
@@ -399,142 +344,6 @@ class LinkService : Service() {
         }, done)
     }
 
-    /**
-     * Sends the command once. A write left without an answer may have been applied, and a second
-     * Start would restart the campaign: the screen then asks the user.
-     */
-    @Suppress("DEPRECATION")
-    private fun writePending() {
-        val g = gatt ?: return
-        if (!ready || writing) return
-        val command = Store.pending ?: return
-        if (Store.attemptMs != 0L) return
-        val c = g.getService(SERVICE)?.getCharacteristic(COMMAND) ?: return
-        writing = true
-        queue.add({
-            val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            Store.attemptMs = System.currentTimeMillis()
-            val started = if (Build.VERSION.SDK_INT >= 33) {
-                g.writeCharacteristic(c, command.toBytes(), type) == BluetoothStatusCodes.SUCCESS
-            } else {
-                c.writeType = type
-                c.value = command.toBytes()
-                g.writeCharacteristic(c)
-            }
-            if (!started) Store.attemptMs = 0
-            started
-        }) {
-            writing = false
-            Store.applied(command, System.currentTimeMillis())
-            // Another button may have been touched during the write.
-            if (Store.pending == command) Store.pending = null
-            writePending()
-        }
-    }
-
-    private fun received(uuid: UUID, value: ByteArray) {
-        val s = session ?: return
-        when (uuid) {
-            RECORD -> WakeRecord.parse(value)?.let { onRecord(s, it) }
-            VOICE -> VoiceBlock.parse(value)?.let { onVoice(session ?: s, it) }
-        }
-    }
-
-    private fun onRecord(s: Session, record: WakeRecord) {
-        // The first record of a connection, still running, is the session being lived.
-        val live = !s.sawRecord && !s.reception.ended && record.outcome == OUTCOME_RUNNING
-        s.sawRecord = true
-        if (live) {
-            offset = clockOffset(record, System.currentTimeMillis())
-            val key = record.n to record.atS
-            val before = previous?.takeIf { it.key == key }
-            if (before != null) {
-                // Same wake after a lost link: keep counting.
-                before.sawRecord = true
-                session = before
-            } else {
-                s.key = key
-                measureNetwork(s)
-            }
-            Store.active = key
-        }
-        Store.merge(record, offset)
-        session?.let { if (it.key == record.n to record.atS) flush(it) }
-    }
-
-    private fun onVoice(s: Session, block: VoiceBlock) {
-        if (block.kind == KIND_END) {
-            s.reception.ended = true
-            flush(s)
-            return
-        }
-        s.reception.add(block, SystemClock.elapsedRealtime())
-        // A new take has a new counter, which makes VoiceTake forget the previous one.
-        if (block.kind == KIND_MIC) VoiceTake.put(s.reception.counter, block)
-        if (s.reception.counter.received % 50 == 0) flush(s)
-    }
-
-    private fun flush(s: Session) {
-        val key = s.key ?: return
-        val phone = s.phone()
-        Store.update(key) { it.copy(phone = phone) }
-    }
-
-    private fun endSession() {
-        val s = session ?: return
-        session = null
-        if (s.key == null) return
-        previous = s
-        Store.active = null
-        flush(s)
-    }
-
-    private fun measureNetwork(s: Session) {
-        val lock = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "essai:network")
-        lock.acquire(25_000)
-        thread {
-            val start = SystemClock.elapsedRealtime()
-            val error = try {
-                val connection = URL("https://connectivitycheck.gstatic.com/generate_204")
-                    .openConnection() as HttpURLConnection
-                connection.connectTimeout = 10_000
-                connection.readTimeout = 10_000
-                connection.useCaches = false
-                val code = connection.responseCode
-                connection.disconnect()
-                if (code == 204) null else "HTTP $code"
-            } catch (e: java.io.IOException) {
-                e.javaClass.simpleName
-            }
-            val ms = SystemClock.elapsedRealtime() - start
-            handler.post {
-                // The name lookup has no time limit of its own.
-                s.netError = error ?: if (ms > 10_000) "delai" else null
-                s.netMs = ms
-                flush(s)
-            }
-            if (lock.isHeld) lock.release()
-        }
-    }
-
-    private fun conditions(): Phone {
-        val power = getSystemService(PowerManager::class.java)
-        val headsets = setOf(
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET,
-        )
-        return Phone(
-            locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked,
-            doze = power.isDeviceIdleMode,
-            lightDoze = if (Build.VERSION.SDK_INT >= 33) power.isDeviceLightIdleMode else null,
-            charging = getSystemService(BatteryManager::class.java).isCharging,
-            headset = getSystemService(AudioManager::class.java)
-                .getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in headsets },
-            exempt = power.isIgnoringBatteryOptimizations(packageName),
-            android = "${Build.VERSION.RELEASE} ${Build.VERSION.INCREMENTAL}",
-        )
-    }
-
     companion object {
         private const val CHANNEL = "link"
         private const val ACTION_ASSOCIATE = "associate"
@@ -546,10 +355,10 @@ class LinkService : Service() {
         /** Insufficient authentication or encryption, missing key, MIC failure. */
         private val AUTH_STATUSES = setOf(0x05, 0x06, 0x0f, 0x3d, 0x89)
 
-        private val SERVICE: UUID = UUID.fromString(SERVICE_UUID)
-        private val VOICE: UUID = UUID.fromString(VOICE_UUID)
-        private val RECORD: UUID = UUID.fromString(RECORD_UUID)
-        private val COMMAND: UUID = UUID.fromString(COMMAND_UUID)
+        // Version 1 of the badge's Bluetooth format.
+        private const val DEVICE_NAME = "RELAIS"
+        private val SERVICE: UUID = UUID.fromString("6f1d0001-5b0e-4c55-9d0a-3f2b7c1e8a40")
+        private val TO_PHONE: UUID = UUID.fromString("6f1d0003-5b0e-4c55-9d0a-3f2b7c1e8a40")
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         /** The started service, whose notification shows [status]. */
@@ -565,9 +374,6 @@ class LinkService : Service() {
                 running?.run { getSystemService(NotificationManager::class.java).notify(1, notification()) }
             }
 
-        /** Kept while the process lives, for records that come without a running one. */
-        private var offset: Long? = null
-
         fun allowed(context: Context) =
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
@@ -577,7 +383,8 @@ class LinkService : Service() {
 
         /** Starts or pokes the service if a badge is associated. */
         fun resume(context: Context) {
-            if (Store.address != null && !Store.needsRepair && allowed(context)) {
+            val settings = context.settings
+            if (settings.badge != null && !settings.needsRepair && allowed(context)) {
                 context.startForegroundService(Intent(context, LinkService::class.java))
             }
         }

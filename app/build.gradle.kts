@@ -6,14 +6,14 @@ plugins {
 }
 
 android {
-    namespace = "top.supergeoff.badgeessai"
+    namespace = "top.supergeoff.relais"
     compileSdk = 35
     defaultConfig {
-        applicationId = "top.supergeoff.badgeessai"
+        applicationId = "top.supergeoff.relais"
         minSdk = 31
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 1
+        versionName = "2.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -31,5 +31,6 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":relay"))
     testImplementation("junit:junit:4.13.2")
 }

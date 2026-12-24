@@ -1,4 +1,4 @@
-package top.supergeoff.badgeessai
+package top.supergeoff.relais
 
 import android.annotation.SuppressLint
 import android.content.Context

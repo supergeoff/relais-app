@@ -1,4 +1,4 @@
-package top.supergeoff.badgeessai
+package top.supergeoff.relais
 
 /** IMA ADPCM by blocks of 320 samples, low nibble first. Mirrors model/src/adpcm.rs. */
 data class Adpcm(var predictor: Int = 0, var index: Int = 0) {

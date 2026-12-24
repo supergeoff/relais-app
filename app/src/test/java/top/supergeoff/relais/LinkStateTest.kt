@@ -1,4 +1,4 @@
-package top.supergeoff.badgeessai
+package top.supergeoff.relais
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull

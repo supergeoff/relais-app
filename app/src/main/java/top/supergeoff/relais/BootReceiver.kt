@@ -1,4 +1,4 @@
-package top.supergeoff.badgeessai
+package top.supergeoff.relais
 
 import android.content.BroadcastReceiver
 import android.content.Context

@@ -1,4 +1,4 @@
-package top.supergeoff.badgeessai
+package top.supergeoff.relais
 
 enum class Tone { NEUTRAL, SUCCESS, WARNING, DANGER }
 
