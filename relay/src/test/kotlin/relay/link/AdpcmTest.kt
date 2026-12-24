@@ -1,4 +1,4 @@
-package top.supergeoff.relais
+package relay.link
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Test

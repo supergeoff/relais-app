@@ -365,6 +365,8 @@ class Phone(
                 is ToPhone.Output -> report(sound.setDiscreet(!message.ear && !message.speaker))
                 // The local server answers it.
                 is ToPhone.Hello -> Unit
+                // The Bluetooth layer keeps it.
+                is ToPhone.Battery -> Unit
             }
         }
     }

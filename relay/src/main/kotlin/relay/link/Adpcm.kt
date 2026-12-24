@@ -1,4 +1,4 @@
-package top.supergeoff.relais
+package relay.link
 
 /** IMA ADPCM by blocks of 320 samples, low nibble first. Mirrors model/src/adpcm.rs. */
 data class Adpcm(var predictor: Int = 0, var index: Int = 0) {
@@ -61,7 +61,7 @@ data class Adpcm(var predictor: Int = 0, var index: Int = 0) {
     companion object {
         const val BLOCK_SAMPLES = 320
         const val BLOCK_BYTES = BLOCK_SAMPLES / 2
-        private const val MAX_INDEX = 88
+        const val MAX_INDEX = 88
         private val INDEX_MOVES = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8)
         private val STEPS = intArrayOf(
             7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,

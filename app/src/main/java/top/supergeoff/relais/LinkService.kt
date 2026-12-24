@@ -31,6 +31,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
 import java.util.UUID
+import relay.link.Wire
 
 /** Keeps the link with the badge. Everything runs on one thread. */
 @SuppressLint("MissingPermission")
@@ -170,8 +171,8 @@ class LinkService : Service() {
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val record = result.scanRecord ?: return
-                if (record.deviceName != DEVICE_NAME) return
-                if (record.serviceUuids?.any { it.uuid == SERVICE } != true) return
+                if (record.deviceName != Wire.NAME) return
+                if (record.serviceUuids?.any { it.uuid == Wire.SERVICE } != true) return
                 handler.post {
                     if (scan == null) return@post
                     stopScan()
@@ -311,7 +312,7 @@ class LinkService : Service() {
             g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
         }
         queue.add({ g.discoverServices() }) {
-            val toPhone = g.getService(SERVICE)?.getCharacteristic(TO_PHONE)
+            val toPhone = g.getService(Wire.SERVICE)?.getCharacteristic(Wire.TO_PHONE)
             if (toPhone == null) {
                 if (associating) associationFailed("Service du badge absent") else restartLater()
             } else {
@@ -355,10 +356,6 @@ class LinkService : Service() {
         /** Insufficient authentication or encryption, missing key, MIC failure. */
         private val AUTH_STATUSES = setOf(0x05, 0x06, 0x0f, 0x3d, 0x89)
 
-        // Version 1 of the badge's Bluetooth format.
-        private const val DEVICE_NAME = "RELAIS"
-        private val SERVICE: UUID = UUID.fromString("6f1d0001-5b0e-4c55-9d0a-3f2b7c1e8a40")
-        private val TO_PHONE: UUID = UUID.fromString("6f1d0003-5b0e-4c55-9d0a-3f2b7c1e8a40")
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         /** The started service, whose notification shows [status]. */

@@ -19,6 +19,7 @@ class MessagesTest {
             """{"type":"ask_messages"}""" to ToPhone.AskMessages,
             """{"type":"forget_phone"}""" to ToPhone.ForgetPhone,
             """{"type":"output","ear":true,"speaker":false}""" to ToPhone.Output(ear = true, speaker = false),
+            """{"type":"battery","percent":82}""" to ToPhone.Battery(82),
         )
         cases.forEach { (text, message) -> assertEquals(message, decode(text), text) }
     }
@@ -55,6 +56,10 @@ class MessagesTest {
             """{"type":"select","id":null}""",
             """{"type":"output","ear":"true","speaker":false}""",
             """{"type":3}""",
+            """{"type":"battery"}""",
+            """{"type":"battery","percent":101}""",
+            """{"type":"battery","percent":-1}""",
+            """{"type":"battery","percent":"82"}""",
         ).forEach { assertNull(decode(it), it) }
     }
 
@@ -89,6 +94,7 @@ class MessagesTest {
     fun encodesEveryMessageFromThePhone() {
         val cases = listOf(
             FromPhone.Hello(1) to """{"type":"hello","version":1}""",
+            FromPhone.Settings(beep = false) to """{"type":"settings","beep":false}""",
             FromPhone.Link(true) to """{"type":"link","on":true}""",
             FromPhone.Phone("Mac", canReplay = false) to """{"type":"phone","name":"Mac","can_replay":false}""",
             FromPhone.Current("a", "T") to """{"type":"current","id":"a","title":"T"}""",

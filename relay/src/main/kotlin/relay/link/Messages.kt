@@ -36,6 +36,9 @@ sealed interface ToPhone {
 
     /** Where the simulator plays the voice, in place of the phone detecting earphones. */
     data class Output(val ear: Boolean, val speaker: Boolean) : ToPhone
+
+    /** Charge of the badge, which the simulator does not have. */
+    data class Battery(val percent: Int) : ToPhone
 }
 
 /** Messages from the phone to the badge. */
@@ -68,6 +71,8 @@ sealed interface FromPhone {
     data class CallClosed(val turn: UInt) : FromPhone
 
     data class PairingCode(val code: UInt?) : FromPhone
+
+    data class Settings(val beep: Boolean) : FromPhone
 }
 
 data class Conversation(val id: String, val title: String, val `when`: String)
@@ -112,6 +117,7 @@ fun decode(text: String): ToPhone? {
         "new_conversation" -> ToPhone.NewConversation
         "ask_messages" -> ToPhone.AskMessages
         "forget_phone" -> ToPhone.ForgetPhone
+        "battery" -> json.number("percent")?.toIntOrNull()?.takeIf { it in 0..100 }?.let(ToPhone::Battery)
         "output" -> {
             val ear = json.boolean("ear")
             val speaker = json.boolean("speaker")
@@ -213,6 +219,10 @@ fun encode(message: FromPhone): String = buildJsonObject {
         is FromPhone.PairingCode -> {
             type("pairing_code")
             put("code", message.code?.let { JsonPrimitive(it.toLong()) } ?: JsonNull)
+        }
+        is FromPhone.Settings -> {
+            type("settings")
+            put("beep", message.beep)
         }
     }
 }.toString()
