@@ -115,7 +115,7 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                 when (name) {
                     "connexion" -> {
                         val previous = store.load()
-                        SignIn(http, clock).begin(args[1], "Relais du badge", "au Terminal").use { attempt ->
+                        SignIn(http, clock).begin(args[1], "Relais du badge", "dans le Terminal").use { attempt ->
                             out("Approuvez la connexion dans le navigateur.")
                             if (!open(attempt.url)) out("Le navigateur ne s'est pas ouvert. Allez à :\n${attempt.url}")
                             attempt.await(store::save)

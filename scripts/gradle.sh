@@ -2,6 +2,10 @@
 # Lance les tâches Gradle données sur la devbox, à partir des fichiers de ce dossier,
 # commités ou non. Exemple : scripts/gradle.sh :relay:test --tests 'relay.PhoneTest'
 set -euo pipefail
+if [ $# -eq 0 ]; then
+  echo "Usage : scripts/gradle.sh <tâche Gradle>..." >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 
 # Le dossier distant est réservé à ce script. Les anciennes sources y sont effacées

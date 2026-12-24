@@ -49,7 +49,7 @@ class SignIn(http: OkHttpClient, private val clock: Clock, private val random: S
 
     /**
      * Asks the server for a sign-in request and listens for its callback. [back] ends the sentence of
-     * the last page that sends the user back: "au Terminal".
+     * the last page that says where to go next: "dans le Terminal".
      */
     suspend fun begin(address: String, name: String, back: String): Attempt = withContext(Dispatchers.IO) {
         val server = serverAddress(address)
@@ -146,7 +146,7 @@ class Attempt internal constructor(
             respond(client, "400 Bad Request", "Requête refusée.")
             return null
         }
-        val failed = "La connexion a échoué. Revenez $back."
+        val failed = "La connexion a échoué. La suite se passe $back."
         try {
             val code = query.queryParameter("code") ?: throw SignInFailed(SignInFailed.Reason.REFUSED)
             val stored = exchange(code)
@@ -156,7 +156,7 @@ class Attempt internal constructor(
                 revoke(stored, http, clock)
                 throw SignInFailed(SignInFailed.Reason.NOT_SAVED)
             }
-            respond(client, "200 OK", "Connexion réussie. Vous pouvez fermer cet onglet et revenir $back.")
+            respond(client, "200 OK", "Connexion réussie. Cet onglet peut être fermé. La suite se passe $back.")
             return stored
         } catch (failure: Exception) {
             respond(client, "200 OK", failed)

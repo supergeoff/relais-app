@@ -180,7 +180,8 @@ private class Sound(private val real: Speaker) : Speaker {
 
 /**
  * What the badge sees: its turns, the current conversation, the delays and the failures. It has the
- * rules of the fictitious phone. One coroutine owns the state: every method goes through its queue.
+ * rules of the fictitious phone. One coroutine owns the state: every method goes through its queue, except
+ * [output], which first switches the sound from the calling thread.
  * [open] makes the call and its conversation, with the speaker and the listener that the phone gives.
  * [ticks] is a monotonic time in milliseconds, for the delays; [clock] gives the dates. [accessEnds] is
  * when the access of the open call expires.
@@ -624,7 +625,10 @@ class Phone(
         syncVoice()
     }
 
-    /** From any thread: the sound is stopped on return, the badge is told in turn. */
+    /**
+     * From any thread: when this switches to discreet, the voice is stopped on return, and the badge is
+     * told in turn. A replay already under way in discreet mode goes on.
+     */
     fun output(discreet: Boolean) {
         val silenced = sound.setDiscreet(discreet)
         post { report(silenced) }
@@ -632,6 +636,8 @@ class Phone(
 
     private fun report(silenced: Boolean) {
         if (silenced) {
+            // A replay queued before the switch may have started since.
+            stopReplay()
             replayEnd = null
             voice = null
             activeAt = ticks()

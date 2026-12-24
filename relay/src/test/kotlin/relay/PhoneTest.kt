@@ -110,6 +110,7 @@ class PhoneTest {
         var ends: () -> Instant? = { null }
         var jump = 0L
         var idle = 20.seconds
+        var onTicks: () -> Unit = {}
         val conversationJob = kotlinx.coroutines.Job(test.backgroundScope.coroutineContext[kotlinx.coroutines.Job])
         val heard = mutableListOf<FromPhone>()
         lateinit var talk: Talk
@@ -153,7 +154,7 @@ class PhoneTest {
             clock,
             ZoneOffset.UTC,
             "Pixel",
-            ticks = { test.testScheduler.currentTime },
+            ticks = { onTicks(); test.testScheduler.currentTime },
             idleAfter = { idle },
             accessEnds = { ends() },
         )
@@ -551,6 +552,26 @@ class PhoneTest {
         server.speak("r", "And so on.", 500)
         run()
         assertEquals(heardBefore, speaker.total)
+        assertEquals(listOf(1 to true, 1 to false), speaking)
+    }
+
+    @Test
+    fun outputDiscreetStopsAReplayQueuedBeforeIt() = phoneTest {
+        connect()
+        exchange(1)
+        take()
+        // `Replay` queues the replay behind this `Mute`, during which the output changes: the replay
+        // then starts in discreet mode, before the badge is told of the switch.
+        phone.receive(link, ToPhone.Replay)
+        phone.receive(link, ToPhone.Mute(9u))
+        onTicks = {
+            onTicks = {}
+            phone.output(true)
+        }
+        run()
+        // Once for the switch, once for the replay that started after it.
+        assertEquals(2, speaker.stops)
+        assertEquals(speaker.played, speaker.queued)
         assertEquals(listOf(1 to true, 1 to false), speaking)
     }
 
