@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "relais-app"
-include(":app")
+include(":app", ":relay", ":mac")

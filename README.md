@@ -9,6 +9,15 @@ RELAIS est l'application Android d'essai d'un badge vocal. Elle garde la liaison
 - Elle compte les blocs de voix reçus et manquants, et permet de réécouter la dernière prise.
 - Elle partage le relevé des mesures en CSV, quand l'utilisateur le demande.
 
+## Contenu du dépôt
+
+| Dossier | Contenu |
+| --- | --- |
+| `app` | L'application Android. |
+| `relay` | La bibliothèque Kotlin qui mène les appels avec Open WebUI, sans Android. L'application doit la reprendre. |
+| `mac` | Le programme qui exécute `relay` sur le Mac pour le simulateur du badge ([mode d'emploi](mac/README.md)). |
+| `docs` | La maquette de l'application. |
+
 ## Vie privée
 
 L'application n'a pas de serveur. L'adresse Bluetooth du badge et les mesures restent sur le téléphone. La voix n'est pas enregistrée dans un fichier. Pendant une séance, l'application appelle l'adresse publique de test de connexion de Google pour mesurer l'accès au réseau, sans y envoyer de mesure ni de voix.
