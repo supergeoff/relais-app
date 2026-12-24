@@ -36,6 +36,8 @@ Le projet demande un JDK 17 et le SDK Android 35, indiqué par la variable `ANDR
 
 L'APK est produit dans `app/build/outputs/apk/debug/`.
 
+Depuis le Mac, `scripts/apk.sh` lance la même commande sur la devbox, avec les fichiers du dossier même s'ils ne sont pas commités, puis rapporte l'APK au même endroit. Le script demande un accès SSH à l'hôte `devbox`, où le SDK est dans `~/Android/Sdk` et le JDK est fourni par `mise`.
+
 ## Police
 
 L'interface utilise Figtree, sous [licence OFL](licenses/OFL-Figtree.txt).
