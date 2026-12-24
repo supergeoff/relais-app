@@ -16,9 +16,9 @@
     <application
         android:name=".App"
         android:allowBackup="false"
-        android:icon="@drawable/icon"
-        android:label="Badge essai"
-        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        android:icon="@mipmap/ic_launcher"
+        android:label="RELAIS"
+        android:theme="@style/Relais">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

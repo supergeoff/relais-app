@@ -144,15 +144,8 @@ class LinkService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "Liaison avec le badge", NotificationManager.IMPORTANCE_LOW),
         )
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
-        )
-        val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.icon)
-            .setContentTitle("Essai du badge en cours")
-            .setContentIntent(open)
-            .build()
-        startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        running = this
+        startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         val action = intent?.action
         handler.post {
             when {
@@ -168,7 +161,27 @@ class LinkService : Service() {
         return START_STICKY
     }
 
+    private fun notification(): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("RELAIS")
+            .setContentText(status)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    /** Forgets the service first: a later status must not post its notification again. */
+    private fun finish() {
+        running = null
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        running = null
         unregisterReceiver(receiver)
         handler.post {
             stopScan()
@@ -218,7 +231,7 @@ class LinkService : Service() {
         associating = false
         closeGatt()
         status = reason
-        if (Store.address == null || Store.needsRepair) stopSelf() else restartLater()
+        if (Store.address == null || Store.needsRepair) finish() else restartLater()
     }
 
     private fun needsRepair() {
@@ -226,7 +239,7 @@ class LinkService : Service() {
         handler.removeCallbacks(retry)
         closeGatt()
         status = "À associer de nouveau"
-        stopSelf()
+        finish()
     }
 
     private fun open() {
@@ -539,10 +552,18 @@ class LinkService : Service() {
         private val COMMAND: UUID = UUID.fromString(COMMAND_UUID)
         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        /** For the screen. */
+        /** The started service, whose notification shows [status]. */
+        @Volatile
+        private var running: LinkService? = null
+
+        /** For the screen and the notification. */
         @Volatile
         var status = "Liaison arrêtée"
-            private set
+            private set(value) {
+                if (field == value) return
+                field = value
+                running?.run { getSystemService(NotificationManager::class.java).notify(1, notification()) }
+            }
 
         /** Kept while the process lives, for records that come without a running one. */
         private var offset: Long? = null

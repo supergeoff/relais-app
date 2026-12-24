@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mark of the header: the icon on a tilted square, inverted in the dark theme, as in dictee. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp"
+    android:height="32dp"
+    android:viewportWidth="608"
+    android:viewportHeight="608">
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:rotation="-10"
+        android:translateX="48"
+        android:translateY="48">
+        <path
+            android:fillColor="@color/foreground"
+            android:pathData="M110,0H402A110,110 0 0 1 512,110V402A110,110 0 0 1 402,512H110A110,110 0 0 1 0,402V110A110,110 0 0 1 110,0Z" />
+    </group>
+    <group
+        android:translateX="48"
+        android:translateY="48">
+        <path
+            android:fillColor="@color/background"
+            android:fillType="evenOdd"
+            android:pathData="M256,96a160,160 0 0 1 0,320a160,160 0 0 1 0,-320zM256,150a106,106 0 0 0 0,212a106,106 0 0 0 0,-212z" />
+        <path
+            android:fillColor="@color/background"
+            android:pathData="M191,230h26v52h-26zM243,200h26v112h-26zM295,216h26v80h-26z" />
+    </group>
+</vector>

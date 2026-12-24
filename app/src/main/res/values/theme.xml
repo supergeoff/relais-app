@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Stack UI tokens, light. The dark ones are in values-night. -->
+<resources>
+    <color name="ic_launcher_background">#0A0A0A</color>
+    <color name="background">#FFFFFF</color>
+    <color name="foreground">#0B0B0B</color>
+    <color name="card">#FFFFFF</color>
+    <color name="muted">#F3F3F3</color>
+    <color name="muted_foreground">#5C5C5C</color>
+    <color name="border">#E2E2E2</color>
+    <color name="accent">#ECECEC</color>
+    <color name="primary">#0B0B0B</color>
+    <color name="primary_pressed">#2F2F2F</color>
+    <color name="primary_foreground">#FFFFFF</color>
+    <color name="secondary">#ECECEC</color>
+    <color name="secondary_pressed">#E2E2E2</color>
+    <color name="success">#05713A</color>
+    <color name="success_surface">#DCF3E5</color>
+    <color name="warning_surface">#FFF1CC</color>
+    <color name="warning_border">#477C4A00</color>
+    <color name="destructive">#B3130B</color>
+    <color name="destructive_surface">#FDE4E1</color>
+    <color name="destructive_pressed">#FBD2CD</color>
+    <color name="destructive_border">#47B3130B</color>
+    <color name="focus">#1F5FE0</color>
+    <bool name="light_bars">true</bool>
+
+    <style name="Relais" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:navigationBarColor">@color/background</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/light_bars</item>
+    </style>
+</resources>
