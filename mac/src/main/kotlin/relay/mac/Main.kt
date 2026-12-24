@@ -17,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import relay.SUPPORTED_VERSION
 import relay.account.ServerError
 import relay.account.ServerUnreachable
 import relay.account.Session
@@ -27,6 +28,7 @@ import relay.account.revoke
 import relay.call.Auth
 import relay.call.Call
 import relay.call.SocketBridge
+import relay.isNewer
 import relay.webui.WebUi
 
 private const val HELP = """Usage: badge-relais <commande>
@@ -40,7 +42,6 @@ private const val HELP = """Usage: badge-relais <commande>
   essai [--modele <id>] <fichier.wav>…
                        mène un appel vocal avec ces fichiers, sans rien écrire dans le compte"""
 
-private const val SUPPORTED_VERSION = "0.14.2"
 private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connexion <adresse>"
 
 fun main(args: Array<String>) {
@@ -114,7 +115,7 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                 when (name) {
                     "connexion" -> {
                         val previous = store.load()
-                        SignIn(http, clock).begin(args[1], "Relais du badge").use { attempt ->
+                        SignIn(http, clock).begin(args[1], "Relais du badge", "au Terminal").use { attempt ->
                             out("Approuvez la connexion dans le navigateur.")
                             if (!open(attempt.url)) out("Le navigateur ne s'est pas ouvert. Allez à :\n${attempt.url}")
                             attempt.await(store::save)
@@ -217,15 +218,4 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
         // The class alone: a message often names the server.
         fail("Erreur inattendue (${failure.javaClass.simpleName}).")
     }
-}
-
-internal fun isNewer(version: String): Boolean {
-    fun parts(text: String) = text.split('.').map { part -> part.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
-    val given = parts(version)
-    val supported = parts(SUPPORTED_VERSION)
-    for (index in 0 until maxOf(given.size, supported.size)) {
-        val difference = given.getOrElse(index) { 0 } - supported.getOrElse(index) { 0 }
-        if (difference != 0) return difference > 0
-    }
-    return false
 }

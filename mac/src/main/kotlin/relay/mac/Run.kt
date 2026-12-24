@@ -2,10 +2,7 @@ package relay.mac
 
 import java.net.BindException
 import java.time.Clock
-import java.time.Instant
-import java.time.ZoneId
 import java.util.UUID
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -18,17 +15,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
-import relay.Phone
-import relay.Talk
+import relay.Host
 import relay.account.Session
 import relay.account.SessionExpired
 import relay.account.SessionStore
-import relay.call.Auth
-import relay.call.Call
+import relay.call.AudioLine
 import relay.call.CallEvent
-import relay.call.Conversation
-import relay.call.SeveralModels
-import relay.call.SocketBridge
+import relay.call.LineSpeaker
+import relay.host
 import relay.webui.WebUi
 
 internal const val PORT = 8766
@@ -102,46 +96,27 @@ internal suspend fun relay(
     val previous = Thread.getDefaultUncaughtExceptionHandler()
     Thread.setDefaultUncaughtExceptionHandler { _, failure -> out(unexpected(failure)) }
     var broken = false
-    val speaker = MacSpeaker(relay.line, present = relay.output)
-    var talk: Talk? = null
+    val speaker = LineSpeaker(relay.line, present = relay.output)
+    var host: Host? = null
     var server: Server? = null
     try {
         speaker.start()
-        var accessEnds: Instant? = null
-        val phone = Phone(
+        val phone = host(
             scope,
-            { sound, listener ->
-                lateinit var conversation: Conversation
-                val call = Call(
-                    scope,
-                    clock,
-                    { SocketBridge(http) },
-                    {
-                        val token = session.token(5.minutes)
-                        // A passing read error only delays the renewal of the call.
-                        accessEnds = runCatching { store.load()?.let { Instant.ofEpochSecond(it.expiresAt) } }.getOrNull()
-                        val chatId = conversation.chatId
-                        val target = web.callTarget(chatId, model) ?: throw SeveralModels()
-                        Auth(session.server(), token, target.model, chatId, target.machine)
-                    },
-                    { conversation.context() },
-                )
-                conversation = Conversation(scope, call, web, sound, { model }, { UUID.randomUUID().toString() }) {
-                    journal.call(it)
-                    if (it is CallEvent.Closed && it.cause is SessionExpired) journal.expired()
-                    listener(it)
-                }
-                Talk(call, conversation).also { talk = it }
-            },
+            session,
+            store,
             web,
-            speaker,
+            http,
             clock,
-            ZoneId.systemDefault(),
+            speaker,
             PHONE_NAME,
+            { model },
+            { settings.idleSeconds.seconds },
             relay.ticks,
-            settings.idleSeconds.seconds,
-            { accessEnds },
-        )
+        ) {
+            journal.call(it)
+            if (it is CallEvent.Closed && it.cause is SessionExpired) journal.expired()
+        }.also { host = it }.phone
         val local = Server(relay.port, phone.link(), journal, onBroken = {
             out("La liaison locale est en panne (${it.javaClass.simpleName}). Relancez le relais.")
             broken = true
@@ -161,7 +136,7 @@ internal suspend fun relay(
         return if (broken) 1 else 0
     } finally {
         server?.stop()
-        withTimeoutOrNull(6.seconds) { talk?.conversation?.close() }
+        withTimeoutOrNull(6.seconds) { host?.talk?.conversation?.close() }
         speaker.close()
         scope.cancel()
         Thread.setDefaultUncaughtExceptionHandler(previous)

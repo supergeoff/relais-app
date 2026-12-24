@@ -12,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -108,6 +109,7 @@ class PhoneTest {
         var authFailure: Exception? = null
         var ends: () -> Instant? = { null }
         var jump = 0L
+        var idle = 20.seconds
         val conversationJob = kotlinx.coroutines.Job(test.backgroundScope.coroutineContext[kotlinx.coroutines.Job])
         val heard = mutableListOf<FromPhone>()
         lateinit var talk: Talk
@@ -152,6 +154,7 @@ class PhoneTest {
             ZoneOffset.UTC,
             "Pixel",
             ticks = { test.testScheduler.currentTime },
+            idleAfter = { idle },
             accessEnds = { ends() },
         )
 
@@ -531,6 +534,35 @@ class PhoneTest {
         assertEquals(listOf(1 to true, 1 to false), speaking)
         exchange(2)
         assertEquals(1, all<FromPhone.Answer>().count { it.turn == 2u })
+    }
+
+    @Test
+    fun outputDiscreetStopsTheVoiceAtOnce() = phoneTest {
+        connect()
+        val item = ask(1)
+        server.created("r", "input_item_id" to item)
+        server.speak("r", "Because.", 500)
+        run()
+        val heardBefore = speaker.total
+        assertTrue(heardBefore > 0)
+        phone.output(true)
+        // Before the queue of the phone moves.
+        assertEquals(1, speaker.stops)
+        server.speak("r", "And so on.", 500)
+        run()
+        assertEquals(heardBefore, speaker.total)
+        assertEquals(listOf(1 to true, 1 to false), speaking)
+    }
+
+    @Test
+    fun idleDelayIsReadAgain() = phoneTest {
+        connect()
+        exchange(1)
+        idle = 40.seconds
+        pass(25_000)
+        assertEquals(emptyList(), closed)
+        pass(16_000)
+        assertEquals(listOf(1), closed)
     }
 
     @Test

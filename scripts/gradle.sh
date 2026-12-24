@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Lance les tâches Gradle données sur la devbox, à partir des fichiers de ce dossier,
+# commités ou non. Exemple : scripts/gradle.sh :relay:test --tests 'relay.PhoneTest'
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Le dossier distant est réservé à ce script. Les anciennes sources y sont effacées
+# pour suivre les suppressions, et les caches de Gradle sont gardés.
+git ls-files -coz --exclude-standard | perl -0 -lne 'print if -e' |
+  COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf - |
+  ssh devbox 'mkdir -p ~/.cache/relais-app-build && cd ~/.cache/relais-app-build &&
+    find . -type f -not -path "*/build/*" -not -path "./.gradle/*" -not -path "./.kotlin/*" -delete &&
+    tar -xf -'
+
+# Les arguments sont protégés pour le shell distant.
+ssh devbox 'cd ~/.cache/relais-app-build && export ANDROID_HOME="$HOME/Android/Sdk" &&
+  ~/.local/bin/mise exec -- ./gradlew'"$(printf ' %q' "$@")"

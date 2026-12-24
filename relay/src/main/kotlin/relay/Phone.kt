@@ -68,6 +68,7 @@ class Link internal constructor()
  * voice says before delegating, nor an announcement.
  */
 private class Sound(private val real: Speaker) : Speaker {
+    @Volatile
     var discreet = false
         private set
     private var handed = 0L
@@ -107,16 +108,18 @@ private class Sound(private val real: Speaker) : Speaker {
     @Synchronized
     override fun playedSamples() = real.playedSamples() + skipped
 
-    /** What waits to be heard counts as heard at once. */
+    /** What waits to be heard counts as heard at once. True when this silenced the speaker. */
     @Synchronized
-    fun setDiscreet(on: Boolean) {
-        if (on && !discreet) {
+    fun setDiscreet(on: Boolean): Boolean {
+        val silenced = on && !discreet
+        if (silenced) {
             silent = current
             real.stop()
             skipped = maxOf(skipped, handed - real.playedSamples())
             idle.tryEmit(Unit)
         }
         discreet = on
+        return silenced
     }
 
     @Synchronized
@@ -191,7 +194,7 @@ class Phone(
     private val zone: ZoneId,
     private val name: String,
     private val ticks: () -> Long,
-    private val idleAfter: Duration = 20.seconds,
+    private val idleAfter: () -> Duration = { 20.seconds },
     private val accessEnds: () -> Instant? = { null },
 ) {
     private class Turn(val number: UInt, val choice: Int, var newsAt: Long) {
@@ -357,7 +360,8 @@ class Phone(
                 ToPhone.NewConversation -> select(null)
                 ToPhone.AskMessages -> send(FromPhone.Messages(shown))
                 ToPhone.ForgetPhone -> forget()
-                is ToPhone.Output -> output(!message.ear && !message.speaker)
+                // Not [output]: its report must not fall behind the messages that follow.
+                is ToPhone.Output -> report(sound.setDiscreet(!message.ear && !message.speaker))
                 // The local server answers it.
                 is ToPhone.Hello -> Unit
             }
@@ -620,14 +624,19 @@ class Phone(
         syncVoice()
     }
 
-    private fun output(discreet: Boolean) {
-        if (discreet && !sound.discreet) {
+    /** From any thread: the sound is stopped on return, the badge is told in turn. */
+    fun output(discreet: Boolean) {
+        val silenced = sound.setDiscreet(discreet)
+        post { report(silenced) }
+    }
+
+    private fun report(silenced: Boolean) {
+        if (silenced) {
             replayEnd = null
             voice = null
             activeAt = ticks()
             syncVoice()
         }
-        sound.setDiscreet(discreet)
         toldReplay = canReplay()
         send(FromPhone.Phone(name, toldReplay))
     }
@@ -772,7 +781,7 @@ class Phone(
             renewed = true
             call.close()
         }
-        if (callOpen && longSince(activeAt, idleAfter)) {
+        if (callOpen && longSince(activeAt, idleAfter())) {
             call.close()
             closeCall()
         }

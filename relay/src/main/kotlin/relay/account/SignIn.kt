@@ -47,8 +47,11 @@ private class DeadlineInput(private val client: Socket) : FilterInputStream(clie
 class SignIn(http: OkHttpClient, private val clock: Clock, private val random: SecureRandom = SecureRandom()) {
     private val http = http.forCredentials()
 
-    /** Asks the server for a sign-in request and listens for its callback. */
-    suspend fun begin(address: String, name: String): Attempt = withContext(Dispatchers.IO) {
+    /**
+     * Asks the server for a sign-in request and listens for its callback. [back] ends the sentence of
+     * the last page that sends the user back: "au Terminal".
+     */
+    suspend fun begin(address: String, name: String, back: String): Attempt = withContext(Dispatchers.IO) {
         val server = serverAddress(address)
         val verifier = secret()
         val state = secret()
@@ -70,7 +73,7 @@ class SignIn(http: OkHttpClient, private val clock: Clock, private val random: S
             // Only a UUID goes into the address handed to the browser.
             val id = reply.json().string("session_id")?.takeIf { runCatching { UUID.fromString(it) }.isSuccess }
                 ?: throw ServerError(reply.first)
-            Attempt(http, clock, socket, server, id, verifier, state, redirect)
+            Attempt(http, clock, socket, server, id, verifier, state, redirect, back)
         } catch (failure: Throwable) {
             socket.close()
             throw failure
@@ -102,6 +105,7 @@ class Attempt internal constructor(
     private val verifier: String,
     private val state: String,
     private val redirect: String,
+    private val back: String,
 ) : Closeable {
     val url = "$server/auth/sessions/$sessionId"
     private val deadline: Instant = clock.instant().plusSeconds(LIFETIME_SECONDS)
@@ -142,7 +146,7 @@ class Attempt internal constructor(
             respond(client, "400 Bad Request", "Requête refusée.")
             return null
         }
-        val failed = "La connexion a échoué. Revenez au Terminal."
+        val failed = "La connexion a échoué. Revenez $back."
         try {
             val code = query.queryParameter("code") ?: throw SignInFailed(SignInFailed.Reason.REFUSED)
             val stored = exchange(code)
@@ -152,7 +156,7 @@ class Attempt internal constructor(
                 revoke(stored, http, clock)
                 throw SignInFailed(SignInFailed.Reason.NOT_SAVED)
             }
-            respond(client, "200 OK", "Connexion réussie. Vous pouvez fermer cet onglet et revenir au Terminal.")
+            respond(client, "200 OK", "Connexion réussie. Vous pouvez fermer cet onglet et revenir $back.")
             return stored
         } catch (failure: Exception) {
             respond(client, "200 OK", failed)

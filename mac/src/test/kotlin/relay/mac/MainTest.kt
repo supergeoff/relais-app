@@ -19,6 +19,7 @@ import mockwebserver3.RecordedRequest
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import relay.isNewer
 
 class MainTest {
     private val directory: Path = Files.createTempDirectory("relay-test")

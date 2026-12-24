@@ -41,7 +41,7 @@ class SignInTest {
 
     private fun begin(): Attempt {
         server.enqueue(reply("""{"session_id":"$SESSION_ID"}"""))
-        return runBlocking { signIn.begin(address("/webui/"), "Relais du badge") }
+        return runBlocking { signIn.begin(address("/webui/"), "Relais du badge", "au Terminal") }
     }
 
     @Test
@@ -96,6 +96,20 @@ class SignInTest {
     }
 
     @Test
+    fun theLastPageSaysWhereToGoBack() {
+        server.enqueue(reply("""{"session_id":"$SESSION_ID"}"""))
+        val attempt = runBlocking { signIn.begin(address("/"), "x", "dans RELAIS") }
+        val asked = server.takeRequest()
+        server.enqueue(credentials("access-1", "refresh-1", 1_000_900))
+        runBlocking {
+            val result = async(Dispatchers.Default) { attempt.await {} }
+            val (_, page) = browse("${asked.field("redirect_uri")}?code=c&state=${asked.field("state")}")
+            assertTrue("dans RELAIS" in page)
+            result.await()
+        }
+    }
+
+    @Test
     fun aCallbackWithoutCodeIsARefusal() {
         assertEquals(SignInFailed.Reason.REFUSED, failureAfter("error=access_denied").reason)
     }
@@ -103,7 +117,7 @@ class SignInTest {
     @Test
     fun aRejectedExchangeIsARefusal() {
         server.enqueue(reply("""{"session_id":"$SESSION_ID"}"""))
-        val attempt = runBlocking { signIn.begin(address("/"), "x") }
+        val attempt = runBlocking { signIn.begin(address("/"), "x", "au Terminal") }
         val asked = server.takeRequest()
         server.enqueue(reply("secret-body", 401))
         val failure = runBlocking {
@@ -171,7 +185,7 @@ class SignInTest {
     fun onlyHttpsOrTheLoopbackAddressIsAccepted() {
         listOf("http://example.com", "http://localhost:3000", "ftp://x", "https://u:p@example.com", "https://example.com?a=1", "nothing")
             .forEach {
-                val failure = assertFailsWith<SignInFailed>(it) { runBlocking { signIn.begin(it, "x") } }
+                val failure = assertFailsWith<SignInFailed>(it) { runBlocking { signIn.begin(it, "x", "au Terminal") } }
                 assertEquals(SignInFailed.Reason.BAD_ADDRESS, failure.reason)
             }
     }
@@ -179,6 +193,6 @@ class SignInTest {
     @Test
     fun aSessionIdThatIsNotAUuidIsRejected() {
         server.enqueue(reply("""{"session_id":"../../x"}"""))
-        assertFailsWith<ServerError> { runBlocking { signIn.begin(address("/"), "x") } }
+        assertFailsWith<ServerError> { runBlocking { signIn.begin(address("/"), "x", "au Terminal") } }
     }
 }
