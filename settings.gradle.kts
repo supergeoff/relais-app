@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "badge-essai"
+rootProject.name = "relais-app"
 include(":app")
