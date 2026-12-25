@@ -36,12 +36,19 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
         val associate = ui.button("Associer", Ui.Kind.PRIMARY, compact = false) { askThenAssociate() }
+        val trial = ui.button("Son (essai)", compact = false) {
+            startActivity(Intent(this, SoundTrialActivity::class.java))
+        }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
             addView(header(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(
                 associate,
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(ui.dp(16), 0, ui.dp(16), 0) },
+            )
+            addView(
+                trial,
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(ui.dp(16), 0, ui.dp(16), 0) },
             )
         })
