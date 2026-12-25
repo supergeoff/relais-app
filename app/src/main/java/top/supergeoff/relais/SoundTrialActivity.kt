@@ -77,6 +77,7 @@ class SoundTrialActivity : Activity() {
                 Heard.NOT_FOR_CALLS -> "cet appareil n'est pas proposé pour les appels."
                 Heard.ROUTE_CHANGED -> "la liste des sorties a changé pendant l'essai."
                 Heard.ELSEWHERE -> "arrêté, Android envoyait le son ailleurs."
+                Heard.NOT_CONFIRMED -> "Android n'a pas confirmé la sortie."
                 Heard.FAILED -> "le son n'a pas pu être joué."
             }
         }

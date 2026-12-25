@@ -36,7 +36,7 @@ import relay.call.Speaker
 
 /** What became of a trial sound. */
 enum class Heard {
-    PLAYING, PLAYED, NOT_REACHED, REFUSED, DEVICE_REFUSED, NOT_FOR_CALLS, ROUTE_CHANGED, ELSEWHERE, FAILED
+    PLAYING, PLAYED, NOT_REACHED, REFUSED, DEVICE_REFUSED, NOT_FOR_CALLS, ROUTE_CHANGED, ELSEWHERE, NOT_CONFIRMED, FAILED
 }
 
 private enum class CallDevice { ACTIVE, REFUSED, NOT_REACHED, STALE }
@@ -302,9 +302,11 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                 if (taken != CallDevice.ACTIVE) {
                     if (taken != CallDevice.STALE && !stale()) {
                         synchronized(lock) {
-                            // So that each voice does not wait again.
-                            if (taken == CallDevice.NOT_REACHED) banned = wanted.id
-                            giveCallBack()
+                            if (!stale()) {
+                                // So that each voice does not wait again.
+                                if (taken == CallDevice.NOT_REACHED) banned = wanted.id
+                                giveCallBack()
+                            }
                         }
                         report(if (taken == CallDevice.REFUSED) Heard.DEVICE_REFUSED else Heard.NOT_REACHED)
                     }
@@ -322,10 +324,12 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             if (!made.start(::stale)) {
                 if (!stale()) {
                     synchronized(lock) {
-                        banned = wanted.id
-                        giveCallBack()
+                        if (!stale()) {
+                            banned = wanted.id
+                            giveCallBack()
+                        }
                     }
-                    report(Heard.ELSEWHERE)
+                    report(if (made.routeKnown) Heard.ELSEWHERE else Heard.NOT_CONFIRMED)
                 }
                 return null
             }
@@ -431,6 +435,10 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         /** Samples of silence written before the voice, while the routing was being confirmed. */
         private var lead = 0L
 
+        /** Whether Android ever said where the track goes. */
+        var routeKnown = false
+            private set
+
         /** The last count of samples played. */
         @Volatile var reached = 0L
             private set
@@ -451,7 +459,9 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                 val taken = track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
                 check(taken >= 0)
                 lead += taken / 2
-                when (routing(false, onTarget(), SystemClock.elapsedRealtime() - since)) {
+                val onTarget = onTarget()
+                if (onTarget != null) routeKnown = true
+                when (routing(false, onTarget, SystemClock.elapsedRealtime() - since)) {
                     Routing.CONFIRMED -> {
                         track.addOnRoutingChangedListener(routed, main)
                         return true
@@ -511,7 +521,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             // run inside the speaker.
             if (routes == openedAt) banned = outputId
             main.post {
-                synchronized(lock) { if (line === this) giveCallBack() }
+                synchronized(lock) { if (line === this && routes == openedAt) giveCallBack() }
                 report(Heard.ELSEWHERE)
             }
         }
