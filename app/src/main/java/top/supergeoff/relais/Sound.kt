@@ -35,7 +35,11 @@ import relay.call.OUTPUT_RATE
 import relay.call.Speaker
 
 /** What became of a trial sound. */
-enum class Heard { PLAYING, PLAYED, NOT_REACHED, REFUSED, ELSEWHERE, FAILED }
+enum class Heard {
+    PLAYING, PLAYED, NOT_REACHED, REFUSED, DEVICE_REFUSED, NOT_FOR_CALLS, ROUTE_CHANGED, ELSEWHERE, FAILED
+}
+
+private enum class CallDevice { ACTIVE, REFUSED, NOT_REACHED, STALE }
 
 private const val CALL_DEVICE_WAIT = 5_000L
 
@@ -58,8 +62,8 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private var trial: Trial? = null
     private var holdsCall = false
 
-    /** A device that Android would not play on: not tried again until the route changes. */
-    private var banned: Int? = null
+    /** A device not reached, or not played on: not tried again until the route changes or the call ends. */
+    @Volatile private var banned: Int? = null
 
     /** Changes of route, and calls ended: a line opened meanwhile is out of date. */
     @Volatile private var routes = 0
@@ -191,17 +195,16 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         route = next
         routes++
         banned = null
-        line?.let {
-            it.report(Heard.FAILED)
-            it.kill()
-        }
+        trial?.let { main.post { finish(it, Heard.ROUTE_CHANGED) } }
+        line?.kill()
         giveCallBack()
     }
 
     private fun scan(): List<Device> {
-        fun read(info: AudioDeviceInfo, media: Boolean) = Device(
+        fun read(info: AudioDeviceInfo, media: Boolean, bluetoothClass: Int? = classOf(info)) = Device(
             info.id, info.type, info.address, info.productName?.toString().orEmpty(),
-            media = media, call = !media, watch = isWatch(info),
+            media = media, call = !media, watch = bluetoothClass == BluetoothClass.Device.WEARABLE_WRIST_WATCH,
+            bluetoothClass = bluetoothClass,
         )
         return merge(
             audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { read(it, true) },
@@ -210,30 +213,26 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     }
 
     /** Unknown without the permission: the device then counts as earphones. */
-    private fun isWatch(info: AudioDeviceInfo): Boolean {
-        if (info.type != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && info.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
-            info.type != AudioDeviceInfo.TYPE_BLE_HEADSET
-        ) {
-            return false
-        }
+    private fun classOf(info: AudioDeviceInfo): Int? {
+        if (!isBluetooth(info.type)) return null
         if (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            return false
+            return null
         }
         return try {
             val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
-            adapter?.getRemoteDevice(info.address)?.bluetoothClass?.deviceClass ==
-                BluetoothClass.Device.WEARABLE_WRIST_WATCH
+            adapter?.getRemoteDevice(info.address)?.bluetoothClass?.deviceClass
         } catch (_: SecurityException) {
-            false
+            null
         } catch (_: IllegalArgumentException) {
             // The address is hidden.
-            false
+            null
         }
     }
 
     /** Null keeps the voice silent: it drains at its pace. Runs on the thread of the speaker. */
     private fun open(): AudioLine? {
         val wanted: Output
+        val wantedType: Int
         val asCall: Boolean
         val current: Trial?
         val routesThen: Int
@@ -247,6 +246,11 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             val output = current?.output ?: on?.output ?: found.value.firstOrNull { it.kind == Kind.PHONE }
             wanted = output?.takeIf { it.id != banned } ?: return null
             asCall = if (current != null) wanted.kind == Kind.CALL_ONLY else on?.asCall == true
+            wantedType = if (asCall) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            } else {
+                devices.firstOrNull { it.id == wanted.id }?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+            }
         }
         // This request only: asking for a new one takes the focus from our own previous one.
         val interrupted = AtomicBoolean()
@@ -287,31 +291,44 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             }
             val target = list.firstOrNull { it.id == wanted.id }
                 ?: list.firstOrNull {
-                    val type = if (asCall) AudioDeviceInfo.TYPE_BLUETOOTH_SCO else devices.typeOf(wanted.id)
-                    sameDevice(it.type, it.address, type, wanted.address)
+                    sameDevice(it.type, it.address, it.label(), wantedType, wanted.address, wanted.name)
                 }
             if (target == null) {
-                report(Heard.FAILED)
+                report(if (asCall) Heard.NOT_FOR_CALLS else Heard.FAILED)
                 return null
             }
             if (asCall) {
-                if (!takeCallDevice(target, ::stale)) {
-                    if (!stale()) {
-                        synchronized(lock) { giveCallBack() }
-                        report(Heard.NOT_REACHED)
+                val taken = takeCallDevice(target, ::stale)
+                if (taken != CallDevice.ACTIVE) {
+                    if (taken != CallDevice.STALE && !stale()) {
+                        synchronized(lock) {
+                            // So that each voice does not wait again.
+                            if (taken == CallDevice.NOT_REACHED) banned = wanted.id
+                            giveCallBack()
+                        }
+                        report(if (taken == CallDevice.REFUSED) Heard.DEVICE_REFUSED else Heard.NOT_REACHED)
                     }
                     return null
                 }
             } else {
                 synchronized(lock) { giveCallBack() }
             }
-            val made = TrackLine(track(attributes), target, focus, current, wanted.id)
+            val made = TrackLine(track(attributes), target, focus, current, wanted.id, routesThen)
             opened = made
             if (!asCall && !made.track.setPreferredDevice(target)) {
-                report(Heard.ELSEWHERE)
+                report(Heard.DEVICE_REFUSED)
                 return null
             }
-            made.start()
+            if (!made.start(::stale)) {
+                if (!stale()) {
+                    synchronized(lock) {
+                        banned = wanted.id
+                        giveCallBack()
+                    }
+                    report(Heard.ELSEWHERE)
+                }
+                return null
+            }
             synchronized(lock) {
                 if (stale()) return null
                 line = made
@@ -334,24 +351,27 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         }
     }
 
-    private fun List<Device>.typeOf(id: Int) = firstOrNull { it.id == id }?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+    private fun AudioDeviceInfo.label() = productName?.toString().orEmpty()
+
+    private fun AudioDeviceInfo.isSame(other: AudioDeviceInfo) =
+        sameDevice(type, address, label(), other.type, other.address, other.label())
 
     /** The device is taken only when a sound is about to play, and is active a while after it was asked for. */
-    private fun takeCallDevice(device: AudioDeviceInfo, stale: () -> Boolean): Boolean {
+    private fun takeCallDevice(device: AudioDeviceInfo, stale: () -> Boolean): CallDevice {
         synchronized(lock) {
-            if (stale()) return false
+            if (stale()) return CallDevice.STALE
             holdsCall = true
             audio.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (!audio.setCommunicationDevice(device)) return false
+            if (!audio.setCommunicationDevice(device)) return CallDevice.REFUSED
         }
         val end = SystemClock.elapsedRealtime() + CALL_DEVICE_WAIT
         while (!stale()) {
             val active = audio.communicationDevice
-            if (active != null && sameDevice(active.type, active.address, device.type, device.address)) return true
-            if (SystemClock.elapsedRealtime() >= end) return false
+            if (active != null && active.isSame(device)) return CallDevice.ACTIVE
+            if (SystemClock.elapsedRealtime() >= end) return CallDevice.NOT_REACHED
             SystemClock.sleep(50)
         }
-        return false
+        return CallDevice.STALE
     }
 
     /** Under [lock]. */
@@ -399,6 +419,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         val focus: AudioFocusRequest,
         private val trial: Trial?,
         private val outputId: Int,
+        private val openedAt: Int,
     ) : AudioLine {
         @Volatile private var dead = false
         private var released = false
@@ -407,18 +428,44 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         private var held: ByteArray? = null
         private var written = 0L
 
+        /** Samples of silence written before the voice, while the routing was being confirmed. */
+        private var lead = 0L
+
         /** The last count of samples played. */
         @Volatile var reached = 0L
             private set
 
         private val routed = AudioRouting.OnRoutingChangedListener { checkRoute() }
 
-        fun start() {
+        /**
+         * Plays silence until Android has routed the track to the device asked for. False when it did not
+         * within [ROUTE_WAIT]: no voice was written.
+         */
+        fun start(stale: () -> Boolean): Boolean {
             // A short sentence must be played without filling the whole buffer.
             track.setStartThresholdInFrames(OUTPUT_RATE / 50)
-            track.addOnRoutingChangedListener(routed, main)
             track.play()
+            val silence = ByteArray(OUTPUT_RATE / 100 * 2)
+            val since = SystemClock.elapsedRealtime()
+            while (!stale()) {
+                val taken = track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
+                check(taken >= 0)
+                lead += taken / 2
+                when (routing(false, onTarget(), SystemClock.elapsedRealtime() - since)) {
+                    Routing.CONFIRMED -> {
+                        track.addOnRoutingChangedListener(routed, main)
+                        return true
+                    }
+                    Routing.FAILED -> return false
+                    Routing.WAIT -> SystemClock.sleep(10)
+                }
+            }
+            return false
         }
+
+        private fun onTarget() = track.routedDevice?.isSame(target)
+
+        private fun head() = track.playbackHeadPosition.toLong() and 0xffffffffL
 
         override val free: Int
             get() {
@@ -426,14 +473,15 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                 flush()
                 if (held != null) return 0
                 val size = minOf(OUTPUT_BUFFER, track.bufferSizeInFrames * 2)
-                return (size - (written - position * 2)).toInt().coerceIn(0, size)
+                // The silence still in the buffer takes room as well.
+                return (size - (written + (lead - head()) * 2)).toInt().coerceIn(0, size)
             }
 
         override val position: Long
             get() {
                 check(!dead)
                 flush()
-                reached = track.playbackHeadPosition.toLong() and 0xffffffffL
+                reached = heard(head(), lead)
                 return reached
             }
 
@@ -455,15 +503,15 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
         /** Android may route a track elsewhere than asked: it is then stopped rather than heard aloud. */
         private fun checkRoute() {
-            val actual = synchronized(this) { if (released || dead) null else track.routedDevice } ?: return
-            if (sameDevice(actual.type, actual.address, target.type, target.address)) return
+            synchronized(this) {
+                if (released || dead || routing(true, onTarget(), 0) != Routing.FAILED) return
+            }
             kill()
-            // Not under the lock of the sound: this may run inside the speaker.
+            // At once, before the speaker opens a line again, and without the lock of the sound: this may
+            // run inside the speaker.
+            if (routes == openedAt) banned = outputId
             main.post {
-                synchronized(lock) {
-                    banned = outputId
-                    giveCallBack()
-                }
+                synchronized(lock) { if (line === this) giveCallBack() }
                 report(Heard.ELSEWHERE)
             }
         }
@@ -489,9 +537,8 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                 }
                 track.release()
             }
+            // It stays the current line until another one is made: a ban posted by it still applies.
             audio.abandonAudioFocusRequest(focus)
-            // Without the lock: the speaker closes its lines outside its own.
-            synchronized(lock) { if (line === this) line = null }
         }
     }
 }

@@ -30,7 +30,14 @@ class RouteTest {
     @Test
     fun loudWithThePhoneChosenUsesItEvenWithEarphones() {
         assertEquals(media(phone), route(Mode.LOUD, null, listOf(phone, buds)))
-        assertEquals(media(phone), route(Mode.LOUD, chosen(phone), listOf(phone, buds)))
+    }
+
+    @Test
+    fun aChosenDeviceIsNeverThePhoneEvenWithItsName() {
+        // A wired headset has no address and may carry the name of the phone's model.
+        val headset = Output(2, Kind.EARPHONES, "", "Phone")
+        assertEquals(media(headset), route(Mode.LOUD, chosen(headset), listOf(phone, headset)))
+        assertEquals(Route.Silent, route(Mode.LOUD, chosen(headset), listOf(phone)))
     }
 
     @Test
@@ -123,10 +130,42 @@ class RouteTest {
     @Test
     fun aDeviceIsTheSameByTypeAndAddress() {
         val sco = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-        assertTrue(sameDevice(sco, "AA", sco, "AA"))
-        assertTrue(sameDevice(sco, "", sco, "AA"))
-        assertFalse(sameDevice(sco, "AA", sco, "BB"))
-        assertFalse(sameDevice(sco, "", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, ""))
+        assertTrue(sameDevice(sco, "AA", "Buds", sco, "AA", "Other name"))
+        assertFalse(sameDevice(sco, "AA", "Buds", sco, "BB", "Buds"))
+        assertFalse(sameDevice(sco, "", "d", AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, "", "d"))
+    }
+
+    @Test
+    fun aHiddenAddressIsReplacedByTheName() {
+        val sco = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        assertTrue(sameDevice(sco, "", "Buds", sco, "AA", "Buds"))
+        assertFalse(sameDevice(sco, "", "Buds", sco, "BB", "Watch"))
+        assertFalse(sameDevice(sco, "AA", "Buds", sco, "", "Watch"))
+    }
+
+    @Test
+    fun aRouteConfirmedLateIsAccepted() {
+        assertEquals(Routing.WAIT, routing(confirmed = false, onTarget = null, elapsed = 0))
+        assertEquals(Routing.WAIT, routing(confirmed = false, onTarget = false, elapsed = 200))
+        assertEquals(Routing.CONFIRMED, routing(confirmed = false, onTarget = true, elapsed = 499))
+    }
+
+    @Test
+    fun aRouteNeverConfirmedFailsAfterHalfASecond() {
+        assertEquals(Routing.FAILED, routing(confirmed = false, onTarget = null, elapsed = 500))
+        assertEquals(Routing.FAILED, routing(confirmed = false, onTarget = false, elapsed = 500))
+    }
+
+    @Test
+    fun aRouteChangedAfterConfirmationFailsAtOnce() {
+        assertEquals(Routing.FAILED, routing(confirmed = true, onTarget = false, elapsed = 0))
+        assertEquals(Routing.CONFIRMED, routing(confirmed = true, onTarget = null, elapsed = 9_000))
+    }
+
+    @Test
+    fun theLeadingSilenceIsNotHeard() {
+        assertEquals(0, heard(head = 100, lead = 480))
+        assertEquals(20, heard(head = 500, lead = 480))
     }
 
     @Test

@@ -2,6 +2,7 @@ package top.supergeoff.relais
 
 import android.Manifest
 import android.app.Activity
+import android.bluetooth.BluetoothClass
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.os.Bundle
@@ -72,6 +73,9 @@ class SoundTrialActivity : Activity() {
                 Heard.PLAYED -> "son joué."
                 Heard.NOT_REACHED -> "appareil non joint après 5 s."
                 Heard.REFUSED -> "refusé, un appel ou une autre application occupe le son."
+                Heard.DEVICE_REFUSED -> "Android a refusé cet appareil."
+                Heard.NOT_FOR_CALLS -> "cet appareil n'est pas proposé pour les appels."
+                Heard.ROUTE_CHANGED -> "la liste des sorties a changé pendant l'essai."
                 Heard.ELSEWHERE -> "arrêté, Android envoyait le son ailleurs."
                 Heard.FAILED -> "le son n'a pas pu être joué."
             }
@@ -84,7 +88,14 @@ class SoundTrialActivity : Activity() {
             device.media -> "média"
             else -> "appel"
         }
-        return "${typeName(device.type)} · $lists" + if (device.watch) " · montre" else ""
+        val kind = "${typeName(device.type)} · $lists" + if (device.watch) " · montre" else ""
+        return if (isBluetooth(device.type)) "$kind\n${className(device.bluetoothClass)}" else kind
+    }
+
+    private fun className(value: Int?): String {
+        if (value == null) return "classe inconnue"
+        val name = BluetoothClass.Device::class.java.fields.firstOrNull { it.getInt(null) == value }?.name
+        return "classe ${name?.let { "$it " }.orEmpty()}($value)"
     }
 
     private fun typeName(type: Int) = AudioDeviceInfo::class.java.fields
