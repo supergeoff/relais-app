@@ -293,6 +293,7 @@ class RelayService : Service() {
             val address = settings.badge ?: return
             settings.badge = null
             settings.badgeVersion = null
+            settings.badgeWithoutVoice = false
             settings.needsRepair = false
             settings.battery = null
             settings.lastWake = null

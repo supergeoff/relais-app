@@ -37,6 +37,7 @@ data class Shown(
     val server: String?,
     val hasBadge: Boolean,
     val needsRepair: Boolean,
+    val badgeWithoutVoice: Boolean,
     val associating: Boolean,
     val linkOn: Boolean,
     val linkDetail: String,
@@ -119,7 +120,10 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             Page.HOME -> home(shown)
             Page.BADGE -> badgePage(shown)
             Page.ACCOUNT -> accountPage(shown)
-            Page.CONVERSATION -> listOf(conversation(shown))
+            Page.CONVERSATION -> listOfNotNull(
+                voiceNotice(shown.answer, shown.hasBadge, shown.badgeWithoutVoice)?.let(::notice),
+                conversation(shown),
+            )
             Page.DIAGNOSTIC -> listOf(diagnostic(shown))
             Page.HELP -> help(shown)
         }

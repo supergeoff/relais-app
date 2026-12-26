@@ -16,6 +16,22 @@ class RouteTest {
     private fun media(output: Output) = Route.On(output)
 
     @Test
+    fun theBadgeSaysTheAnswerWhenItCan() {
+        assertEquals(Route.Badge, route(Answer.BADGE, null, listOf(phone), badge = true))
+        assertEquals(Route.Silent, route(Answer.BADGE, null, listOf(phone), badge = false))
+        assertEquals(Route.Silent, route(Answer.SILENT, null, listOf(phone), badge = true))
+        assertEquals(media(phone), route(Answer.PHONE, null, listOf(phone), badge = true))
+    }
+
+    @Test
+    fun aBadgeFoundOrLostIsToldToThePhone() {
+        val told = mutableListOf<Boolean>()
+        reroute(Route.Silent, Route.Badge, false, told::add) {}
+        reroute(Route.Badge, Route.Silent, false, told::add) {}
+        assertEquals(listOf(false, true), told)
+    }
+
+    @Test
     fun onlyAnAnswerOnThePhoneHasARoute() {
         // Silent stays silent with earphones; the badge line comes later.
         listOf(Answer.SILENT, Answer.BADGE).forEach {

@@ -97,6 +97,11 @@ private fun notice(
     else -> null
 }
 
+/** On the page of the conversation: the badge was chosen to say the answer and cannot yet. */
+fun voiceNotice(answer: Answer, hasBadge: Boolean, withoutVoice: Boolean): NoticeText? =
+    NoticeText("Pour entendre la réponse sur le badge, oublie-le puis associe-le de nouveau.", Tone.NEUTRAL)
+        .takeIf { answer == Answer.BADGE && hasBadge && withoutVoice }
+
 /** What is said of the badge itself, on the home page and on its own. */
 fun badgeNotice(status: LinkStatus, settings: Settings): NoticeText? = when {
     status == LinkStatus.PAIRING -> NoticeText(PAIRING_TEXT, Tone.NEUTRAL)

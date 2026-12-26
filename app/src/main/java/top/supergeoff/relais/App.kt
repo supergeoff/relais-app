@@ -23,8 +23,10 @@ import okhttp3.OkHttpClient
 class App : Application() {
     val settings by lazy { Settings(getSharedPreferences("relais", Context.MODE_PRIVATE)) }
 
+    val badgeOutput = BadgeOutput()
+
     /** First used from the main thread, as [Sound] wants. */
-    val sound by lazy { Sound(this, settings) }
+    val sound by lazy { Sound(this, settings, badgeOutput) }
 
     /** First used from the main thread, as [Sound] wants. */
     val engine by lazy {
@@ -94,3 +96,4 @@ val Context.settings get() = (applicationContext as App).settings
 val Context.engine get() = (applicationContext as App).engine
 val Context.micTrial get() = (applicationContext as App).micTrial
 val Context.sound get() = (applicationContext as App).sound
+val Context.badgeOutput get() = (applicationContext as App).badgeOutput

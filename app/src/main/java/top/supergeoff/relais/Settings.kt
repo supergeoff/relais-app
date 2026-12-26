@@ -2,7 +2,7 @@ package top.supergeoff.relais
 
 import android.content.SharedPreferences
 
-/** Where the answer is read aloud. [BADGE] behaves as [SILENT] until the badge has its own line (task 5). */
+/** Where the answer is read aloud. [BADGE] behaves as [SILENT] while the badge cannot be spoken to. */
 enum class Answer { SILENT, BADGE, PHONE }
 
 /** Where the chimes are heard: microphone open, take sent, take cancelled. */
@@ -67,6 +67,11 @@ class Settings(private val prefs: SharedPreferences) {
             if (v == null) edit.remove("badgeVersion") else edit.putInt("badgeVersion", v)
             edit.apply()
         }
+
+    /** The badge had no characteristic for the voice at its last link: remembered while it sleeps. */
+    var badgeWithoutVoice: Boolean
+        get() = prefs.getBoolean("badgeWithoutVoice", false)
+        set(v) = put("badgeWithoutVoice", v)
 
     var needsRepair: Boolean
         get() = prefs.getBoolean("needsRepair", false)

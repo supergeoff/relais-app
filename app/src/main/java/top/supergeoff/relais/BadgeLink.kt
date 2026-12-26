@@ -22,9 +22,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.PowerManager
+import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import relay.link.Adpcm
 import relay.link.FromPhone
 import relay.link.Reassembly
 import relay.link.ToPhone
@@ -47,13 +51,23 @@ sealed interface LinkTest {
 
 private const val TEST_MS = 30_000L
 private const val SMALLEST_MTU = 23
+/** A voice frame and the 3 bytes of its write. */
+private const val VOICE_MTU = 9 + Adpcm.BLOCK_BYTES + 3
+private const val STOP_BYTES = 9
+/** Voice frames that may wait for the link: 400 ms. The oldest are dropped beyond. */
+private const val VOICE_WAITING = 20
+/** A stop refused by a congested link is asked again, this many times at most. */
+private const val STOP_TRIES = 50
+/** Between a refused voice write and the next one. */
+private const val REFUSED_MS = 10L
 /** A fragment is 3 bytes shorter than the MTU, and an attribute holds 512 bytes at most. */
 private const val LARGEST_MTU = 515
 private const val NOT_FOUND = "Badge introuvable. Allume-le, puis recommence."
 
 /**
  * The protocol of one badge: what it says is given to the engine, and what the engine says is cut and
- * written one fragment at a time. [closed] ends a link, and the next one starts from nothing.
+ * written one fragment at a time. It also takes the voice of the answer to [output], one frame at a time
+ * between two fragments. [closed] ends a link, and the next one starts from nothing.
  * [now] is in milliseconds since the epoch. Every method may be called from any thread.
  */
 class BadgeSession(
@@ -65,7 +79,11 @@ class BadgeSession(
     private val changed: (LinkStatus) -> Unit = {},
     private val forgotten: () -> Unit = {},
     private val result: MutableStateFlow<LinkTest> = MutableStateFlow(LinkTest.Idle),
-) : Badge {
+    /** Writes one voice frame, whose end is told by [voiceWritten]. It must not block. */
+    private val writeVoice: (ByteArray) -> Unit = {},
+    private val output: BadgeOutput = BadgeOutput(),
+    private val log: (String) -> Unit = {},
+) : Badge, VoiceSink {
     val test: StateFlow<LinkTest> = result
 
     private val reassembly = Reassembly()
@@ -81,6 +99,16 @@ class BadgeSession(
     private val pending = ArrayDeque<ByteArray>()
     private var writing = false
     private var toldBeep = false
+
+    /** Whether the badge has the characteristic of the voice. */
+    private var hasSpeaker = false
+    private val voices = ArrayDeque<ByteArray>()
+    /** The voice frame being written. */
+    private var speaking: ByteArray? = null
+    private var stopTries = 0
+    private var sent = 0
+    private var dropped = 0
+    private var voiceSince: Long? = null
 
     private var testedAt = 0L
     /** Writes left before the tested message is confirmed, 0 when the test waits for a hello. */
@@ -125,6 +153,60 @@ class BadgeSession(
         engine.audio(of, parsed.turn, decoder.decode(parsed))
     }
 
+    /** To call once the services of the badge are known, before its hello. */
+    @Synchronized
+    fun speaker(present: Boolean) {
+        hasSpeaker = present
+    }
+
+    @Synchronized
+    override fun say(frame: ByteArray) {
+        if (link == null || !hasSpeaker) return
+        if (voiceSince == null) voiceSince = now()
+        if (voices.count { it.size > STOP_BYTES } >= VOICE_WAITING) {
+            voices.removeAt(voices.indexOfFirst { it.size > STOP_BYTES })
+            dropped++
+        }
+        voices.addLast(frame)
+        writeNext()
+    }
+
+    @Synchronized
+    override fun hush(stream: Int, stop: ByteArray?) {
+        val waiting = voices.size
+        voices.removeAll { it.size > STOP_BYTES && streamOf(it) == stream }
+        dropped += waiting - voices.size
+        endVoice()
+        if (link == null || stop == null) return
+        voices.addLast(stop)
+        writeNext()
+    }
+
+    /** The end of the write asked of [writeVoice]: not [sent] when the link refused it. */
+    @Synchronized
+    fun voiceWritten(sent: Boolean) {
+        val frame = speaking ?: return
+        speaking = null
+        if (frame.size == STOP_BYTES) {
+            if (!sent && ++stopTries < STOP_TRIES) voices.addFirst(frame) else stopTries = 0
+        } else if (!sent) {
+            // Counted as sent when it was handed over.
+            this.sent = (this.sent - 1).coerceAtLeast(0)
+            dropped++
+        }
+        writeNext()
+    }
+
+    private fun streamOf(frame: ByteArray) = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).int
+
+    private fun endVoice() {
+        val since = voiceSince ?: return
+        log("voice: $sent frames sent, $dropped dropped in ${now() - since} ms")
+        voiceSince = null
+        sent = 0
+        dropped = 0
+    }
+
     @Synchronized
     fun mtu(value: Int) {
         mtu = value.coerceAtMost(LARGEST_MTU)
@@ -150,6 +232,12 @@ class BadgeSession(
         reassembly.reset()
         decoder = VoiceDecoder()
         mtu = SMALLEST_MTU
+        output.detach(this)
+        endVoice()
+        hasSpeaker = false
+        voices.clear()
+        speaking = null
+        stopTries = 0
     }
 
     /** The beep was changed on the phone. */
@@ -205,6 +293,9 @@ class BadgeSession(
         peer = next
         link = engine.take(next, message.session)
         if (testWrites == 0) tested()
+        // Remembered while the badge sleeps, for the page of the conversation.
+        settings.badgeWithoutVoice = !hasSpeaker
+        if (hasSpeaker && mtu >= VOICE_MTU) output.attach(this)
         changed(LinkStatus.LINKED)
     }
 
@@ -220,11 +311,18 @@ class BadgeSession(
         writeNext()
     }
 
+    /** One write at a time: a message waits for one voice frame at most. */
     private fun writeNext() {
-        if (writing) return
-        val next = pending.firstOrNull() ?: return
-        writing = true
-        write(next)
+        if (writing || speaking != null) return
+        val message = pending.firstOrNull()
+        if (message != null) {
+            writing = true
+            return write(message)
+        }
+        val frame = voices.removeFirstOrNull() ?: return
+        speaking = frame
+        if (frame.size > STOP_BYTES) sent++
+        writeVoice(frame)
     }
 }
 
@@ -280,6 +378,9 @@ class BadgeLink(
         changed = status,
         forgotten = { handler.post(::needsRepair) },
         result = test,
+        writeVoice = ::writeVoice,
+        output = context.badgeOutput,
+        log = { Log.d("RELAIS", it) },
     )
     private val queue = GattQueue(handler) { code ->
         when {
@@ -666,6 +767,8 @@ class BadgeLink(
             if (voice == null || toPhone == null || service.getCharacteristic(Wire.TO_BADGE) == null) {
                 if (associating) associationFailed("Service du badge absent") else restartLater()
             } else {
+                // Android may keep the list of a badge bonded before it had a speaker.
+                session.speaker(service.getCharacteristic(Wire.SPEAKER) != null)
                 subscribe(g, voice)
                 // Subscribing needs the encrypted link: the badge is kept once it has succeeded.
                 subscribe(g, toPhone) {
@@ -696,7 +799,30 @@ class BadgeLink(
                     cccd.value = value
                     g.writeDescriptor(cccd)
                 }
-        }, done)
+        }, done = done)
+    }
+
+    /** From any thread, by the session. A refused frame does not end the link. */
+    @Suppress("DEPRECATION")
+    private fun writeVoice(frame: ByteArray) {
+        val g = gatt ?: return
+        handler.post {
+            if (g !== gatt) return@post
+            val c = g.getService(Wire.SERVICE)?.getCharacteristic(Wire.SPEAKER)
+                ?: return@post session.voiceWritten(false)
+            sessionLock.acquire(AWAKE_MS)
+            val refused = { handler.postDelayed({ if (g === gatt) session.voiceWritten(false) }, REFUSED_MS); Unit }
+            queue.add({
+                val type = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeCharacteristic(c, frame, type) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    c.writeType = type
+                    c.value = frame
+                    g.writeCharacteristic(c)
+                }
+            }, refused) { session.voiceWritten(true) }
+        }
     }
 
     /** From any thread, by the session. */

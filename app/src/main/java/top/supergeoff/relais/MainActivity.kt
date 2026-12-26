@@ -259,6 +259,7 @@ class MainActivity : Activity(), Actions {
             server = settings.server,
             hasBadge = settings.badge != null,
             needsRepair = settings.needsRepair,
+            badgeWithoutVoice = settings.badgeWithoutVoice,
             associating = associating(status, settings),
             linkOn = settings.linkOn,
             linkDetail = badgeDetail(settings, status, now),

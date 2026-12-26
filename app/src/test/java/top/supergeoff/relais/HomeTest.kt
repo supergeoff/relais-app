@@ -2,6 +2,8 @@ package top.supergeoff.relais
 
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import top.supergeoff.relais.Answer
+import top.supergeoff.relais.ui.voiceNotice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -358,5 +360,14 @@ class HomeTest {
             "Le micro ne s'ouvre pas, aujourd'hui à 08:12",
             lastErrorText(at(26, 8, 12) to "Le micro ne s'ouvre pas.", now),
         )
+    }
+
+    @Test
+    fun aBadgeThatCannotSpeakIsToBeAssociatedAgain() {
+        val text = "Pour entendre la réponse sur le badge, oublie-le puis associe-le de nouveau."
+        assertEquals(text, voiceNotice(Answer.BADGE, hasBadge = true, withoutVoice = true)?.text)
+        assertNull(voiceNotice(Answer.BADGE, hasBadge = true, withoutVoice = false))
+        assertNull(voiceNotice(Answer.BADGE, hasBadge = false, withoutVoice = true))
+        assertNull(voiceNotice(Answer.PHONE, hasBadge = true, withoutVoice = true))
     }
 }

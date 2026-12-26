@@ -13,6 +13,8 @@ data class Output(
 sealed interface Route {
     data object Silent : Route
     data class On(val output: Output) : Route
+    /** Said by the badge, over its link. */
+    data object Badge : Route
 }
 
 /** An audio output as Android lists it. */
@@ -44,9 +46,12 @@ private val EARPHONE_TYPES = setOf(
 /** Whether a sound is made on the phone, which then needs a device. */
 fun usesPhone(answer: Answer, beep: Beep) = answer == Answer.PHONE || beep == Beep.PHONE
 
-/** The route of the answer. Only the one said on the phone has any. */
-fun route(answer: Answer, chosen: Chosen?, outputs: List<Output>): Route =
-    if (answer == Answer.PHONE) deviceRoute(chosen, outputs) else Route.Silent
+/** The route of the answer. [badge]: the badge is linked and can be spoken to; otherwise it only shows. */
+fun route(answer: Answer, chosen: Chosen?, outputs: List<Output>, badge: Boolean = false): Route = when (answer) {
+    Answer.PHONE -> deviceRoute(chosen, outputs)
+    Answer.BADGE -> if (badge) Route.Badge else Route.Silent
+    Answer.SILENT -> Route.Silent
+}
 
 /** The device picked, or the phone without one. Silent when the picked one is absent. */
 fun deviceRoute(chosen: Chosen?, outputs: List<Output>): Route {

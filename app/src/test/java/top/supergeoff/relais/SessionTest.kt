@@ -13,6 +13,9 @@ import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -39,6 +42,9 @@ class SessionTest {
     private var forgotten = 0
     private var now = 10_000L
     private var acked = 0
+    private val voices = CopyOnWriteArrayList<ByteArray>()
+    private val output = BadgeOutput()
+    private val logs = CopyOnWriteArrayList<String>()
     private val received = Reassembly()
     private val messages = CopyOnWriteArrayList<String>()
     private lateinit var session: BadgeSession
@@ -55,6 +61,7 @@ class SessionTest {
         session = BadgeSession(
             engine, settings, { written += it }, { now },
             changed = { states += it }, forgotten = { forgotten++ },
+            writeVoice = { voices += it }, output = output, log = { logs += it },
         )
         session.mtu(247)
     }
@@ -286,5 +293,108 @@ class SessionTest {
         badge("""{"type":"send","turn":7}""")
         until { told("failed") }
         assertEquals(10_000L to "Je n'ai pas compris", settings.lastError)
+    }
+
+    private fun spoken(seq: Int, stream: Int = 1) =
+        byteArrayOf(stream.toByte(), 0, 0, 0, seq.toByte(), 0, 0, 0, 0) + ByteArray(Adpcm.BLOCK_BYTES)
+
+    private fun linked(speaker: Boolean = true) {
+        session.speaker(speaker)
+        hello()
+        // What a new link is told, and what is read from the server for it: once that is over, nothing
+        // comes between the voice frames.
+        runBlocking {
+            until { told("pairing_code") }
+            do {
+                val before = written.size
+                delay(500)
+                drain()
+            } while (written.size != before)
+        }
+    }
+
+    @Test
+    fun theVoiceIsOfferedOnceTheBadgeIsLinkedUntilTheLinkIsCut() {
+        session.speaker(true)
+        assertNull(output.sink)
+        hello()
+        assertSame(session, output.sink)
+        assertFalse(settings.badgeWithoutVoice)
+        session.closed()
+        assertNull(output.sink)
+        session.say(spoken(0))
+        assertTrue(voices.isEmpty())
+    }
+
+    @Test
+    fun aBadgeWithoutTheCharacteristicIsNotSpokenToAndItIsRemembered() {
+        linked(speaker = false)
+        assertNull(output.sink)
+        session.closed()
+        assertTrue(settings.badgeWithoutVoice)
+        session.speaker(true)
+        session.mtu(247)
+        hello()
+        assertFalse(settings.badgeWithoutVoice)
+    }
+
+    @Test
+    fun aLinkTooNarrowForAFrameCarriesNoVoice() {
+        session.mtu(100)
+        session.speaker(true)
+        hello()
+        assertNull(output.sink)
+    }
+
+    @Test
+    fun oneVoiceFrameAtATimeAndMessagesGoFirst() {
+        linked()
+        val before = written.size
+        session.say(spoken(0))
+        session.say(spoken(1))
+        assertEquals(1, voices.size)
+        session.send(FromPhone.Speaking(1u, true))
+        // Held by the frame under way, and only by it.
+        assertEquals(before, written.size)
+        session.voiceWritten(true)
+        assertEquals(before + 1, written.size)
+        assertEquals(1, voices.size)
+        session.written()
+        assertEquals(2, voices.size)
+    }
+
+    @Test
+    fun aCongestedLinkKeepsABoundedQueueOfTheNewestFrames() {
+        linked()
+        repeat(100) { session.say(spoken(it)) }
+        repeat(100) { session.voiceWritten(true) }
+        assertEquals(listOf(0) + (80..99), voices.map { it[4].toInt() })
+        session.hush(1, null)
+        assertEquals("voice: 21 frames sent, 79 dropped", logs.single().substringBefore(" in "))
+    }
+
+    @Test
+    fun aFrameRefusedIsDroppedButAStopIsTriedAgain() {
+        linked()
+        session.say(spoken(0))
+        session.say(spoken(1))
+        session.voiceWritten(false)
+        assertEquals(1, voices.last()[4].toInt())
+        session.hush(1, spoken(2).copyOf(9))
+        session.voiceWritten(true)
+        session.voiceWritten(false)
+        assertEquals(listOf(169, 169, 9, 9), voices.map { it.size })
+        session.voiceWritten(true)
+        assertEquals(4, voices.size)
+    }
+
+    @Test
+    fun theFramesWaitingForAClosedLineAreDropped() {
+        linked()
+        repeat(3) { session.say(spoken(it)) }
+        session.say(spoken(0, stream = 2))
+        session.hush(1, spoken(3).copyOf(9))
+        repeat(5) { session.voiceWritten(true) }
+        assertEquals(listOf(1 to 169, 2 to 169, 1 to 9), voices.map { it[0].toInt() to it.size })
     }
 }

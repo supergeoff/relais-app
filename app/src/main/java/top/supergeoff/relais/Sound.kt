@@ -24,6 +24,7 @@ import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import relay.Cue
@@ -46,7 +47,7 @@ private const val BEEP_TAIL = 30
  * speaker, which alone may wait there for the routing of a line; neither the main thread nor the queue of
  * the phone does. Everything else, but [chime], comes from the main thread.
  */
-class Sound(context: Context, private val settings: Settings) : AutoCloseable {
+class Sound(context: Context, private val settings: Settings, private val badge: BadgeOutput) : AutoCloseable {
     private val context = context.applicationContext
     private val audio = this.context.getSystemService(AudioManager::class.java)
     private val main = Handler(Looper.getMainLooper())
@@ -56,6 +57,9 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private var route: Route = Route.Silent
     private var phone: Phone? = null
     private var line: TrackLine? = null
+    private var badgeLine: BadgeLine? = null
+    /** A new stream for each line of the badge, from a start that an earlier run of the app did not use. */
+    private val streams = AtomicInteger(Random.nextInt())
 
     /** A device not played on: not tried again until the route changes or the call ends. */
     @Volatile private var banned: Int? = null
@@ -98,6 +102,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
     init {
         refresh()
+        badge.listener = { main.post { if (!closed) refresh() } }
         audio.registerAudioDeviceCallback(watcher, main)
         this.context.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         line24k.start()
@@ -128,6 +133,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
     override fun close() {
         closed = true
+        badge.listener = {}
         beeps.shutdown()
         main.removeCallbacksAndMessages(null)
         audio.unregisterAudioDeviceCallback(watcher)
@@ -147,7 +153,11 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             found.value = outputs(devices)
             val gone = lost(route, removed, noisy)
             // Warned but still listed: silent until Android has removed it.
-            val next = if (noisy && gone) Route.Silent else route(settings.answer, settings.device, found.value)
+            val next = if (noisy && gone) {
+                Route.Silent
+            } else {
+                route(settings.answer, settings.device, found.value, badge.sink != null)
+            }
             reroute(route, next, gone, { phone?.output(it) }, ::use)
         }
     }
@@ -157,6 +167,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         routes++
         banned = null
         line?.kill()
+        badgeLine?.kill()
     }
 
     private fun scan() = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { info ->
@@ -189,6 +200,11 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         val wantedType: Int
         val routesThen: Int
         synchronized(lock) {
+            // No audio focus: what plays on the phone goes on.
+            if (route == Route.Badge) {
+                val sink = badge.sink ?: return null
+                return BadgeLine(sink, streams.getAndIncrement(), System::nanoTime).also { badgeLine = it }
+            }
             routesThen = routes
             val on = route as? Route.On
             // Silent, the only voice that still comes here is the replay asked on the badge.

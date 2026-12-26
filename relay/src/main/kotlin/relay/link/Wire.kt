@@ -23,6 +23,9 @@ object Wire {
 
     /** Written with response by the phone: fragments of JSON messages. */
     val TO_BADGE: UUID = UUID.fromString("6f1d0004-5b0e-4c55-9d0a-3f2b7c1e8a40")
+
+    /** Written without response by the phone: the voice of the answer, [speakerFrame] and [speakerStop]. */
+    val SPEAKER: UUID = UUID.fromString("6f1d0005-5b0e-4c55-9d0a-3f2b7c1e8a40")
 }
 
 private const val FIRST = 0x80
@@ -87,6 +90,22 @@ class Reassembly {
 
 private const val HEADER_BYTES = 9
 private const val FRAME_BYTES = HEADER_BYTES + Adpcm.BLOCK_BYTES
+
+private fun header(size: Int, stream: Int, seq: Int, predictor: Int, index: Int) =
+    ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(stream).putShort(seq.toShort()).putShort(predictor.toShort()).put(index.toByte())
+
+/**
+ * 20 ms of the answer's voice at 16 kHz, laid out as a [VoiceFrame] with [stream] for the take. [codec]
+ * goes on: the frame carries the state from before its block.
+ */
+fun speakerFrame(stream: Int, seq: Int, codec: Adpcm, pcm: ShortArray): ByteArray {
+    val frame = header(FRAME_BYTES, stream, seq, codec.predictor, codec.index)
+    return frame.put(codec.encode(pcm)).array()
+}
+
+/** A frame without sound, which stops the voice of [stream]. */
+fun speakerStop(stream: Int, seq: Int): ByteArray = header(HEADER_BYTES, stream, seq, 0, 0).array()
 
 /** 20 ms of the badge's microphone, with the codec state from before the block. */
 class VoiceFrame(val turn: Int, val seq: Int, val predictor: Int, val index: Int, val data: ByteArray) {
