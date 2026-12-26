@@ -153,40 +153,40 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         // While pairing, the problem is said on the line of the badge.
         val said = if (home.step == Step.PAIR) home.notice else problemNotice(home.notice, shown.problem)
         said?.let { parts += notice(it) }
+        val lines = homeLines(home.step, shown.hasBadge)
+        fun card(pages: List<Page>) = ui.section("", *pages.map { link(shown, it) }.toTypedArray())
         when (home.step) {
             Step.READY -> {
-                parts += ui.section(
-                    "",
-                    nav("Badge", home.badge) { actions.open(Page.BADGE) },
-                    nav("Compte", home.account) { actions.open(Page.ACCOUNT) },
-                    nav("Conversation", home.conversation) { actions.open(Page.CONVERSATION) },
-                )
-                parts += ui.section(
-                    "",
-                    nav("Diagnostic", "Essayer un appel ou la liaison") { actions.open(Page.DIAGNOSTIC) },
-                    helpLine(shown),
-                )
+                val (second, first) = lines.partition { it == Page.DIAGNOSTIC || it == Page.HELP }
+                parts += card(first)
+                parts += card(second)
             }
             Step.PAIR -> {
                 parts += pairing(shown, home.notice)
                 parts += account(shown, "Compte")
+                parts += card(lines)
             }
-            Step.SIGN_IN, Step.WAIT_BROWSER -> if (shown.hasBadge) {
+            Step.SIGN_IN, Step.WAIT_BROWSER -> {
+                if (!shown.hasBadge) parts += welcome()
                 parts += account(shown, "Compte")
-                parts += ui.section(
-                    "",
-                    nav("Badge", home.badge) { actions.open(Page.BADGE) },
-                    helpLine(shown),
-                )
-            } else {
-                parts += welcome()
-                parts += account(shown, "Compte")
+                if (lines.isNotEmpty()) parts += card(lines)
             }
         }
         return parts
     }
 
-    private fun helpLine(shown: Shown) = nav("Aide", healthSummary(shown.health)) { actions.open(Page.HELP) }
+    /** The line of the home page that opens [page]. */
+    private fun link(shown: Shown, page: Page): View {
+        val detail = when (page) {
+            Page.BADGE -> shown.home.badge
+            Page.ACCOUNT -> shown.home.account
+            Page.CONVERSATION -> shown.home.conversation
+            Page.DIAGNOSTIC -> "Essayer un appel ou la liaison"
+            Page.HELP -> healthSummary(shown.health)
+            Page.HOME -> null
+        }
+        return nav(page.title, detail) { actions.open(page) }
+    }
 
     private fun welcome(): View {
         val disc = ui.disc(R.drawable.ic_notification)
@@ -350,7 +350,8 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         fun cancel() = button("Annuler") { actions.closeTrial() }
         fun close() = button("Fermer") { actions.closeTrial() }
         fun again() = button("Parler encore", Ui.Kind.PRIMARY) { actions.startTrial() }
-        fun under(title: String) = line("Appel vocal", title).also { said += title }
+        fun under(title: String) = line("Appel vocal", title)
+        spokenState(state)?.let { said += it }
         return when (state) {
             TrialState.Idle -> listOf(
                 line(
@@ -367,7 +368,6 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             TrialState.Thinking -> listOf(under("Réponse en cours…"), block(cancel()))
             TrialState.Waiting -> listOf(under("À valider dans Open WebUI"), block(cancel()))
             is TrialState.Done -> {
-                said += "Réussi"
                 val badge = ui.pill().also { ui.paint(it, "Réussi", Tone.SUCCESS) }
                 listOf(
                     line("Appel vocal", null, badge),

@@ -91,6 +91,12 @@ class Settings(private val prefs: SharedPreferences) {
             edit.apply()
         }
 
+    /** Whether Android was already asked for [permission]: it then tells whether it still asks. */
+    fun asked(permission: String) = prefs.getBoolean("asked:$permission", false)
+
+    fun markAsked(permissions: List<String>) =
+        permissions.fold(prefs.edit()) { edit, it -> edit.putBoolean("asked:$it", true) }.apply()
+
     private fun put(key: String, value: String?) = prefs.edit().putString(key, value).apply()
 
     private fun put(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()

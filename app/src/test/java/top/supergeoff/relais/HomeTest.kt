@@ -11,17 +11,21 @@ import top.supergeoff.relais.ui.DeviceChoice
 import top.supergeoff.relais.ui.Fix
 import top.supergeoff.relais.ui.Health
 import top.supergeoff.relais.ui.NoticeText
+import top.supergeoff.relais.ui.Page
 import top.supergeoff.relais.ui.Step
 import top.supergeoff.relais.ui.Tone
 import top.supergeoff.relais.ui.badgeDetail
 import top.supergeoff.relais.ui.badgeNotice
 import top.supergeoff.relais.ui.deviceChoices
 import top.supergeoff.relais.ui.home
+import top.supergeoff.relais.ui.homeLines
 import top.supergeoff.relais.ui.lastErrorText
 import top.supergeoff.relais.ui.newMessages
 import top.supergeoff.relais.ui.problemNotice
 import top.supergeoff.relais.ui.refusedForGood
 import top.supergeoff.relais.ui.signInMessage
+import top.supergeoff.relais.ui.silentBefore
+import top.supergeoff.relais.ui.spokenState
 import top.supergeoff.relais.ui.stacked
 
 /** One test per situation of the mockup's home page. */
@@ -236,13 +240,43 @@ class HomeTest {
 
     @Test
     fun aRefusalThatAndroidNoLongerAsksAboutLeadsToTheSettings() {
-        val nearby = setOf("scan", "connect")
-        fun forGood(granted: List<Boolean>, asksAgain: Boolean) =
-            refusedForGood(listOf("scan", "connect", "notify"), granted, nearby) { asksAgain }
-        assertTrue(forGood(listOf(false, false, false), asksAgain = false))
-        assertFalse(forGood(listOf(false, false, false), asksAgain = true))
+        val asked = listOf("scan", "connect", "notify")
+        fun forGood(granted: List<Boolean>, askedEarlier: Boolean, asksBefore: Boolean, asksAfter: Boolean) =
+            refusedForGood(
+                asked, granted, setOf("scan", "connect"),
+                silentBefore(asked, { askedEarlier }, { asksBefore }),
+            ) { asksAfter }
+        val refused = listOf(false, false, false)
+        assertTrue(forGood(refused, askedEarlier = true, asksBefore = false, asksAfter = false))
+        // A first dialog dismissed without an answer.
+        assertFalse(forGood(refused, askedEarlier = false, asksBefore = false, asksAfter = false))
+        // Refused just now: Android was still asking before.
+        assertFalse(forGood(refused, askedEarlier = true, asksBefore = true, asksAfter = false))
+        assertFalse(forGood(refused, askedEarlier = true, asksBefore = false, asksAfter = true))
         // A refusal of the notifications alone does not count.
-        assertFalse(forGood(listOf(true, true, false), asksAgain = false))
+        assertFalse(forGood(listOf(true, true, false), askedEarlier = true, asksBefore = false, asksAfter = false))
+    }
+
+    @Test
+    fun theLinesOfTheHomePageAtEachStep() {
+        assertEquals(
+            listOf(Page.BADGE, Page.ACCOUNT, Page.CONVERSATION, Page.DIAGNOSTIC, Page.HELP),
+            homeLines(Step.READY, hasBadge = true),
+        )
+        assertEquals(listOf(Page.CONVERSATION, Page.DIAGNOSTIC, Page.HELP), homeLines(Step.PAIR, hasBadge = false))
+        assertEquals(listOf(Page.CONVERSATION, Page.DIAGNOSTIC, Page.HELP), homeLines(Step.PAIR, hasBadge = true))
+        assertEquals(listOf(Page.BADGE, Page.HELP), homeLines(Step.SIGN_IN, hasBadge = true))
+        assertEquals(emptyList<Page>(), homeLines(Step.WAIT_BROWSER, hasBadge = false))
+    }
+
+    @Test
+    fun theOpenMicrophoneIsNotAnnounced() {
+        assertNull(spokenState(TrialState.Talking(0)))
+        assertNull(spokenState(TrialState.Idle))
+        assertEquals("Réponse en cours…", spokenState(TrialState.Thinking))
+        assertEquals("À valider dans Open WebUI", spokenState(TrialState.Waiting))
+        assertEquals("Réussi", spokenState(TrialState.Done("a", 0, "b", 0)))
+        assertEquals("Le micro s'est arrêté.", spokenState(TrialState.Failed("Le micro s'est arrêté.")))
     }
 
     @Test

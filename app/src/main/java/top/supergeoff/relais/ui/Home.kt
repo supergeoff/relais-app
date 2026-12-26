@@ -15,6 +15,7 @@ import top.supergeoff.relais.Output
 import top.supergeoff.relais.PAIRING_TEXT
 import top.supergeoff.relais.REPAIR_TEXT
 import top.supergeoff.relais.Settings
+import top.supergeoff.relais.TrialState
 import top.supergeoff.relais.pill
 
 /** What a colour says, always with a word beside it. */
@@ -103,12 +104,38 @@ fun badgeNotice(status: LinkStatus, settings: Settings): NoticeText? = when {
 }
 
 /**
- * Whether Android no longer asks for a permission of [among] that was just refused: only the settings of
- * the app can then allow it. [asksAgain] is Android's `shouldShowRequestPermissionRationale`.
+ * The permissions that Android was asked for earlier and no longer asks about, to be read before asking.
+ * [asksAgain] is Android's `shouldShowRequestPermissionRationale`, also false before a first request.
+ */
+fun silentBefore(asked: List<String>, askedEarlier: (String) -> Boolean, asksAgain: (String) -> Boolean) =
+    asked.filter { askedEarlier(it) && !asksAgain(it) }.toSet()
+
+/**
+ * Whether a permission of [among] was refused without Android asking: only the settings of the app can
+ * then allow it.
  */
 fun refusedForGood(
-    asked: List<String>, granted: List<Boolean>, among: Set<String>, asksAgain: (String) -> Boolean,
-) = asked.indices.any { !granted[it] && asked[it] in among && !asksAgain(asked[it]) }
+    asked: List<String>, granted: List<Boolean>, among: Set<String>, silentBefore: Set<String>,
+    asksAgain: (String) -> Boolean,
+) = asked.indices.any {
+    !granted[it] && asked[it] in among && asked[it] in silentBefore && !asksAgain(asked[it])
+}
+
+/** The lines of the home page that open another one. */
+fun homeLines(step: Step, hasBadge: Boolean): List<Page> = when (step) {
+    Step.READY -> listOf(Page.BADGE, Page.ACCOUNT, Page.CONVERSATION, Page.DIAGNOSTIC, Page.HELP)
+    Step.PAIR -> listOf(Page.CONVERSATION, Page.DIAGNOSTIC, Page.HELP)
+    Step.SIGN_IN, Step.WAIT_BROWSER -> if (hasBadge) listOf(Page.BADGE, Page.HELP) else emptyList()
+}
+
+/** What is announced of the trial. Nothing while the microphone is open: it would hear it. */
+fun spokenState(trial: TrialState) = when (trial) {
+    TrialState.Idle, is TrialState.Talking -> null
+    TrialState.Thinking -> "Réponse en cours…"
+    TrialState.Waiting -> "À valider dans Open WebUI"
+    is TrialState.Done -> "Réussi"
+    is TrialState.Failed -> trial.text
+}
 
 /** What the sign-in has to say, once it has not succeeded. */
 fun signInMessage(account: Account, error: String?, noBrowser: Boolean) = when {

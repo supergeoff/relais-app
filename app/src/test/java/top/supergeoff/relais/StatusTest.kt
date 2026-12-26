@@ -26,6 +26,13 @@ class StatusTest {
     }
 
     @Test
+    fun theServiceRunsWhileTheVoiceOfATrialPlaysOrIsAboutTo() {
+        val done = TrialState.Done("a", 0, "b", 0)
+        assertTrue(needed(settings, account, done, voicing = true))
+        assertFalse(needed(settings, account, done, voicing = false))
+    }
+
+    @Test
     fun theServiceRunsForAnAssociatedBadge() {
         settings.badge = "badge address"
         assertTrue(needed())

@@ -17,6 +17,16 @@ private const val TURN = 1u
 
 private const val LONGEST_PHRASE_MS = 60_000L
 
+/** How long the voice of an answer may take to start once its text is there. */
+private const val VOICE_WAIT_MS = 3_000L
+
+private fun afterDelay(ms: Long, action: () -> Unit) {
+    thread(name = "relais-voice-wait", isDaemon = true) {
+        Thread.sleep(ms)
+        action()
+    }
+}
+
 sealed interface TrialState {
     data object Idle : TrialState
 
@@ -58,9 +68,22 @@ internal fun words(failure: Failure) = when (failure) {
  * [mic] may take a moment: it gives null when the microphone does not open, and throws a [SecurityException]
  * without the permission. [ticks] is a monotonic time in milliseconds.
  */
-class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private val ticks: () -> Long) {
+class MicTrial(
+    private val engine: Engine,
+    private val mic: () -> Mic?,
+    private val ticks: () -> Long,
+    private val later: (Long, () -> Unit) -> Unit = ::afterDelay,
+) {
     private val current = MutableStateFlow<TrialState>(TrialState.Idle)
     val state: StateFlow<TrialState> = current
+
+    private val speaking = MutableStateFlow(false)
+
+    /** The voice of an answered trial plays, or is about to: the app must stay alive for it. */
+    val voicing: StateFlow<Boolean> = speaking
+
+    /** The wait for that voice to start. */
+    private var awaited: Any? = null
 
     /** The trial that the engine serves. */
     private var run: Run? = null
@@ -75,6 +98,7 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
         /** When the sound that the answer will be timed from started. */
         var soundAt: Long? = null
         var said = ""
+        var voiceOn = false
         var saidMs = 0L
 
         override fun send(message: FromPhone) = synchronized(this@MicTrial) {
@@ -136,12 +160,30 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
 
     /** Silences what the trial says, forgets its phrase and frees the place of the badge. */
     private fun drop() {
+        quiet()
         val of = run ?: return
         run = null
         of.end = {}
         engine.receive(of.link, ToPhone.Mute(TURN))
         engine.receive(of.link, ToPhone.Discard(TURN))
         engine.leave(of.link)
+    }
+
+    /** No voice of the trial is to be waited for any more. */
+    private fun quiet() {
+        awaited = null
+        speaking.value = false
+    }
+
+    /** Once the answer is there: its voice plays already, or has a moment to start. */
+    private fun awaitVoice(of: Run) {
+        speaking.value = true
+        if (of.voiceOn) return
+        val mine = Any()
+        awaited = mine
+        later(VOICE_WAIT_MS) {
+            synchronized(this) { if (awaited === mine) quiet() }
+        }
     }
 
     /** Runs on its own thread, which alone opens, reads and closes the microphone. */
@@ -210,18 +252,29 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
                 of.said = message.text
                 of.saidMs = ticks() - of.sentAt
             }
-            is FromPhone.Speaking -> if (answering && message.turn == TURN) {
-                // What stops before the answer was said before a delegation or for an approval.
-                of.soundAt = if (message.on) of.soundAt ?: ticks() else null
+            is FromPhone.Speaking -> if (message.turn == TURN) {
+                of.voiceOn = message.on
+                if (answering) {
+                    // What stops before the answer was said before a delegation or for an approval.
+                    of.soundAt = if (message.on) of.soundAt ?: ticks() else null
+                } else if (current.value is TrialState.Done) {
+                    awaited = null
+                    speaking.value = message.on
+                }
             }
             is FromPhone.Approval -> if (answering && message.turn == TURN) current.value = TrialState.Waiting
             is FromPhone.Answer -> if (answering && message.turn == TURN) {
                 val answerMs = (of.soundAt ?: ticks()) - of.sentAt
+                // Before the state: whoever sees the answer sees that its voice is awaited.
+                awaitVoice(of)
                 current.value = TrialState.Done(of.said, of.saidMs, message.text, answerMs)
             }
-            is FromPhone.Failed -> if (busy) {
-                of.end = of.end ?: {}
-                current.value = TrialState.Failed(words(message.failure))
+            is FromPhone.Failed -> {
+                quiet()
+                if (busy) {
+                    of.end = of.end ?: {}
+                    current.value = TrialState.Failed(words(message.failure))
+                }
             }
             else -> Unit
         }
@@ -231,6 +284,7 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
     private fun takenOver(of: Run) {
         run = null
         of.end = {}
+        quiet()
         if (busy) current.value = TrialState.Failed("Le badge a pris la main.")
     }
 }

@@ -98,8 +98,8 @@ private fun TrialState.running() =
     this is TrialState.Talking || this == TrialState.Thinking || this == TrialState.Waiting
 
 /** Whether the service must run. */
-fun needed(settings: Settings, account: Account, trial: TrialState): Boolean =
-    account is Account.Waiting || trial.running() || wantsLink(settings)
+fun needed(settings: Settings, account: Account, trial: TrialState, voicing: Boolean = false): Boolean =
+    account is Account.Waiting || trial.running() || voicing || wantsLink(settings)
 
 /**
  * Keeps the app alive for the badge, a sign-in and a trial of a call. The companion is what the screens
@@ -253,9 +253,10 @@ class RelayService : Service() {
             if (associating) return true
             val account = context.engine.account.value
             val trial = context.micTrial.state.value
-            if (!needed(context.settings, account, trial)) return false
+            val voicing = context.micTrial.voicing.value
+            if (!needed(context.settings, account, trial, voicing)) return false
             // Without the permission, the badge alone is no reason to run.
-            return bluetoothAllowed(context) || account is Account.Waiting || trial.running()
+            return bluetoothAllowed(context) || account is Account.Waiting || trial.running() || voicing
         }
 
         /** To call when something that [needed] reads, or a setting of the badge, may have changed. */

@@ -19,6 +19,7 @@ import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -87,7 +88,13 @@ class MicTrialTest {
     private fun engine() =
         Engine(scope, http, Clock.systemUTC(), store, settings, speaker, attach = { it.output(false) })
 
-    private fun trial(engine: Engine) = MicTrial(engine, ::open, now::get)
+    /** What the trial asked to run later, which each test runs when it chooses. */
+    private val delayed = CopyOnWriteArrayList<Pair<Long, () -> Unit>>()
+
+    private fun trial(engine: Engine) =
+        MicTrial(engine, ::open, now::get) { ms, action -> delayed += ms to action }
+
+    private fun elapse() = delayed.forEach { it.second() }
 
     private fun open(): Mic? {
         opening?.await(5, TimeUnit.SECONDS)
@@ -135,6 +142,64 @@ class MicTrialTest {
     }
 
     private fun MicTrial.answerMs() = (state.value as TrialState.Done).answerMs
+
+    private suspend fun MicTrial.answered(spoken: Boolean = false): Badge {
+        val badge = thinking()
+        if (spoken) badge.at(2_000, FromPhone.Speaking(1u, true))
+        badge.at(3_000, FromPhone.Answer(1u, "Because.", false))
+        return badge
+    }
+
+    @Test
+    fun theVoiceThatComesAfterTheAnswerIsKeptUntilItEnds() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.answered()
+        assertTrue(trial.voicing.value)
+        badge.send(FromPhone.Speaking(1u, true))
+        elapse()
+        assertTrue(trial.voicing.value)
+        badge.send(FromPhone.Speaking(1u, false))
+        assertFalse(trial.voicing.value)
+    }
+
+    @Test
+    fun aVoiceThatStartedBeforeTheAnswerIsKeptUntilItEnds() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.answered(spoken = true)
+        elapse()
+        assertTrue(trial.voicing.value)
+        badge.send(FromPhone.Speaking(1u, false))
+        assertFalse(trial.voicing.value)
+    }
+
+    @Test
+    fun anAnswerThatIsNotSpokenIsReleasedAfterTheDelay() = runBlocking<Unit> {
+        val trial = trial(engine())
+        trial.answered()
+        assertEquals(3_000L, delayed.single().first)
+        assertTrue(trial.voicing.value)
+        elapse()
+        assertFalse(trial.voicing.value)
+    }
+
+    @Test
+    fun aFailureAClosureAndATakeoverReleaseTheVoice() = runBlocking<Unit> {
+        val engine = engine()
+        val ends = listOf<(MicTrial, Badge) -> Unit>(
+            { _, badge -> badge.send(FromPhone.Failed(1u, Failure.VoiceUnavailable)) },
+            { trial, _ -> trial.close() },
+            { _, badge -> badge.replaced() },
+        )
+        for (end in ends) {
+            val trial = trial(engine)
+            val badge = trial.answered(spoken = true)
+            assertTrue(trial.voicing.value)
+            end(trial, badge)
+            assertFalse(trial.voicing.value)
+            trial.close()
+            fake.sockets.clear()
+        }
+    }
 
     @Test
     fun aPauseClosesATrialThatListens() = runBlocking<Unit> {

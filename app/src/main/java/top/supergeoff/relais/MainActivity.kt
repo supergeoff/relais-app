@@ -50,6 +50,7 @@ import top.supergeoff.relais.ui.lastErrorText
 import top.supergeoff.relais.ui.newMessages
 import top.supergeoff.relais.ui.refusedForGood
 import top.supergeoff.relais.ui.signInMessage
+import top.supergeoff.relais.ui.silentBefore
 
 private const val ASK_TO_ASSOCIATE = 1
 private const val ASK_BLUETOOTH = 2
@@ -81,6 +82,9 @@ class MainActivity : Activity(), Actions {
     private var noBrowser = false
     private var said = emptyList<String>()
     private var sheetList: ScrollView? = null
+
+    /** The permissions of the request under way that Android no longer asked about before it. */
+    private var silent = emptySet<String>()
     private var models: Result<List<String>>? = null
     private var sheet: Dialog? = null
     private val levels = ArrayDeque<Int>()
@@ -100,6 +104,7 @@ class MainActivity : Activity(), Actions {
         navigator = Navigator(savedInstanceState)
         address = savedInstanceState?.getString("address")
         wantsBrowser = savedInstanceState?.getBoolean("wantsBrowser") == true
+        silent = savedInstanceState?.getStringArray("silent")?.toSet().orEmpty()
         ui = Ui(this)
         pages = Pages(ui, this, this)
         header = FrameLayout(this)
@@ -142,6 +147,7 @@ class MainActivity : Activity(), Actions {
         navigator.save(outState)
         outState.putString("address", address)
         outState.putBoolean("wantsBrowser", wantsBrowser)
+        outState.putStringArray("silent", silent.toTypedArray())
     }
 
     override fun onStart() {
@@ -423,18 +429,26 @@ class MainActivity : Activity(), Actions {
         refused = null
         val wanted = mutableListOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
-        requestPermissions(wanted.toTypedArray(), ASK_TO_ASSOCIATE)
+        ask(ASK_TO_ASSOCIATE, *wanted.toTypedArray())
+    }
+
+    private fun ask(code: Int, vararg permissions: String) {
+        val asked = permissions.toList()
+        silent = silentBefore(asked, settings::asked, ::shouldShowRequestPermissionRationale)
+        settings.markAsked(asked)
+        requestPermissions(arrayOf(*permissions), code)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         // An interrupted request answers with nothing.
         if (permissions.isEmpty()) return
         readPhone()
-        // Refused twice, Android does not ask any more: only the settings of the app can allow it.
+        // Once Android does not ask any more, only the settings of the app can allow it.
         fun forGood(vararg among: String) = refusedForGood(
             permissions.toList(),
             results.map { it == PackageManager.PERMISSION_GRANTED },
             among.toSet(),
+            silent,
             ::shouldShowRequestPermissionRationale,
         )
         val nearby = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
@@ -512,12 +526,12 @@ class MainActivity : Activity(), Actions {
                 open(Page.DIAGNOSTIC)
                 startTrial()
             }
-            Fix.BLUETOOTH -> requestPermissions(
-                arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT), ASK_BLUETOOTH,
+            Fix.BLUETOOTH -> ask(
+                ASK_BLUETOOTH, Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT,
             )
             Fix.NOTIFICATIONS ->
                 if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), ASK_NOTIFICATIONS)
+                    ask(ASK_NOTIFICATIONS, Manifest.permission.POST_NOTIFICATIONS)
                 } else {
                     start(
                         Intent(SystemSettings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -548,7 +562,7 @@ class MainActivity : Activity(), Actions {
 
     override fun startTrial() {
         if (!granted(Manifest.permission.RECORD_AUDIO)) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), ASK_MICROPHONE)
+            ask(ASK_MICROPHONE, Manifest.permission.RECORD_AUDIO)
             return
         }
         micTrial.start()

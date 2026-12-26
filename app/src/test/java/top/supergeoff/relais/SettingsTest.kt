@@ -102,6 +102,14 @@ class SettingsTest {
     }
 
     @Test
+    fun aPermissionAskedOnceIsRemembered() {
+        assertFalse(settings.asked("nearby"))
+        settings.markAsked(listOf("nearby"))
+        assertTrue(Settings(prefs).asked("nearby"))
+        assertFalse(settings.asked("microphone"))
+    }
+
+    @Test
     fun nullRemovesAValue() {
         settings.device = Chosen("address", "Earphones")
         settings.battery = 50

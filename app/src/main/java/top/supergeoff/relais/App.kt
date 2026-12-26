@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
@@ -53,7 +54,7 @@ class App : Application() {
             val main = Handler(Looper.getMainLooper())
             // The level of the microphone changes all the time: only a change of step matters.
             watching.launch {
-                trial.state.map { it.javaClass }.distinctUntilChanged().collect {
+                merge(trial.state.map { it.javaClass }.distinctUntilChanged(), trial.voicing).collect {
                     main.post { RelayService.refresh(this@App) }
                 }
             }
