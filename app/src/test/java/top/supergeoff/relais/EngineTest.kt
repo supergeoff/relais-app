@@ -4,6 +4,7 @@ import java.io.IOException
 import java.net.Socket
 import java.time.Clock
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -47,8 +48,10 @@ private const val PATIENCE = 15_000L
 
 private class Store : SessionStore {
     @Volatile var value: Stored? = null
+    @Volatile var broken = false
     override fun load() = value
     override fun save(value: Stored) {
+        if (broken) throw IOException("full")
         this.value = value
     }
     override fun clear() {
@@ -58,12 +61,17 @@ private class Store : SessionStore {
 
 private class Quiet : Speaker {
     val played = AtomicInteger()
+    val stops = AtomicInteger()
+    /** The end of what is played is then never told. */
+    @Volatile var holding = false
     override fun play(pcm24k: ByteArray) {
         played.addAndGet(pcm24k.size / 2)
-        idle.tryEmit(Unit)
+        if (!holding) idle.tryEmit(Unit)
     }
-    override fun stop() = Unit
-    override fun playedSamples() = played.get().toLong()
+    override fun stop() {
+        stops.incrementAndGet()
+    }
+    override fun playedSamples() = if (holding) 0 else played.get().toLong()
     override val available = true
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
 }
@@ -158,6 +166,8 @@ class EngineTest {
     private val settings = Settings(preferences)
     private val speaker = Quiet()
     private val ended = AtomicInteger()
+    /** [Quiet.stops] when the last call was reported ended. */
+    private val stopsAtEnd = AtomicInteger()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
     private val notices = CopyOnWriteArrayList<Notice>()
 
@@ -179,7 +189,10 @@ class EngineTest {
         val engine = Engine(
             scope, http, Clock.systemUTC(), store, settings, speaker,
             attach = { it.output(discreet) },
-            callEnded = { ended.incrementAndGet() },
+            callEnded = {
+                stopsAtEnd.set(speaker.stops.get())
+                ended.incrementAndGet()
+            },
         )
         scope.launch(start = CoroutineStart.UNDISPATCHED) { engine.events.collect { notices += it } }
         return engine
@@ -425,5 +438,180 @@ class EngineTest {
         newer.next<FromPhone.Answer>()
         assertEquals(before, older.all.size)
         assertEquals(1, newer.all.filterIsInstance<FromPhone.Answer>().size)
+    }
+
+    private fun links(badge: Recorder) = badge.all.filterIsInstance<FromPhone.Link>().map { it.on }
+
+    @Test
+    fun aBadgeThatWaitsForAnAnswerIsToldThatTheAccountChanged() = runBlocking<Unit> {
+        signedIn()
+        fake.delegates = true
+        val engine = engine()
+        val badge = Recorder()
+        engine.ask(engine.take(badge, "s1"), 1)
+        until { web.asked.isNotEmpty() }
+        engine.signOut()
+        until { links(badge).size == 3 }
+        assertEquals(listOf(true, false, true), links(badge))
+    }
+
+    private suspend fun approvalAfter(leaving: Engine.(Link) -> Unit) {
+        signedIn()
+        fake.delegates = true
+        val engine = engine()
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        engine.ask(link, 1)
+        until { web.asked.isNotEmpty() }
+        engine.leaving(link)
+        web.tool(web.messages().last().getValue("id").toString().trim('"'), "pending")
+        until { notices.isNotEmpty() }
+        delay(1_500)
+        assertEquals(listOf<Notice>(Notice.Approve("$address/c/chat1")), notices)
+    }
+
+    @Test
+    fun anApprovalIsNotifiedWhenTheBadgeIsAway() = runBlocking<Unit> { approvalAfter { leave(it) } }
+
+    @Test
+    fun anApprovalIsNotifiedAfterTheBadgeChoseAnotherConversation() =
+        runBlocking<Unit> { approvalAfter { receive(it, ToPhone.NewConversation) } }
+
+    @Test
+    fun aSignOutJustBeforeTheApprovalOfASignInStaysSignedOut() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.signIn(address)
+        engine.await { it is Account.Waiting }
+        // The engine is held: the sign-out waits in its queue while the browser's callback saves.
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        scope.launch {
+            held.countDown()
+            release.await()
+        }
+        held.await()
+        engine.signOut()
+        browse("${fake.redirects.last()}?code=c&state=${fake.states.last()}")
+        release.countDown()
+        engine.await { it == Account.None }
+        until { fake.revoked.size == 2 }
+        delay(200)
+        assertEquals(setOf("old-session", "session-1"), fake.revoked.toSet())
+        assertEquals(Account.None, engine.account.value)
+        assertNull(store.value)
+        assertTrue(notices.isEmpty())
+    }
+
+    @Test
+    fun theEndOfACallIsReportedAfterTheVoiceIsSilenced() = runBlocking<Unit> {
+        signedIn()
+        speaker.holding = true
+        val engine = engine()
+        val badge = Recorder()
+        engine.ask(engine.take(badge, "s1"), 1)
+        assertTrue(badge.next<FromPhone.Speaking>().on)
+        val before = speaker.stops.get()
+        fake.sockets.last().socket.close(1011, null)
+        until { ended.get() == 1 }
+        assertTrue("the voice was still playing", stopsAtEnd.get() > before)
+    }
+
+    @Test
+    fun anotherServerForgetsTheChosenModel() = runBlocking<Unit> {
+        signedIn()
+        settings.model = "n"
+        val engine = engine()
+        engine.signInNow()
+        assertEquals("n", settings.model)
+        store.value = store.value!!.copy(server = "http://127.0.0.1:1")
+        engine.signInNow()
+        assertNull(settings.model)
+    }
+
+    @Test
+    fun aReplayDoesNotOutliveTheAccount() = runBlocking<Unit> {
+        signedIn()
+        discreet = true
+        speaker.holding = true
+        val engine = engine()
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        engine.ask(link, 1)
+        badge.next<FromPhone.Answer>()
+        engine.receive(link, ToPhone.Replay)
+        until { speaker.played.get() > 0 }
+        val before = speaker.stops.get()
+        // An output plugged meanwhile: the new phone does not silence the speaker when it is attached.
+        discreet = false
+        engine.signOut()
+        until { speaker.stops.get() > before }
+    }
+
+    @Test
+    fun anExpiryIsToldAgainAfterANewSignIn() = runBlocking<Unit> {
+        signedIn(expiresAt = 0)
+        fake.refreshStatus = 401
+        val engine = engine()
+        engine.take(Recorder(), "s1")
+        engine.await { it == Account.Expired }
+        engine.signInNow()
+        store.value = store.value!!.copy(expiresAt = 0)
+        engine.refresh()
+        engine.await { it == Account.Expired }
+        until { notices.size == 2 }
+        assertEquals(listOf<Notice>(Notice.SignIn, Notice.SignIn), notices)
+    }
+
+    @Test
+    fun aSecondSignInReplacesTheOneThatWaits() = runBlocking<Unit> {
+        val engine = engine()
+        engine.signIn(address)
+        engine.await { it is Account.Waiting }
+        engine.signInNow()
+        assertEquals("session-1", store.value!!.sessionId)
+        val first = fake.redirects.first().toHttpUrl().port
+        until {
+            try {
+                Socket("127.0.0.1", first).close()
+                false
+            } catch (_: IOException) {
+                true
+            }
+        }
+        assertTrue(fake.revoked.isEmpty())
+        assertNull(engine.signInError.value)
+    }
+
+    @Test
+    fun aSessionThatCannotBeSavedKeepsTheEarlierOne() = runBlocking<Unit> {
+        signedIn()
+        val kept = store.value
+        val engine = engine()
+        engine.signIn(address)
+        engine.await { it is Account.Waiting }
+        store.broken = true
+        browse("${fake.redirects.last()}?code=c&state=${fake.states.last()}")
+        engine.await { it is Account.In }
+        assertEquals("La session n'a pas pu être enregistrée sur ce téléphone. Recommence.", engine.signInError.value)
+        assertEquals(kept, store.value)
+        until { fake.revoked.isNotEmpty() }
+        assertEquals(listOf("session-1"), fake.revoked)
+    }
+
+    @Test
+    fun aSignInWithACallOpenEndsItAndServesTheNewAccount() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        engine.ask(link, 1)
+        badge.next<FromPhone.Answer>()
+        engine.signInNow()
+        until { ended.get() == 1 }
+        engine.ask(link, 2)
+        assertEquals(2u, badge.next<FromPhone.Answer>().turn)
+        assertEquals(listOf(true, false, true), links(badge))
+        assertEquals(1, ended.get())
     }
 }

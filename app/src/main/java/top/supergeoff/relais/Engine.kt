@@ -136,6 +136,7 @@ class Engine(
             ::model,
             { settings.idleSeconds.seconds },
             ticks,
+            onApproval = { chat -> post { approve(of, chat) } },
             ::onCall,
         )
 
@@ -145,7 +146,8 @@ class Engine(
 
         private fun onCall(event: CallEvent) {
             if (event !is CallEvent.Closed) return
-            callEnded()
+            // After the conversation has silenced the voice of this call.
+            post(callEnded)
             if (event.cause is SessionExpired) post { expired(of) }
         }
     }
@@ -219,9 +221,13 @@ class Engine(
         val next = Current(synchronized(lock) { generation })
         current = next
         serverVersion.value = null
+        // A replay of the earlier phone would go on.
+        if (old != null) speaker.stop()
         attach(next.host.phone)
         next.scope.launch { next.host.phone.messages.collect { deliver(next, it) } }
         served?.let {
+            // Nothing more comes of what was asked before: the badge leaves its wait with the link.
+            if (old != null) runCatching { it.badge.send(FromPhone.Link(false)) }
             it.linked = false
             it.phone = next.host.phone.connected(it.sessionId)
         }
@@ -248,20 +254,20 @@ class Engine(
         val to = served ?: return
         if (message is FromPhone.Link) to.linked = true
         if (!to.linked) return
-        if (message is FromPhone.Approval) approve()
         // A badge that fails must not end the delivery.
         runCatching { to.badge.send(message) }
     }
 
-    private fun approve() {
-        val chat = current.host.talk.conversation.chatId ?: return
+    /** The chats of an account that was left are not notified. */
+    private fun approve(of: Int, chat: String) {
+        if (of != current.of) return
         val server = runCatching { store.load()?.server }.getOrNull() ?: return
         notices.tryEmit(Notice.Approve("$server/c/$chat"))
     }
 
     /** Told once: afterwards the account is no longer [Account.In]. */
     private fun expired(of: Int) {
-        if (of != current.of || base !is Account.In) return
+        if (of != synchronized(lock) { generation } || base !is Account.In) return
         base = Account.Expired
         publish()
         notices.tryEmit(Notice.SignIn)
@@ -301,18 +307,23 @@ class Engine(
         check(mine == attempt)
         val previous = runCatching { store.load() }.getOrNull()
         store.save(new)
-        generation++
+        val saved = ++generation
         // Queued here: a cancellation that comes now does not lose a saved session.
-        post { signedIn(mine, new, previous) }
+        post { signedIn(mine, saved, new, previous) }
     }
 
-    private fun signedIn(mine: Int, new: Stored, previous: Stored?) {
+    private fun signedIn(mine: Int, saved: Int, new: Stored, previous: Stored?) {
+        previous?.let(::revokeLater)
+        // Signed out since it was saved.
+        if (synchronized(lock) { generation } != saved) return
+        // The models of one server mean nothing on another.
+        val before = previous?.server ?: settings.server
+        if (before != null && before != new.server) settings.model = null
         settings.server = new.server
         settings.account = ""
         base = Account.In("", new.server)
         build()
         val host = current
-        previous?.let(::revokeLater)
         scope.launch {
             fetch(host)
             if (synchronized(lock) { attempt } == mine) {

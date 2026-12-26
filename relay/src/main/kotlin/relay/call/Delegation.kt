@@ -117,6 +117,8 @@ class Conversation(
     private val model: suspend () -> String,
     private val newId: () -> String,
     chatId: String? = null,
+    /** The delegated work of a chat waits for an approval in Open WebUI, whether or not anyone listens. */
+    private val onApproval: (String) -> Unit = {},
     private val onCall: (CallEvent) -> Unit = {},
 ) {
     private class Thread(@Volatile var id: String?) {
@@ -790,6 +792,7 @@ class Conversation(
                     if (approval && progress.state == AnswerState.Working) emit(turn, TurnEvent.Working)
                     if (waiting && !approval) {
                         emit(turn, TurnEvent.Approval)
+                        onApproval(chatId)
                         if (!turn.muted) call.announce("approval")
                     }
                     approval = waiting

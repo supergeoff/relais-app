@@ -93,6 +93,9 @@ class PhoneTest {
     private val fake = FakeWebUi()
     private val listed = Listed(fake)
 
+    /** Samples that the speaker already played when the phone is made. */
+    private var used = 0L
+
     @BeforeTest
     fun start() {
         server.dispatcher = listed
@@ -104,7 +107,10 @@ class PhoneTest {
 
     private inner class Rig(val test: TestScope) {
         val bridges = mutableListOf<FakeBridge>()
-        val speaker = Sounds()
+        val speaker = Sounds().also {
+            it.queued = used
+            it.played = used
+        }
         var openFailure: Exception? = null
         var authFailure: Exception? = null
         var ends: () -> Instant? = { null }
@@ -524,6 +530,25 @@ class PhoneTest {
         send(ToPhone.Output(ear = false, speaker = true))
         exchange(2)
         assertEquals(listOf(1 to true, 1 to false, 2 to true, 2 to false), speaking)
+    }
+
+    @Test
+    fun aPhoneMadeOnAUsedSpeakerReplaysToItsEnd() {
+        used = 1_000_000
+        phoneTest {
+            connect()
+            send(ToPhone.Output(ear = false, speaker = false))
+            answer(ask(1))
+            take()
+            send(ToPhone.Replay)
+            // The end of something else: the replay is not heard yet.
+            speaker.idle.tryEmit(Unit)
+            run()
+            assertEquals(listOf(1 to true), speaking)
+            speaker.finish()
+            run()
+            assertEquals(listOf(1 to true, 1 to false), speaking)
+        }
     }
 
     @Test

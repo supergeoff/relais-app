@@ -71,7 +71,8 @@ private class Sound(private val real: Speaker) : Speaker {
     @Volatile
     var discreet = false
         private set
-    private var handed = 0L
+    /** The speaker may have been used by an earlier phone. */
+    private var handed = real.playedSamples()
     private var skipped = 0L
 
     /** The response whose sound is arriving, and the last one that started in discreet mode. */

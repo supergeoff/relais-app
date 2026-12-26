@@ -37,7 +37,8 @@ fun isNewer(version: String): Boolean {
 class Host(val phone: Phone, val talk: Talk)
 
 /**
- * Builds the phone of a host, the Mac or Android. [onCall] sees each event of the call before the phone,
+ * Builds the phone of a host, the Mac or Android. [onApproval] is told the chat that waits for an approval,
+ * even when the badge is away or elsewhere. [onCall] sees each event of the call before the phone,
  * on the coroutine of the conversation. [store] is that of [session].
  */
 fun host(
@@ -52,6 +53,7 @@ fun host(
     model: suspend () -> String,
     idleAfter: () -> Duration,
     ticks: () -> Long,
+    onApproval: (String) -> Unit = {},
     onCall: (CallEvent) -> Unit = {},
 ): Host {
     var accessEnds: Instant? = null
@@ -74,7 +76,9 @@ fun host(
                 },
                 { conversation.context() },
             )
-            conversation = Conversation(scope, call, web, sound, model, { UUID.randomUUID().toString() }) {
+            conversation = Conversation(
+                scope, call, web, sound, model, { UUID.randomUUID().toString() }, onApproval = onApproval,
+            ) {
                 onCall(it)
                 listener(it)
             }
