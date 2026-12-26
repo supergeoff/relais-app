@@ -8,7 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Preferences in memory, where a change is seen as soon as it is applied. */
-private class MemoryPreferences : SharedPreferences {
+internal class MemoryPreferences : SharedPreferences {
     private val values = HashMap<String, Any>()
 
     override fun getAll() = values

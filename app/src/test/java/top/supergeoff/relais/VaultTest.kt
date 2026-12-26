@@ -1,11 +1,16 @@
 package top.supergeoff.relais
 
 import java.io.File
+import java.io.IOException
+import java.security.KeyStoreException
+import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -58,6 +63,23 @@ class VaultTest {
             file.writeBytes(whole.copyOf(size))
             assertNull(vault().load())
         }
+    }
+
+    @Test
+    fun aBrokenKeystoreIsNotAMissingSession() {
+        vault().save(session)
+        for (failure in listOf(ProviderException("x"), KeyStoreException("x"))) {
+            assertThrows(IOException::class.java) { Vault(file) { throw failure }.load() }
+            assertThrows(IOException::class.java) { Vault(file) { throw failure }.save(session) }
+        }
+    }
+
+    @Test
+    fun anUnreadableKeyIsReplaced() {
+        val made = newKey()
+        assertEquals(made, keyOrNew({ throw UnrecoverableKeyException() }) { made })
+        assertEquals(made, keyOrNew({ null }) { made })
+        assertEquals(key, keyOrNew({ key }) { made })
     }
 
     @Test

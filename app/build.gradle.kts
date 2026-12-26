@@ -33,4 +33,6 @@ kotlin {
 dependencies {
     implementation(project(":relay"))
     testImplementation("junit:junit:4.13.2")
+    testImplementation(testFixtures(project(":relay")))
+    testImplementation("com.squareup.okhttp3:mockwebserver3:5.3.2")
 }

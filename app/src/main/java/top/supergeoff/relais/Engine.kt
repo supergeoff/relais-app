@@ -1,0 +1,437 @@
+package top.supergeoff.relais
+
+import java.time.Clock
+import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import relay.Host
+import relay.Phone
+import relay.account.ServerError
+import relay.account.ServerUnreachable
+import relay.account.Session
+import relay.account.SessionExpired
+import relay.account.SessionStore
+import relay.account.SignIn
+import relay.account.SignInFailed
+import relay.account.Stored
+import relay.account.revoke
+import relay.call.CallEvent
+import relay.call.Speaker
+import relay.host
+import relay.link.FromPhone
+import relay.link.ToPhone
+import relay.webui.WebUi
+import relay.Link as PhoneLink
+
+private val CLOSING = 6.seconds
+
+/** Where the phone sends what the badge shows. Called on the thread of the engine. */
+fun interface Badge {
+    fun send(message: FromPhone)
+}
+
+/** One link of a badge, given by [Engine.take]: what comes through an older one is ignored. */
+class Link internal constructor()
+
+sealed interface Account {
+    data object None : Account
+
+    /** The approval page at [url] waits for an answer. */
+    data class Waiting(val url: String) : Account
+
+    /** [name] is empty while the server could not tell it. */
+    data class In(val name: String, val server: String) : Account
+
+    data object Expired : Account
+}
+
+/** What the user is to be told, even with the app closed. */
+sealed interface Notice {
+    data class Approve(val url: String) : Notice
+
+    data object SignIn : Notice
+}
+
+/** The account has no model that a call can use. */
+private class NoModel : Exception("no model")
+
+/**
+ * The relay inside the app: the account, the call and the conversation. One coroutine owns the state,
+ * through its queue, so every method may be called from any thread. The dispatcher of [scope] must run
+ * one thing at a time, as the phone and the call were tested.
+ *
+ * [attach] receives each new phone before it serves, and [callEnded] is told the end of each call: both are
+ * called on the thread of the engine.
+ */
+class Engine(
+    private val scope: CoroutineScope,
+    private val http: OkHttpClient,
+    private val clock: Clock,
+    private val store: SessionStore,
+    private val settings: Settings,
+    private val speaker: Speaker,
+    private val attach: (Phone) -> Unit = {},
+    private val callEnded: () -> Unit = {},
+    /** Monotonic milliseconds, for the delays of the phone. */
+    private val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val phoneName: String = "Téléphone",
+) {
+    /** Guards [generation], [attempt] and the writes of [store], which also come from other threads. */
+    private val lock = Any()
+
+    /** Changes with the account: the session of an earlier one reads and writes nothing any more. */
+    private var generation = 0
+
+    /** The sign-in under way: an older one saves nothing. */
+    private var attempt = 0
+
+    /** The session of one [Host]. */
+    private inner class Guarded(val of: Int) : SessionStore {
+        override fun load(): Stored? = synchronized(lock) { if (of == generation) store.load() else null }
+
+        override fun save(value: Stored) = synchronized(lock) { if (of == generation) store.save(value) }
+
+        /** The session forgets itself when the server no longer accepts it. */
+        override fun clear() {
+            synchronized(lock) {
+                if (of != generation) return
+                store.clear()
+            }
+            post { expired(of) }
+        }
+    }
+
+    private inner class Current(val of: Int) {
+        val scope = CoroutineScope(this@Engine.scope.coroutineContext + SupervisorJob(this@Engine.scope.coroutineContext.job))
+        private val guarded = Guarded(of)
+        val session = Session(guarded, http, clock)
+        val web = WebUi(session, http, clock, { UUID.randomUUID().toString() })
+        private var found: String? = null
+        val host: Host = host(
+            scope,
+            session,
+            guarded,
+            web,
+            http,
+            clock,
+            speaker,
+            phoneName,
+            ::model,
+            { settings.idleSeconds.seconds },
+            ticks,
+            ::onCall,
+        )
+
+        private suspend fun model(): String = settings.model ?: found
+            ?: web.models().chosen?.also { found = it }
+            ?: throw NoModel()
+
+        private fun onCall(event: CallEvent) {
+            if (event !is CallEvent.Closed) return
+            callEnded()
+            if (event.cause is SessionExpired) post { expired(of) }
+        }
+    }
+
+    private class Served(val link: Link, val badge: Badge, val sessionId: String) {
+        lateinit var phone: PhoneLink
+
+        /** Nothing leaves before the `link` of the phone: what it queued for an earlier badge is dropped. */
+        var linked = false
+    }
+
+    private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
+    private val state = MutableStateFlow(stored())
+    private val serverVersion = MutableStateFlow<String?>(null)
+    private val notices = MutableSharedFlow<Notice>(extraBufferCapacity = 8)
+    private val failure = MutableStateFlow<String?>(null)
+
+    val account: StateFlow<Account> = state
+    val version: StateFlow<String?> = serverVersion
+    val events: SharedFlow<Notice> = notices
+
+    /** Why the last sign-in failed, as said to the user. */
+    val signInError: StateFlow<String?> = failure
+
+    /** The account, without what [state] shows while a sign-in waits. */
+    private var base = state.value
+    private var waiting: String? = null
+    private var signingIn: Job? = null
+    private var served: Served? = null
+    private lateinit var current: Current
+
+    init {
+        build()
+        scope.launch {
+            for (action in inbox) {
+                try {
+                    action()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // One action that fails must not stop the engine.
+                }
+            }
+        }
+    }
+
+    private fun post(action: () -> Unit) {
+        inbox.trySend(action)
+    }
+
+    /** Read without network. A session that cannot be read is not a missing one. */
+    private fun stored(): Account {
+        val read = runCatching { store.load() }
+        val name = settings.account
+        val session = read.getOrNull()
+        return when {
+            session != null -> Account.In(name.orEmpty(), session.server)
+            name == null -> Account.None
+            read.isFailure -> Account.In(name, settings.server.orEmpty())
+            else -> Account.Expired
+        }
+    }
+
+    private fun publish() {
+        state.value = waiting?.let(Account::Waiting) ?: base
+    }
+
+    /** A new phone for the current account. It takes over the badge; the earlier one is closed. */
+    private fun build() {
+        val old = if (::current.isInitialized) current else null
+        val next = Current(synchronized(lock) { generation })
+        current = next
+        serverVersion.value = null
+        attach(next.host.phone)
+        next.scope.launch { next.host.phone.messages.collect { deliver(next, it) } }
+        served?.let {
+            it.linked = false
+            it.phone = next.host.phone.connected(it.sessionId)
+        }
+        old?.let(::close)
+    }
+
+    private fun close(old: Current) {
+        // Its messages are not collected any more: the check in [deliver] drops them.
+        old.scope.launch {
+            try {
+                withTimeoutOrNull(CLOSING) {
+                    old.host.talk.conversation.close()
+                    // A take queued meanwhile may have opened another call.
+                    old.host.talk.call.close()
+                }
+            } finally {
+                old.scope.cancel()
+            }
+        }
+    }
+
+    private fun deliver(from: Current, message: FromPhone) {
+        if (from !== current) return
+        val to = served ?: return
+        if (message is FromPhone.Link) to.linked = true
+        if (!to.linked) return
+        if (message is FromPhone.Approval) approve()
+        // A badge that fails must not end the delivery.
+        runCatching { to.badge.send(message) }
+    }
+
+    private fun approve() {
+        val chat = current.host.talk.conversation.chatId ?: return
+        val server = runCatching { store.load()?.server }.getOrNull() ?: return
+        notices.tryEmit(Notice.Approve("$server/c/$chat"))
+    }
+
+    /** Told once: afterwards the account is no longer [Account.In]. */
+    private fun expired(of: Int) {
+        if (of != current.of || base !is Account.In) return
+        base = Account.Expired
+        publish()
+        notices.tryEmit(Notice.SignIn)
+    }
+
+    /** Opens a sign-in: [account] is [Account.Waiting] until it is approved, cancelled or refused. */
+    fun signIn(address: String) = post {
+        stopSigningIn()
+        publish()
+        failure.value = null
+        val mine = synchronized(lock) { attempt }
+        signingIn = scope.launch {
+            try {
+                // Not interrupted: a socket opened at the very moment of a cancellation would stay open.
+                val request = withContext(NonCancellable) { SignIn(http, clock).begin(address, "RELAIS", "dans RELAIS") }
+                request.use {
+                    ensureActive()
+                    waiting = it.url
+                    publish()
+                    it.await { new -> save(mine, new) }
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                if (synchronized(lock) { attempt } == mine) {
+                    failure.value = said(error)
+                    waiting = null
+                    publish()
+                }
+            }
+        }
+    }
+
+    /** On the thread of the sign-in, before the browser is told that it succeeded. */
+    private fun save(mine: Int, new: Stored) = synchronized(lock) {
+        // Cancelled meanwhile: the new session is then revoked.
+        check(mine == attempt)
+        val previous = runCatching { store.load() }.getOrNull()
+        store.save(new)
+        generation++
+        // Queued here: a cancellation that comes now does not lose a saved session.
+        post { signedIn(mine, new, previous) }
+    }
+
+    private fun signedIn(mine: Int, new: Stored, previous: Stored?) {
+        settings.server = new.server
+        settings.account = ""
+        base = Account.In("", new.server)
+        build()
+        val host = current
+        previous?.let(::revokeLater)
+        scope.launch {
+            fetch(host)
+            if (synchronized(lock) { attempt } == mine) {
+                waiting = null
+                publish()
+            }
+        }
+    }
+
+    /** The name and the version of the server, as far as it answers. */
+    private suspend fun fetch(of: Current) {
+        try {
+            val name = of.session.accountName()
+            // An account that expired stays so until the next sign-in.
+            if (of !== current || base !is Account.In) return
+            settings.account = name
+            base = Account.In(name, of.session.server())
+            if (waiting == null) publish()
+            val version = of.session.serverVersion()
+            if (of === current) serverVersion.value = version
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: SessionExpired) {
+            expired(of.of)
+        } catch (_: Exception) {
+            // Asked again by [refresh].
+        }
+    }
+
+    /** Asks the server for the name and the version, for the page of the account. */
+    fun refresh() = post {
+        val of = current
+        if (base is Account.In) scope.launch { fetch(of) }
+    }
+
+    fun cancelSignIn() = post {
+        stopSigningIn()
+        publish()
+    }
+
+    private fun stopSigningIn() {
+        synchronized(lock) { attempt++ }
+        signingIn?.cancel()
+        signingIn = null
+        waiting = null
+    }
+
+    fun signOut() = post {
+        stopSigningIn()
+        failure.value = null
+        val previous = synchronized(lock) {
+            val session = runCatching { store.load() }.getOrNull()
+            generation++
+            runCatching { store.clear() }
+            session
+        }
+        settings.account = null
+        base = Account.None
+        publish()
+        build()
+        previous?.let(::revokeLater)
+    }
+
+    private fun revokeLater(session: Stored) {
+        scope.launch { revoke(session, http, clock) }
+    }
+
+    /** The models that a call can use. Throws what [WebUi.models] throws. */
+    suspend fun models(): List<String> = scope.async {
+        val of = current
+        try {
+            of.web.models(choose = false).usable
+        } catch (expiry: SessionExpired) {
+            expired(of.of)
+            throw expiry
+        }
+    }.await()
+
+    /** The badge is there. The newest one replaces the other. */
+    fun take(badge: Badge, sessionId: String): Link {
+        val link = Link()
+        post {
+            val taken = Served(link, badge, sessionId)
+            served = taken
+            taken.phone = current.host.phone.connected(sessionId)
+        }
+        return link
+    }
+
+    private fun serving(link: Link) = served?.takeIf { it.link === link }
+
+    fun leave(link: Link) = post {
+        val left = serving(link) ?: return@post
+        served = null
+        current.host.phone.lost(left.phone)
+    }
+
+    fun receive(link: Link, message: ToPhone) = post {
+        // The badge never chooses the output of the sound.
+        if (message is ToPhone.Output) return@post
+        serving(link)?.let { current.host.phone.receive(it.phone, message) }
+    }
+
+    /** The voice of the microphone, PCM 16 bit mono at 16 kHz. */
+    fun audio(link: Link, turn: Int, pcm16k: ByteArray) {
+        val copy = pcm16k.copyOf()
+        post { serving(link)?.let { current.host.phone.audio(it.phone, turn, copy) } }
+    }
+
+    private fun said(error: Exception) = when (error) {
+        is SignInFailed -> when (error.reason) {
+            SignInFailed.Reason.BAD_ADDRESS -> "Adresse refusée : elle doit commencer par https://"
+            SignInFailed.Reason.REFUSED -> "La connexion a été refusée. Recommence."
+            SignInFailed.Reason.TIMED_OUT -> "Aucune approbation reçue en 10 minutes. Recommence."
+            SignInFailed.Reason.NOT_SAVED -> "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
+        }
+        is ServerUnreachable -> "Le serveur ne répond pas. Réessaie plus tard."
+        is ServerError -> "Le serveur a répondu de façon inattendue (HTTP ${error.status})."
+        // The class alone: a message often names the server.
+        else -> "Erreur inattendue (${error.javaClass.simpleName})."
+    }
+}
