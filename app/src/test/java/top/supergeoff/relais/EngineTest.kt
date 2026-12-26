@@ -100,6 +100,8 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
     @Volatile var states = CopyOnWriteArrayList<String>()
     @Volatile var refreshStatus = 200
     @Volatile var delegates = false
+    /** A question is then heard, and never answered. */
+    @Volatile var silent = false
     private val signIns = AtomicInteger()
 
     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -145,7 +147,7 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
                 heard = true
                 server.hear("i${++items}-${sockets.size}", "Why?")
             }
-            if (command.kind() == "bridge.respond" && "item_id" in command) {
+            if (command.kind() == "bridge.respond" && "item_id" in command && !silent) {
                 heard = false
                 val item = command.value("item_id")
                 server.created("r-$item", "input_item_id" to item)

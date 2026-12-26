@@ -15,6 +15,8 @@ internal const val MIC_CHUNK = 1_280
 /** Each trial is a badge that has just started, so its take is the first one. */
 private const val TURN = 1u
 
+private const val LONGEST_PHRASE_MS = 60_000L
+
 sealed interface TrialState {
     data object Idle : TrialState
 
@@ -22,6 +24,9 @@ sealed interface TrialState {
     data class Talking(val level: Int) : TrialState
 
     data object Thinking : TrialState
+
+    /** The model waits for an approval in Open WebUI. */
+    data object Waiting : TrialState
 
     /** [saidMs] and [answerMs] run from the end of the phrase. */
     data class Done(val said: String, val saidMs: Long, val answer: String, val answerMs: Long) : TrialState
@@ -50,7 +55,8 @@ internal fun words(failure: Failure) = when (failure) {
 /**
  * A call tried with the microphone of the phone in place of the badge. It makes a real conversation.
  * The screen calls [close] when it leaves the foreground. Every method may be called from any thread.
- * [ticks] is a monotonic time in milliseconds.
+ * [mic] may take a moment: it gives null when the microphone does not open, and throws a [SecurityException]
+ * without the permission. [ticks] is a monotonic time in milliseconds.
  */
 class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private val ticks: () -> Long) {
     private val current = MutableStateFlow<TrialState>(TrialState.Idle)
@@ -64,7 +70,10 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
 
         /** Set to stop the microphone, and run once it is closed. */
         @Volatile var end: (() -> Unit)? = null
+        var startedAt = 0L
         var sentAt = 0L
+        /** When the sound that the answer will be timed from started. */
+        var soundAt: Long? = null
         var said = ""
         var saidMs = 0L
 
@@ -77,7 +86,12 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
         }
     }
 
-    private val busy get() = current.value.let { it is TrialState.Talking || it == TrialState.Thinking }
+    /** The badge of the trial under way, which the tests speak to. */
+    internal val badge: Badge? @Synchronized get() = run
+
+    private val answering get() = current.value.let { it == TrialState.Thinking || it == TrialState.Waiting }
+
+    private val busy get() = current.value is TrialState.Talking || answering
 
     @Synchronized
     fun start() {
@@ -90,17 +104,12 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
             return
         }
         next.link = link
-        val open = runCatching(mic).getOrNull()
-        if (open == null) {
-            engine.leave(link)
-            current.value = TrialState.Failed("Le micro ne s'ouvre pas.")
-            return
-        }
+        next.startedAt = ticks()
         run = next
         engine.receive(link, ToPhone.NewConversation)
         engine.receive(link, ToPhone.Start(TURN))
         current.value = TrialState.Talking(0)
-        thread(name = "relais-trial") { capture(next, open) }
+        thread(name = "relais-trial") { capture(next) }
     }
 
     @Synchronized
@@ -129,8 +138,22 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
         engine.leave(of.link)
     }
 
-    /** Runs on its own thread, which alone reads and closes the microphone. */
-    private fun capture(of: Run, from: Mic) {
+    /** Runs on its own thread, which alone opens, reads and closes the microphone. */
+    private fun capture(of: Run) {
+        val opened = runCatching(mic)
+        val from = opened.getOrNull()
+        if (from == null) {
+            val denied = opened.exceptionOrNull() is SecurityException
+            synchronized(this) {
+                if (run === of && busy) {
+                    drop()
+                    current.value = TrialState.Failed(
+                        if (denied) "Autorise le micro pour essayer un appel." else "Le micro ne s'ouvre pas.",
+                    )
+                }
+            }
+            return
+        }
         val pcm = ByteArray(MIC_CHUNK)
         try {
             while (of.end == null) {
@@ -139,7 +162,13 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
                 if (read == 0) continue
                 engine.audio(of.link, TURN.toInt(), pcm.copyOf(read))
                 synchronized(this) {
-                    if (of.end == null) current.value = TrialState.Talking(level(pcm, read))
+                    if (of.end == null) {
+                        if (ticks() - of.startedAt >= LONGEST_PHRASE_MS) {
+                            close()
+                        } else {
+                            current.value = TrialState.Talking(level(pcm, read))
+                        }
+                    }
                 }
             }
         } catch (_: RuntimeException) {
@@ -175,8 +204,14 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
                 of.said = message.text
                 of.saidMs = ticks() - of.sentAt
             }
-            is FromPhone.Answer -> if (current.value == TrialState.Thinking) {
-                current.value = TrialState.Done(of.said, of.saidMs, message.text, ticks() - of.sentAt)
+            is FromPhone.Speaking -> if (answering && message.turn == TURN) {
+                // What stops before the answer was said before a delegation or for an approval.
+                of.soundAt = if (message.on) of.soundAt ?: ticks() else null
+            }
+            is FromPhone.Approval -> if (answering && message.turn == TURN) current.value = TrialState.Waiting
+            is FromPhone.Answer -> if (answering && message.turn == TURN) {
+                val answerMs = (of.soundAt ?: ticks()) - of.sentAt
+                current.value = TrialState.Done(of.said, of.saidMs, message.text, answerMs)
             }
             is FromPhone.Failed -> if (busy) {
                 of.end = of.end ?: {}

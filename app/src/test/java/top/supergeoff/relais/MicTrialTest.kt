@@ -2,8 +2,11 @@ package top.supergeoff.relais
 
 import java.time.Clock
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -21,6 +24,7 @@ import org.junit.Before
 import org.junit.Test
 import relay.account.Stored
 import relay.call.kind
+import relay.call.pcm
 import relay.link.Failure
 import relay.link.FromPhone
 import relay.link.ToPhone
@@ -32,10 +36,11 @@ private class FakeMic : Mic {
     val chunks = AtomicInteger()
     val closed = AtomicBoolean()
     @Volatile var broken = false
+    @Volatile var pace = 5L
 
     override fun read(pcm: ByteArray): Int {
         check(!closed.get()) { "read after close" }
-        Thread.sleep(5)
+        Thread.sleep(pace)
         if (broken) return -3
         // A sample of 0x4000 is half of the full scale.
         for (index in pcm.indices) pcm[index] = if (index % 2 == 1) 0x40 else 0
@@ -56,8 +61,12 @@ class MicTrialTest {
     private val speaker = Quiet()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
     private val mics = CopyOnWriteArrayList<FakeMic>()
-    private val times = CopyOnWriteArrayList<Long>()
+    private val now = AtomicLong()
     @Volatile private var noMic = false
+    @Volatile private var denied = false
+    @Volatile private var pace = 5L
+    /** The microphone opens once this is counted down. */
+    @Volatile private var opening: CountDownLatch? = null
 
     @Before
     fun start() {
@@ -78,11 +87,16 @@ class MicTrialTest {
     private fun engine() =
         Engine(scope, http, Clock.systemUTC(), store, settings, speaker, attach = { it.output(false) })
 
-    private fun trial(engine: Engine) = MicTrial(
-        engine,
-        { if (noMic) null else FakeMic().also { mics += it } },
-        { if (times.isEmpty()) 0 else times.removeAt(0) },
-    )
+    private fun trial(engine: Engine) = MicTrial(engine, ::open, now::get)
+
+    private fun open(): Mic? {
+        opening?.await(5, TimeUnit.SECONDS)
+        if (denied) throw SecurityException()
+        return if (noMic) null else FakeMic().also {
+            it.pace = pace
+            mics += it
+        }
+    }
 
     private suspend fun until(condition: () -> Boolean) = withTimeout(PATIENCE) { while (!condition()) delay(10) }
 
@@ -91,22 +105,163 @@ class MicTrialTest {
 
     /** Talks until the phone has some of the voice. */
     private suspend fun MicTrial.talk() {
+        val before = mics.size
         start()
-        until { mics.last().chunks.get() >= 5 }
+        until { mics.size > before && mics.last().chunks.get() >= 5 }
     }
+
+    private fun commands(kind: String) =
+        fake.sockets.flatMap { socket ->
+            // Not there before the call is authenticated.
+            runCatching { socket.server.received.toList() }.getOrDefault(emptyList()).filter { it.kind() == kind }
+        }
+
+    /** A phrase sent at 1 000 ms, understood and never answered: the test says what comes next. */
+    private suspend fun MicTrial.thinking(): Badge {
+        fake.silent = true
+        talk()
+        now.set(1_000)
+        send()
+        until { commands("bridge.respond").isNotEmpty() }
+        // What the phone said of the phrase has then reached the trial.
+        delay(200)
+        return badge!!
+    }
+
+    /** What the badge is told at [at] ms. */
+    private fun Badge.at(at: Long, message: FromPhone) {
+        now.set(at)
+        send(message)
+    }
+
+    private fun MicTrial.answerMs() = (state.value as TrialState.Done).answerMs
 
     @Test
     fun measuresFromTheEndOfThePhrase() = runBlocking<Unit> {
         val trial = trial(engine())
         trial.talk()
         assertEquals(TrialState.Talking(50), trial.state.value)
-        // Read at the end of the phrase, when it is understood, then with the answer.
-        times += listOf(1_000L, 2_100L, 3_700L)
         trial.send()
-        assertEquals(TrialState.Done("Why?", 1_100, "Because.", 2_700), trial.reach<TrialState.Done>())
+        assertEquals(TrialState.Done("Why?", 0, "Because.", 0), trial.reach<TrialState.Done>())
         assertTrue(mics.single().closed.get())
         trial.close()
         assertEquals(TrialState.Idle, trial.state.value)
+    }
+
+    @Test
+    fun theAnswerIsTimedFromItsFirstSound() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        badge.at(1_800, FromPhone.Understood(1u, "Why?"))
+        badge.at(2_500, FromPhone.Speaking(1u, true))
+        badge.at(4_000, FromPhone.Answer(1u, "Because.", false))
+        assertEquals(TrialState.Done("Why?", 800, "Because.", 1_500), trial.state.value)
+    }
+
+    @Test
+    fun anAnswerWithoutSoundIsTimedFromItsText() = runBlocking<Unit> {
+        val trial = trial(engine())
+        trial.thinking().at(3_000, FromPhone.Answer(1u, "Because.", false))
+        assertEquals(2_000L, trial.answerMs())
+    }
+
+    @Test
+    fun wordsBeforeADelegationDoNotCount() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        badge.at(1_200, FromPhone.Speaking(1u, true))
+        badge.at(1_500, FromPhone.Speaking(1u, false))
+        badge.at(2_500, FromPhone.Speaking(1u, true))
+        badge.at(4_000, FromPhone.Answer(1u, "Because.", false))
+        assertEquals(1_500L, trial.answerMs())
+    }
+
+    @Test
+    fun anApprovalIsWaitedForAndCanBeLeft() = runBlocking<Unit> {
+        fake.delegates = true
+        val trial = trial(engine())
+        trial.talk()
+        trial.send()
+        until { web.asked.isNotEmpty() }
+        web.tool(web.messages().last().getValue("id").toString().trim('"'), "pending")
+        trial.reach<TrialState.Waiting>()
+        trial.close()
+        assertEquals(TrialState.Idle, trial.state.value)
+    }
+
+    @Test
+    fun theAnswerOrAFailureEndsTheWaitForAnApproval() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        badge.at(2_000, FromPhone.Approval(1u))
+        assertEquals(TrialState.Waiting, trial.state.value)
+        badge.at(3_000, FromPhone.Answer(1u, "Because.", false))
+        assertEquals(2_000L, trial.answerMs())
+        trial.close()
+        val next = trial.thinking()
+        next.send(FromPhone.Approval(1u))
+        next.send(FromPhone.Failed(1u, Failure.ModelFailed))
+        assertEquals(TrialState.Failed("Échec"), trial.state.value)
+    }
+
+    @Test
+    fun anAnswerAfterClosingIsIgnored() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        trial.close()
+        badge.send(FromPhone.Answer(1u, "Because.", false))
+        assertEquals(TrialState.Idle, trial.state.value)
+    }
+
+    @Test
+    fun sendFollowsTheLastOfTheVoice() = runBlocking<Unit> {
+        pace = 300
+        val trial = trial(engine())
+        trial.start()
+        until { mics.size == 1 && mics.single().chunks.get() >= 2 }
+        // In the middle of a read, whose voice still belongs to the phrase.
+        delay(100)
+        trial.send()
+        trial.reach<TrialState.Done>()
+        // 40 ms at 24 kHz for each chunk of the microphone.
+        val heard = commands("input_audio_buffer.append").sumOf { it.pcm().size }
+        assertTrue("$heard", heard > mics.single().chunks.get() * 1_920 - 960)
+    }
+
+    @Test
+    fun talkingEndsAfterAMinuteAndSendsNothing() = runBlocking<Unit> {
+        val trial = trial(engine())
+        trial.talk()
+        now.set(59_999)
+        delay(100)
+        assertTrue(trial.state.value is TrialState.Talking)
+        now.set(60_000)
+        trial.reach<TrialState.Idle>()
+        until { mics.single().closed.get() }
+        delay(500)
+        assertTrue(commands("bridge.respond").isEmpty())
+    }
+
+    @Test
+    fun closingWhileTheMicrophoneOpensReleasesIt() = runBlocking<Unit> {
+        val latch = CountDownLatch(1)
+        opening = latch
+        val trial = trial(engine())
+        trial.start()
+        assertTrue("start waited for the microphone", mics.isEmpty())
+        trial.close()
+        latch.countDown()
+        until { mics.size == 1 && mics.single().closed.get() }
+        assertEquals(0, mics.single().chunks.get())
+        assertEquals(TrialState.Idle, trial.state.value)
+    }
+
+    @Test
+    fun aDeniedPermissionIsSaid() = runBlocking<Unit> {
+        denied = true
+        val trial = trial(engine())
+        trial.start()
+        assertEquals(TrialState.Failed("Autorise le micro pour essayer un appel."), trial.reach<TrialState.Failed>())
     }
 
     @Test
@@ -133,7 +288,7 @@ class MicTrialTest {
         assertEquals(TrialState.Idle, trial.state.value)
         assertEquals(0, speaker.played.get())
         assertTrue(web.asked.isEmpty())
-        assertTrue(fake.sockets.all { socket -> socket.server.received.none { it.kind() == "bridge.respond" } })
+        assertTrue(commands("bridge.respond").isEmpty())
     }
 
     @Test
@@ -196,7 +351,7 @@ class MicTrialTest {
         val engine = engine()
         val trial = trial(engine)
         trial.start()
-        assertEquals(TrialState.Failed("Le micro ne s'ouvre pas."), trial.state.value)
+        assertEquals(TrialState.Failed("Le micro ne s'ouvre pas."), trial.reach<TrialState.Failed>())
         noMic = false
         trial.talk()
         trial.close()

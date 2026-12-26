@@ -21,10 +21,10 @@ class PhoneMic private constructor(private val record: AudioRecord) : Mic {
     }
 
     companion object {
-        /** Null without the permission, or when Android does not give the microphone. */
+        /** Throws a [SecurityException] without the permission. Null when Android does not give the microphone. */
         fun open(context: Context): Mic? {
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                return null
+                throw SecurityException("RECORD_AUDIO")
             }
             val least = AudioRecord.getMinBufferSize(
                 MIC_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,

@@ -266,8 +266,9 @@ class Engine(
 
     /** The chats of an account that was left are not notified. */
     private fun approve(of: Int, chat: String) {
-        if (of != synchronized(lock) { generation }) return
-        val server = runCatching { store.load()?.server }.getOrNull() ?: return
+        val server = synchronized(lock) {
+            if (of == generation) runCatching { store.load()?.server }.getOrNull() else null
+        } ?: return
         notices.tryEmit(Notice.Approve("$server/c/$chat"))
     }
 
