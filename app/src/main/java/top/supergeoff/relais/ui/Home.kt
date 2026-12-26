@@ -99,7 +99,7 @@ private fun notice(
 
 /** On the page of the conversation: the badge was chosen to say the answer and cannot yet. */
 fun voiceNotice(answer: Answer, hasBadge: Boolean, withoutVoice: Boolean): NoticeText? =
-    NoticeText("Pour entendre la réponse sur le badge, oublie-le puis associe-le de nouveau.", Tone.NEUTRAL)
+    NoticeText("Mets le badge à jour, puis oublie-le et associe-le de nouveau pour entendre la réponse.", Tone.NEUTRAL)
         .takeIf { answer == Answer.BADGE && hasBadge && withoutVoice }
 
 /** What is said of the badge itself, on the home page and on its own. */

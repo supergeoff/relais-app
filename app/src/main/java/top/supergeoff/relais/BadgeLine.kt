@@ -93,7 +93,8 @@ class BadgeLine(
             val now = nanos()
             val ahead = if (written == 0L) 0 else (playedAt - DELAY - now).coerceAtLeast(0)
             while (paced.isNotEmpty() && now - paced.first() >= PACE) paced.removeFirst()
-            val pace = (frames + PACED - paced.size) * FRAME_SAMPLES - written
+            // What waits in the block is at 16 kHz: two samples for three of the voice.
+            val pace = ((PACED - paced.size) * FRAME_SAMPLES - (filled * 3 + 1) / 2).toLong()
             return (minOf(samples(ADVANCE - ahead), pace).coerceAtLeast(0) * 2).toInt()
         }
 
@@ -110,7 +111,8 @@ class BadgeLine(
         val now = nanos()
         playedAt = when {
             written == 0L -> now + DELAY
-            now - playedAt >= DRY -> now + DELAY
+            // The badge ran dry, and received nothing for long enough to gather its reserve again.
+            now >= playedAt && now - writtenAt >= DRY -> now + DELAY
             else -> maxOf(playedAt, now)
         } + duration((length / 2).toLong())
         written += length / 2

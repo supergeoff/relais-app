@@ -56,6 +56,8 @@ private const val VOICE_MTU = 9 + Adpcm.BLOCK_BYTES + 3
 private const val STOP_BYTES = 9
 /** Voice frames that may wait for the link: 400 ms. The oldest are dropped beyond. */
 private const val VOICE_WAITING = 20
+/** Voice frames that pass between two fragments of a long message, which alone would hold them for a second. */
+private const val VOICE_BETWEEN = 2
 /** A stop refused by a congested link is asked again, this many times at most. */
 private const val STOP_TRIES = 50
 /** Between a refused voice write and the next one. */
@@ -106,6 +108,8 @@ class BadgeSession(
     /** The voice frame being written. */
     private var speaking: ByteArray? = null
     private var stopTries = 0
+    /** Voice frames that may still pass before the next fragment. */
+    private var passing = 0
     private var sent = 0
     private var dropped = 0
     private var voiceSince: Long? = null
@@ -217,6 +221,7 @@ class BadgeSession(
         if (!writing) return
         writing = false
         pending.removeFirst()
+        passing = if (pending.isEmpty()) 0 else VOICE_BETWEEN
         if (testWrites > 0 && --testWrites == 0) tested()
         writeNext()
     }
@@ -238,6 +243,7 @@ class BadgeSession(
         voices.clear()
         speaking = null
         stopTries = 0
+        passing = 0
     }
 
     /** The beep was changed on the phone. */
@@ -311,15 +317,19 @@ class BadgeSession(
         writeNext()
     }
 
-    /** One write at a time: a message waits for one voice frame at most. */
+    /**
+     * One write at a time. A message waits for one voice frame at most, and its fragments then take turns
+     * with [VOICE_BETWEEN] frames.
+     */
     private fun writeNext() {
         if (writing || speaking != null) return
         val message = pending.firstOrNull()
-        if (message != null) {
+        if (message != null && (passing == 0 || voices.isEmpty())) {
             writing = true
             return write(message)
         }
         val frame = voices.removeFirstOrNull() ?: return
+        if (passing > 0) passing--
         speaking = frame
         if (frame.size > STOP_BYTES) sent++
         writeVoice(frame)

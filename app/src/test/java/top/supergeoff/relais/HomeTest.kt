@@ -364,7 +364,7 @@ class HomeTest {
 
     @Test
     fun aBadgeThatCannotSpeakIsToBeAssociatedAgain() {
-        val text = "Pour entendre la réponse sur le badge, oublie-le puis associe-le de nouveau."
+        val text = "Mets le badge à jour, puis oublie-le et associe-le de nouveau pour entendre la réponse."
         assertEquals(text, voiceNotice(Answer.BADGE, hasBadge = true, withoutVoice = true)?.text)
         assertNull(voiceNotice(Answer.BADGE, hasBadge = true, withoutVoice = false))
         assertNull(voiceNotice(Answer.BADGE, hasBadge = false, withoutVoice = true))

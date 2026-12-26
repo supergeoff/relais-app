@@ -363,6 +363,37 @@ class SessionTest {
         assertEquals(2, voices.size)
     }
 
+    /** 30 ms for each fragment, written with response; a voice frame goes at once. */
+    @Test
+    fun aLongMessageLetsTheVoiceThrough() {
+        linked()
+        val before = written.size
+        session.send(FromPhone.Answer(1u, "a".repeat(9_500), false))
+        var acked = before
+        var confirmed = voices.size
+        var said = 0
+        var due: Int? = null
+        var ms = 0
+        while (ms < 3_000) {
+            if (ms % 20 == 0) session.say(spoken(said++))
+            while (confirmed < voices.size) {
+                confirmed++
+                session.voiceWritten(true)
+            }
+            if (due == ms) {
+                due = null
+                acked++
+                session.written()
+            }
+            if (due == null && written.size > acked) due = ms + 30
+            ms++
+        }
+        assertTrue("${written.size - before} fragments", written.size - before >= 40)
+        assertEquals(written.size, acked)
+        session.hush(1, null)
+        assertEquals("voice: $said frames sent, 0 dropped", logs.single().substringBefore(" in "))
+    }
+
     @Test
     fun aCongestedLinkKeepsABoundedQueueOfTheNewestFrames() {
         linked()

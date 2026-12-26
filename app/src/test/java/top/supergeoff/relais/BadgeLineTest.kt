@@ -106,6 +106,32 @@ class BadgeLineTest {
     }
 
     @Test
+    fun aShortHoleDoesNotMakeTheBadgeGatherItsReserveAgain() {
+        val line = line()
+        line.write(ByteArray(BLOCK * 2 * 8), 0, BLOCK * 2 * 8)
+        // Dry for 100 ms, and nothing received for 480 ms: it does gather it again.
+        after(480)
+        line.write(ByteArray(BLOCK * 2 * 8), 0, BLOCK * 2 * 8)
+        after(700)
+        assertEquals(160 * 24L, line.position)
+        after(780)
+        assertEquals(240 * 24L, line.position)
+    }
+
+    @Test
+    fun severalPausesDoNotLoosenThePace() {
+        val line = line()
+        repeat(10) {
+            line.write(ByteArray(20), 0, 20)
+            now += 150 * MS
+            line.position
+        }
+        now += 1_000 * MS
+        line.feed(BLOCK * 100, 600)
+        times.forEach { from -> assertTrue(times.count { it >= from && it < from + 60 * MS } <= 8) }
+    }
+
+    @Test
     fun theLastPartOfABlockIsCompletedWithSilence() {
         val line = line()
         line.write(ByteArray(1_000), 0, 1_000)

@@ -270,6 +270,8 @@ class Conversation(
         val played = voice?.base?.let { speaker.playedSamples() - it } ?: 0
         call.mute(voice?.id, played)
         cut = playing ?: cut
+        // Even once all is heard by the count: an output behind it must end its voice too.
+        if (playing == null) speaker.stop()
         stopVoices(cancel = false)
     }
 

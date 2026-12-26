@@ -365,6 +365,21 @@ class DelegationTest {
         rig.clean()
     }
 
+    /** The badge may still be playing what the clock says is over: its stream must end all the same. */
+    @Test
+    fun muteStopsTheSpeakerEvenOnceTheVoiceIsHeard() = runTest {
+        val rig = Rig(this)
+        val turn = rig.ask("one")
+        rig.answers(turn, "r1", "Because.", 500)
+        rig.speaker.finish()
+        rig.run()
+        val stops = rig.speaker.stops
+        rig.conversation.mute()
+        rig.run()
+        assertEquals(stops + 1, rig.speaker.stops)
+        rig.clean()
+    }
+
     @Test
     fun muteThenStartCancelsTruncatesAndWritesTheReplyAsInterrupted() = runTest {
         val rig = Rig(this)
