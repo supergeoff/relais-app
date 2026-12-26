@@ -53,4 +53,10 @@ class VoiceDecoderTest {
         decode(65535)
         assertSilenceThenBlock(2, decode(2))
     }
+
+    @Test
+    fun aFrameFromBehindIsNotAGap() {
+        decode(5)
+        assertSilenceThenBlock(0, decode(3))
+    }
 }

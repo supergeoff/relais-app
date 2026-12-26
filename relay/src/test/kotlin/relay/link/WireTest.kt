@@ -47,6 +47,11 @@ class WireTest {
     }
 
     @Test
+    fun anMtuWithoutRoomStillCutsByOneByte() {
+        for (mtu in listOf(0, 4)) assertEquals(listOf("ab"), listOf(Reassembly().addAll(fragments("ab", mtu)).single()))
+    }
+
+    @Test
     fun aLostFragmentDropsOnlyItsMessage() {
         val first = fragments("abcdefghijkl", 8)
         val next = fragments("mnopqrstuvwx", 8)

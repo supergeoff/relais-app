@@ -11,8 +11,12 @@ import java.io.File
 import java.time.Clock
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 class App : Application() {
@@ -40,10 +44,38 @@ class App : Application() {
             callEnded = { main.post { sound.callEnded() } },
             ticks = SystemClock::elapsedRealtime,
             phoneName = Build.MODEL,
-        )
+        ).also { follow(it, main) }
     }
 
-    val micTrial by lazy { MicTrial(engine, { PhoneMic.open(this) }, SystemClock::elapsedRealtime) }
+    val micTrial by lazy {
+        MicTrial(engine, { PhoneMic.open(this) }, SystemClock::elapsedRealtime).also { trial ->
+            val main = Handler(Looper.getMainLooper())
+            // The level of the microphone changes all the time: only a change of step matters.
+            watching.launch {
+                trial.state.map { it.javaClass }.distinctUntilChanged().collect {
+                    main.post { RelayService.refresh(this@App) }
+                }
+            }
+        }
+    }
+
+    private val watching = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Notifies what the user must see, and starts the service when the account needs it. */
+    private fun follow(engine: Engine, main: Handler) {
+        val notices = Notices(this)
+        // Subscribed before any badge or trial: an approval is told only once.
+        watching.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { if (it is Notice.Approve) notices.approve(it.url) }
+        }
+        // The state of the account, unlike an event, is still there after a restart of the app.
+        watching.launch {
+            engine.account.collect {
+                notices.account(it)
+                main.post { RelayService.refresh(this@App) }
+            }
+        }
+    }
 }
 
 val Context.settings get() = (applicationContext as App).settings

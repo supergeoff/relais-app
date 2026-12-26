@@ -25,6 +25,9 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
+/** What a colour says, always with a word beside it. */
+enum class Tone { NEUTRAL, SUCCESS, WARNING, DANGER }
+
 /** The Stack UI components of the screen, with the measures of dictee. */
 class Ui(private val context: Context) {
     private val figtree = context.resources.getFont(R.font.figtree)

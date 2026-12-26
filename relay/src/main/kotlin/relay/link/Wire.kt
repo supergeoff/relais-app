@@ -35,7 +35,7 @@ private const val OVERHEAD = 4
 /** Cuts [message] for a link of this [mtu]. The cut is on bytes, possibly inside a character. */
 fun fragments(message: String, mtu: Int): List<ByteArray> {
     val bytes = message.encodeToByteArray()
-    val room = mtu - OVERHEAD
+    val room = (mtu - OVERHEAD).coerceAtLeast(1)
     val count = (bytes.size + room - 1) / room
     return List(count) { n ->
         var header = n and NUMBER
@@ -107,14 +107,19 @@ class VoiceFrame(val turn: Int, val seq: Int, val predictor: Int, val index: Int
 /** At most one second of silence replaces lost frames. */
 private const val MAX_LOST = 50
 
-/** Turns the frames of the takes into PCM. Frames are given in the order received. */
+/**
+ * Turns the frames of the takes into PCM. Frames are given in the order received, by one decoder per link.
+ * Frames lost at the start of a take are not filled: the first one seen starts it.
+ */
 class VoiceDecoder {
     private var turn: Int? = null
     private var next = 0
 
     /** PCM 16 kHz, silence before it for lost frames. */
     fun decode(frame: VoiceFrame): ByteArray {
-        val lost = if (frame.turn == turn) minOf((frame.seq - next) and 0xFFFF, MAX_LOST) else 0
+        val gap = (frame.seq - next) and 0xFFFF
+        // Half the range and more is a frame from behind, not a loss.
+        val lost = if (frame.turn == turn && gap < 0x8000) minOf(gap, MAX_LOST) else 0
         turn = frame.turn
         next = (frame.seq + 1) and 0xFFFF
         val silence = lost * Adpcm.BLOCK_SAMPLES * 2

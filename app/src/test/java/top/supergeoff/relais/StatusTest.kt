@@ -1,0 +1,91 @@
+package top.supergeoff.relais
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StatusTest {
+    private val settings = Settings(MemoryPreferences())
+    private val account = Account.In("Ann", "https://webui.example.test")
+
+    private fun needed(account: Account = this.account, trial: TrialState = TrialState.Idle) =
+        needed(settings, account, trial)
+
+    @Test
+    fun theServiceRunsWhileTheBrowserIsOpen() {
+        assertTrue(needed(Account.Waiting("https://webui.example.test/auth")))
+    }
+
+    @Test
+    fun theServiceRunsDuringATrial() {
+        assertTrue(needed(trial = TrialState.Talking(0)))
+        assertTrue(needed(trial = TrialState.Thinking))
+        assertTrue(needed(trial = TrialState.Waiting))
+    }
+
+    @Test
+    fun theServiceRunsForAnAssociatedBadge() {
+        settings.badge = "badge address"
+        assertTrue(needed())
+        assertTrue(needed(Account.Expired))
+    }
+
+    @Test
+    fun theServiceStopsWithNothingToDo() {
+        assertFalse(needed())
+        assertFalse(needed(Account.None, TrialState.Done("a", 0, "b", 0)))
+        assertFalse(needed(trial = TrialState.Failed("x")))
+        settings.badge = "badge address"
+        settings.linkOn = false
+        assertFalse(needed())
+        settings.linkOn = true
+        settings.needsRepair = true
+        assertFalse(needed())
+    }
+
+    @Test
+    fun withoutAConnectionTheSettingsSayTheState() {
+        assertEquals(LinkStatus.NO_BADGE, idleStatus(settings))
+        settings.badge = "badge address"
+        assertEquals(LinkStatus.WAITING, idleStatus(settings))
+        settings.linkOn = false
+        assertEquals(LinkStatus.OFF, idleStatus(settings))
+        settings.needsRepair = true
+        assertEquals(LinkStatus.REPAIR, idleStatus(settings))
+    }
+
+    @Test
+    fun theWordAndTheColourOfEachState() {
+        val expected = mapOf(
+            LinkStatus.OFF to Pill("Arrêtée", Tone.NEUTRAL),
+            LinkStatus.NO_BADGE to Pill("Aucun badge", Tone.NEUTRAL),
+            LinkStatus.SEARCHING to Pill("Recherche…", Tone.NEUTRAL),
+            LinkStatus.CONNECTING to Pill("Connexion…", Tone.NEUTRAL),
+            LinkStatus.PAIRING to Pill("Association", Tone.NEUTRAL),
+            LinkStatus.WAITING to Pill("En attente", Tone.NEUTRAL),
+            LinkStatus.LINKED to Pill("Relié", Tone.SUCCESS),
+            LinkStatus.REPAIR to Pill("À associer", Tone.DANGER),
+            LinkStatus.BLUETOOTH_OFF to Pill("Bluetooth coupé", Tone.NEUTRAL),
+            LinkStatus.UPDATE_BADGE to Pill("Mets à jour le badge", Tone.DANGER),
+            LinkStatus.UPDATE_APP to Pill("Mets à jour RELAIS", Tone.DANGER),
+        )
+        assertEquals(expected, LinkStatus.entries.associateWith(::pill))
+    }
+
+    @Test
+    fun theWordsOfThePermanentNotification() {
+        assertEquals("En attente du badge", noticeText(LinkStatus.WAITING, account))
+        assertEquals("Badge relié, appel en cours", noticeText(LinkStatus.LINKED, account))
+        assertEquals("Aucun compte relié", noticeText(LinkStatus.WAITING, Account.None))
+        assertEquals("En attente du badge", noticeText(LinkStatus.WAITING, Account.Expired))
+        assertEquals("Connexion au compte", noticeText(LinkStatus.NO_BADGE, Account.Waiting("u")))
+        assertEquals("Liaison arrêtée", noticeText(LinkStatus.OFF, account))
+        assertEquals("Tape le code à six chiffres affiché sur le badge.", noticeText(LinkStatus.PAIRING, account))
+    }
+
+    @Test
+    fun anApprovalIsKnownByItsChat() {
+        assertEquals("chat1", chatOf("https://webui.example.test/c/chat1"))
+    }
+}

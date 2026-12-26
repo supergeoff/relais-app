@@ -24,6 +24,7 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var ui: Ui
     private lateinit var link: TextView
+    private lateinit var notice: Ui.Notice
 
     private val refresh = object : Runnable {
         override fun run() {
@@ -35,6 +36,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
+        notice = ui.Notice()
         val associate = ui.button("Associer", Ui.Kind.PRIMARY, compact = false) { askThenAssociate() }
         val trial = ui.button("Son (essai)", compact = false) {
             startActivity(Intent(this, SoundTrialActivity::class.java))
@@ -43,6 +45,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             fitsSystemWindows = true
             addView(header(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(
+                notice.view,
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(ui.dp(16), 0, ui.dp(16), 0) },
+            )
             addView(
                 associate,
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(ui.dp(16), 0, ui.dp(16), 0) },
@@ -68,7 +74,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        LinkService.resume(this)
+        RelayService.refresh(this)
         refresh.run()
     }
 
@@ -86,8 +92,8 @@ class MainActivity : Activity() {
     @SuppressLint("BatteryLife")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         val scan = checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
-        if (!scan || !LinkService.allowed(this)) return
-        LinkService.associate(this)
+        if (!scan || !bluetoothAllowed(this)) return
+        RelayService.associate(this)
         if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) {
             try {
                 startActivity(
@@ -100,7 +106,10 @@ class MainActivity : Activity() {
     }
 
     private fun show() {
-        val state = linkState(LinkService.status, settings.badge != null, settings.needsRepair)
-        ui.paint(link, state.label, state.tone, dot = true)
+        val status = RelayService.status.value
+        val state = pill(status)
+        ui.paint(link, state.word, state.tone, dot = true)
+        if (status == LinkStatus.PAIRING) notice.show(PAIRING_TEXT, Tone.NEUTRAL)
+        else notice.show(RelayService.problem.value, Tone.DANGER)
     }
 }

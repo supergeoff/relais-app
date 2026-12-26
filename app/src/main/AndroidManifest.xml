@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Lets the connectedDevice service run without a badge: a sign-in, a trial of a call. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -31,7 +33,7 @@
         <!-- Temporary: the trial of the sound outputs. -->
         <activity android:name=".SoundTrialActivity" android:exported="false" />
         <service
-            android:name=".LinkService"
+            android:name=".RelayService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <receiver android:name=".BootReceiver" android:exported="false">
