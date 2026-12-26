@@ -44,6 +44,7 @@ class App : Application() {
             sound.speaker,
             attach = sound::attach,
             callEnded = { main.post { sound.callEnded() } },
+            onStart = sound::beep,
             ticks = SystemClock::elapsedRealtime,
             phoneName = Build.MODEL,
         ).also { follow(it, main) }

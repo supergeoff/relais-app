@@ -120,6 +120,7 @@ class PhoneTest {
         val conversationJob = kotlinx.coroutines.Job(test.backgroundScope.coroutineContext[kotlinx.coroutines.Job])
         val heard = mutableListOf<FromPhone>()
         lateinit var talk: Talk
+        var starts = 0
         private var ids = 0
         private var items = 0
         val clock = object : Clock() {
@@ -163,6 +164,7 @@ class PhoneTest {
             ticks = { onTicks(); test.testScheduler.currentTime },
             idleAfter = { idle },
             accessEnds = { ends() },
+            onStart = { starts++ },
         )
 
         init {
@@ -297,6 +299,41 @@ class PhoneTest {
         pass(2_000)
         assertEquals(1, all<FromPhone.Understood>().size)
         assertEquals(1, sent("bridge.respond").size)
+    }
+
+    @Test
+    fun eachNewStartIsToldOnce() = phoneTest {
+        connect()
+        send(ToPhone.Start(1u))
+        send(ToPhone.Start(1u))
+        assertEquals(1, starts)
+        send(ToPhone.Send(1u))
+        send(ToPhone.Start(1u))
+        assertEquals(1, starts)
+        send(ToPhone.Start(2u))
+        assertEquals(2, starts)
+    }
+
+    @Test
+    fun aTakeAlreadySentIsNotTold() = phoneTest {
+        connect()
+        // Both waiting before the phone reads the first one.
+        phone.receive(link, ToPhone.Start(1u))
+        phone.receive(link, ToPhone.Send(1u))
+        run()
+        assertEquals(0, starts)
+        send(ToPhone.Start(2u))
+        assertEquals(1, starts)
+    }
+
+    @Test
+    fun aTrialOfTheLinkIsNotTold() = phoneTest {
+        link = phone.connected("trial", trial = true)
+        send(ToPhone.Start(1u))
+        assertEquals(0, starts)
+        connect()
+        send(ToPhone.Start(1u))
+        assertEquals(1, starts)
     }
 
     @Test

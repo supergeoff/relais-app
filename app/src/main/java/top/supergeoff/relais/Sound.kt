@@ -15,10 +15,13 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRouting
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +31,10 @@ import relay.call.LineSpeaker
 import relay.call.OUTPUT_BUFFER
 import relay.call.OUTPUT_RATE
 import relay.call.Speaker
+
+/** How long a beep may take to be played, and then to leave the device. */
+private const val BEEP_WAIT = 1_000L
+private const val BEEP_DRAIN = 100L
 
 /**
  * The sound of the phone, behind the queue of [LineSpeaker]. Lines are opened on the thread of the
@@ -55,6 +62,11 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     val outputs: StateFlow<List<Output>> = found
 
     private var devices = emptyList<Device>()
+
+    /** Beeps are played one at a time, away from the queue of the phone. */
+    private val beeps = Executors.newSingleThreadExecutor()
+    private val beepPcm = beepSamples(OUTPUT_RATE)
+    @Volatile private var closed = false
 
     private val line24k = LineSpeaker(::open)
     val speaker: Speaker = line24k
@@ -91,7 +103,16 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         refresh()
     }
 
+    /** The beep of a `start`, if it is set on the phone. From any thread, returns at once. */
+    fun beep() {
+        val asked = System.nanoTime()
+        // Refused once closed.
+        runCatching { beeps.execute { runCatching { playBeep(asked) } } }
+    }
+
     override fun close() {
+        closed = true
+        beeps.shutdown()
         main.removeCallbacksAndMessages(null)
         audio.unregisterAudioDeviceCallback(watcher)
         context.unregisterReceiver(noisy)
@@ -180,12 +201,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         try {
             val granted = audio.requestAudioFocus(focus)
             if (!mayOpen(audio.mode, granted)) return null
-            val list = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            val target = list.firstOrNull { it.id == wanted.id }
-                ?: list.firstOrNull {
-                    sameDevice(it.type, it.address, it.label(), wantedType, wanted.address, wanted.name)
-                }
-                ?: return null
+            val target = find(wanted, wantedType) ?: return null
             val made = TrackLine(track(attributes), target, focus, wanted.id, routesThen)
             opened = made
             if (!made.track.setPreferredDevice(target)) return null
@@ -207,6 +223,83 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             if (made != null) made.close() else if (line?.focus !== focus) audio.abandonAudioFocusRequest(focus)
         }
     }
+
+    /** The device of [wanted] as Android lists it now. */
+    private fun find(wanted: Output, type: Int): AudioDeviceInfo? {
+        val list = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return list.firstOrNull { it.id == wanted.id }
+            ?: list.firstOrNull { sameDevice(it.type, it.address, it.label(), type, wanted.address, wanted.name) }
+    }
+
+    /** Without audio focus: what plays on the phone goes on. [asked] is when the `start` was told. */
+    private fun playBeep(asked: Long) {
+        val wanted: Output
+        val type: Int
+        synchronized(lock) {
+            wanted = beepOutput(settings.beep, settings.device, found.value, audio.mode) ?: return
+            type = devices.firstOrNull { it.id == wanted.id }?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+        }
+        val target = find(wanted, type) ?: return
+        val track = track(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build(),
+        )
+        try {
+            if (!track.setPreferredDevice(target)) return
+            // Nothing is heard unless Android routes the track to the device asked for.
+            val lead = confirm(track, target) { closed } ?: return
+            val tail = ShortArray(OUTPUT_RATE / 50)
+            track.write(beepPcm, 0, beepPcm.size)
+            track.write(tail, 0, tail.size)
+            val end = lead + beepPcm.size
+            val stamp = AudioTimestamp()
+            var first: Long? = null
+            val since = SystemClock.elapsedRealtime()
+            while (!closed && head(track) < end && SystemClock.elapsedRealtime() - since < BEEP_WAIT) {
+                if (first == null && head(track) > lead) {
+                    first = if (track.getTimestamp(stamp)) {
+                        presentedAt(lead, stamp.framePosition, stamp.nanoTime, OUTPUT_RATE)
+                    } else {
+                        System.nanoTime()
+                    }
+                }
+                SystemClock.sleep(5)
+            }
+            first?.let { Log.d("RELAIS", "beep: first sample ${(it - asked) / 1_000_000} ms after start") }
+            // What the mixer took is still on its way out.
+            SystemClock.sleep(BEEP_DRAIN)
+        } finally {
+            track.release()
+        }
+    }
+
+    /**
+     * Plays silence until Android has routed the track to [target]. Returns the samples of silence written,
+     * or null when it did not within [ROUTE_WAIT].
+     */
+    private fun confirm(track: AudioTrack, target: AudioDeviceInfo, stale: () -> Boolean): Long? {
+        // A short sound must be played without filling the whole buffer.
+        track.setStartThresholdInFrames(OUTPUT_RATE / 50)
+        track.play()
+        val silence = ByteArray(OUTPUT_RATE / 100 * 2)
+        val since = SystemClock.elapsedRealtime()
+        var lead = 0L
+        while (!stale()) {
+            val taken = track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
+            check(taken >= 0)
+            lead += taken / 2
+            when (routing(false, track.routedDevice?.isSame(target), SystemClock.elapsedRealtime() - since)) {
+                Routing.CONFIRMED -> return lead
+                Routing.FAILED -> return null
+                Routing.WAIT -> SystemClock.sleep(10)
+            }
+        }
+        return null
+    }
+
+    private fun head(track: AudioTrack) = track.playbackHeadPosition.toLong() and 0xffffffffL
 
     private fun AudioDeviceInfo.label() = productName?.toString().orEmpty()
 
@@ -260,35 +353,14 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
         private val routed = AudioRouting.OnRoutingChangedListener { checkRoute() }
 
-        /**
-         * Plays silence until Android has routed the track to the device asked for. False when it did not
-         * within [ROUTE_WAIT]: no voice was written.
-         */
+        /** False when the track was not routed to the device asked for: no voice was written. */
         fun start(stale: () -> Boolean): Boolean {
-            // A short sentence must be played without filling the whole buffer.
-            track.setStartThresholdInFrames(OUTPUT_RATE / 50)
-            track.play()
-            val silence = ByteArray(OUTPUT_RATE / 100 * 2)
-            val since = SystemClock.elapsedRealtime()
-            while (!stale()) {
-                val taken = track.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING)
-                check(taken >= 0)
-                lead += taken / 2
-                when (routing(false, onTarget(), SystemClock.elapsedRealtime() - since)) {
-                    Routing.CONFIRMED -> {
-                        track.addOnRoutingChangedListener(routed, main)
-                        return true
-                    }
-                    Routing.FAILED -> return false
-                    Routing.WAIT -> SystemClock.sleep(10)
-                }
-            }
-            return false
+            lead = confirm(track, target, stale) ?: return false
+            track.addOnRoutingChangedListener(routed, main)
+            return true
         }
 
         private fun onTarget() = track.routedDevice?.isSame(target)
-
-        private fun head() = track.playbackHeadPosition.toLong() and 0xffffffffL
 
         override val free: Int
             get() {
@@ -297,14 +369,14 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                 if (held != null) return 0
                 val size = minOf(OUTPUT_BUFFER, track.bufferSizeInFrames * 2)
                 // The silence still in the buffer takes room as well.
-                return (size - (written + (lead - head()) * 2)).toInt().coerceIn(0, size)
+                return (size - (written + (lead - head(track)) * 2)).toInt().coerceIn(0, size)
             }
 
         override val position: Long
             get() {
                 check(!dead)
                 flush()
-                return heard(head(), lead)
+                return heard(head(track), lead)
             }
 
         override fun write(pcm: ByteArray, offset: Int, length: Int) {

@@ -60,7 +60,11 @@ private val CAUSE_DELAY = 200.milliseconds
 private const val MEMORY = 5 * 60 * 48_000
 
 /** One link of the badge, given by [Phone.connected]: what comes through an older one is ignored. */
-class Link internal constructor()
+class Link internal constructor(internal val trial: Boolean = false) {
+    /** The last `send` given to the phone, maybe not handled yet. */
+    @Volatile
+    internal var sent: UInt? = null
+}
 
 /**
  * The speaker that the conversation sees. In discreet mode the voice counts as heard without being
@@ -185,7 +189,8 @@ private class Sound(private val real: Speaker) : Speaker {
  * [output], which first switches the sound from the calling thread.
  * [open] makes the call and its conversation, with the speaker and the listener that the phone gives.
  * [ticks] is a monotonic time in milliseconds, for the delays; [clock] gives the dates. [accessEnds] is
- * when the access of the open call expires.
+ * when the access of the open call expires. [onStart] is told each new `start` of the badge, unless its take
+ * was already sent or the link is a trial. It runs on the queue of the phone and must return at once.
  */
 class Phone(
     scope: CoroutineScope,
@@ -198,6 +203,7 @@ class Phone(
     private val ticks: () -> Long,
     private val idleAfter: () -> Duration = { 20.seconds },
     private val accessEnds: () -> Instant? = { null },
+    private val onStart: () -> Unit = {},
 ) {
     private class Turn(val number: UInt, val choice: Int, var newsAt: Long) {
         var muted = false
@@ -308,8 +314,8 @@ class Phone(
      * The badge is there. The same [sessionId] within 10 s goes on, any other one is a restarted badge.
      * What comes next is given with the returned link.
      */
-    fun connected(sessionId: String): Link {
-        val opening = Link()
+    fun connected(sessionId: String, trial: Boolean = false): Link {
+        val opening = Link(trial)
         post {
             link = opening
             val resumed = sessionId == session && (linked || !longSince(lostAt, LOST_GRACE))
@@ -342,6 +348,7 @@ class Phone(
     }
 
     fun receive(link: Link, message: ToPhone) {
+        if (message is ToPhone.Send) link.sent = message.turn
         val turn = when (message) {
             is ToPhone.Start -> message.turn
             is ToPhone.Send -> message.turn
@@ -435,6 +442,8 @@ class Phone(
         if (number == lastStart) return
         stopReplay()
         lastStart = number
+        // A take that is already over has no microphone to announce.
+        link?.let { if (!it.trial && it.sent != number) onStart() }
         callOpen = true
         closeFailure = null
         activeAt = ticks()

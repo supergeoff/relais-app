@@ -168,6 +168,7 @@ class EngineTest {
     private val settings = Settings(preferences)
     private val speaker = Quiet()
     private val ended = AtomicInteger()
+    private val starts = AtomicInteger()
     /** [Quiet.stops] when the last call was reported ended. */
     private val stopsAtEnd = AtomicInteger()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
@@ -195,6 +196,7 @@ class EngineTest {
                 stopsAtEnd.set(speaker.stops.get())
                 ended.incrementAndGet()
             },
+            onStart = { starts.incrementAndGet() },
         )
         scope.launch(start = CoroutineStart.UNDISPATCHED) { engine.events.collect { notices += it } }
         return engine
@@ -241,6 +243,23 @@ class EngineTest {
         assertEquals(Account.In("Ann", address), engine.await { it is Account.In })
         assertEquals("Ann", settings.account)
         assertEquals("0.14.2", withTimeout(PATIENCE) { engine.version.first { it != null } })
+    }
+
+    @Test
+    fun onlyTheStartOfTheBadgeIsTold() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        val trial = Recorder()
+        val borrowed = engine.borrow(trial, "trial")!!
+        engine.receive(borrowed, ToPhone.Start(1u))
+        engine.leave(borrowed)
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        engine.receive(link, ToPhone.Start(1u))
+        engine.receive(link, ToPhone.Start(1u))
+        until { starts.get() > 0 }
+        delay(200)
+        assertEquals(1, starts.get())
     }
 
     @Test

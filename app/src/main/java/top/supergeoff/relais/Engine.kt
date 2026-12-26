@@ -79,7 +79,7 @@ private class NoModel : Exception("no model")
  * one thing at a time, as the phone and the call were tested.
  *
  * [attach] receives each new phone before it serves, and [callEnded] is told the end of each call: both are
- * called on the thread of the engine.
+ * called on the thread of the engine, as [onStart], which is told each new `start` of the badge.
  */
 class Engine(
     private val scope: CoroutineScope,
@@ -90,6 +90,7 @@ class Engine(
     private val speaker: Speaker,
     private val attach: (Phone) -> Unit = {},
     private val callEnded: () -> Unit = {},
+    private val onStart: () -> Unit = {},
     /** Monotonic milliseconds, for the delays of the phone. */
     private val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
     private val phoneName: String = "Téléphone",
@@ -140,6 +141,7 @@ class Engine(
             ::model,
             { settings.idleSeconds.seconds },
             ticks,
+            onStart = onStart,
             onApproval = { chat -> post { approve(of, chat) } },
             ::onCall,
         )
@@ -156,7 +158,7 @@ class Engine(
         }
     }
 
-    private class Served(val link: Link, val badge: Badge, val sessionId: String) {
+    private class Served(val link: Link, val badge: Badge, val sessionId: String, val trial: Boolean) {
         lateinit var phone: PhoneLink
 
         /** Nothing leaves before the `link` of the phone: what it queued for an earlier badge is dropped. */
@@ -233,7 +235,7 @@ class Engine(
             // Nothing more comes of what was asked before: the badge leaves its wait with the link.
             if (old != null) runCatching { it.badge.send(FromPhone.Link(false)) }
             it.linked = false
-            it.phone = next.host.phone.connected(it.sessionId)
+            it.phone = next.host.phone.connected(it.sessionId, it.trial)
         }
         old?.let(::close)
     }
@@ -427,14 +429,14 @@ class Engine(
 
     /** As [take], for a trial without the badge: null while the badge is there. */
     fun borrow(badge: Badge, sessionId: String): Link? = synchronized(lock) {
-        if (real != null) null else Link().also { serve(it, badge, sessionId) }
+        if (real != null) null else Link().also { serve(it, badge, sessionId, trial = true) }
     }
 
-    private fun serve(link: Link, badge: Badge, sessionId: String) = post {
+    private fun serve(link: Link, badge: Badge, sessionId: String, trial: Boolean = false) = post {
         runCatching { served?.badge?.replaced() }
-        val taken = Served(link, badge, sessionId)
+        val taken = Served(link, badge, sessionId, trial)
         served = taken
-        taken.phone = current.host.phone.connected(sessionId)
+        taken.phone = current.host.phone.connected(sessionId, trial)
     }
 
     private fun serving(link: Link) = served?.takeIf { it.link === link }
