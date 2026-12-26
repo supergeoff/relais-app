@@ -45,6 +45,9 @@ private val CLOSING = 6.seconds
 /** Where the phone sends what the badge shows. Called on the thread of the engine. */
 fun interface Badge {
     fun send(message: FromPhone)
+
+    /** Another badge took its place. Called on the thread of the engine. */
+    fun replaced() {}
 }
 
 /** One link of a badge, given by [Engine.take]: what comes through an older one is ignored. */
@@ -93,11 +96,14 @@ class Engine(
     private val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
     private val phoneName: String = "Téléphone",
 ) {
-    /** Guards [generation], [attempt] and the writes of [store], which also come from other threads. */
+    /** Guards [generation], [attempt], [real] and the writes of [store], which also come from other threads. */
     private val lock = Any()
 
     /** Changes with the account: the session of an earlier one reads and writes nothing any more. */
     private var generation = 0
+
+    /** The link of the badge that is there, which is never a trial. */
+    private var real: Link? = null
 
     /** The sign-in under way: an older one saves nothing. */
     private var attempt = 0
@@ -260,7 +266,7 @@ class Engine(
 
     /** The chats of an account that was left are not notified. */
     private fun approve(of: Int, chat: String) {
-        if (of != current.of) return
+        if (of != synchronized(lock) { generation }) return
         val server = runCatching { store.load()?.server }.getOrNull() ?: return
         notices.tryEmit(Notice.Approve("$server/c/$chat"))
     }
@@ -403,22 +409,34 @@ class Engine(
     }.await()
 
     /** The badge is there. The newest one replaces the other. */
-    fun take(badge: Badge, sessionId: String): Link {
-        val link = Link()
-        post {
-            val taken = Served(link, badge, sessionId)
-            served = taken
-            taken.phone = current.host.phone.connected(sessionId)
+    fun take(badge: Badge, sessionId: String): Link = synchronized(lock) {
+        Link().also {
+            real = it
+            serve(it, badge, sessionId)
         }
-        return link
+    }
+
+    /** As [take], for a trial without the badge: null while the badge is there. */
+    fun borrow(badge: Badge, sessionId: String): Link? = synchronized(lock) {
+        if (real != null) null else Link().also { serve(it, badge, sessionId) }
+    }
+
+    private fun serve(link: Link, badge: Badge, sessionId: String) = post {
+        runCatching { served?.badge?.replaced() }
+        val taken = Served(link, badge, sessionId)
+        served = taken
+        taken.phone = current.host.phone.connected(sessionId)
     }
 
     private fun serving(link: Link) = served?.takeIf { it.link === link }
 
-    fun leave(link: Link) = post {
-        val left = serving(link) ?: return@post
-        served = null
-        current.host.phone.lost(left.phone)
+    fun leave(link: Link) {
+        synchronized(lock) { if (real === link) real = null }
+        post {
+            val left = serving(link) ?: return@post
+            served = null
+            current.host.phone.lost(left.phone)
+        }
     }
 
     fun receive(link: Link, message: ToPhone) = post {

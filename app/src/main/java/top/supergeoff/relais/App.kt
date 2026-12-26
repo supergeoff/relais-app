@@ -42,7 +42,10 @@ class App : Application() {
             phoneName = Build.MODEL,
         )
     }
+
+    val micTrial by lazy { MicTrial(engine, { PhoneMic.open(this) }, SystemClock::elapsedRealtime) }
 }
 
 val Context.settings get() = (applicationContext as App).settings
 val Context.engine get() = (applicationContext as App).engine
+val Context.micTrial get() = (applicationContext as App).micTrial

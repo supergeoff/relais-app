@@ -46,7 +46,7 @@ import relay.webui.FakeWebUi
 private const val SESSION = "0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90"
 private const val PATIENCE = 15_000L
 
-private class Store : SessionStore {
+internal class Store : SessionStore {
     @Volatile var value: Stored? = null
     @Volatile var broken = false
     override fun load() = value
@@ -59,7 +59,7 @@ private class Store : SessionStore {
     }
 }
 
-private class Quiet : Speaker {
+internal class Quiet : Speaker {
     val played = AtomicInteger()
     val stops = AtomicInteger()
     /** The end of what is played is then never told. */
@@ -76,7 +76,7 @@ private class Quiet : Speaker {
     override val idle = MutableSharedFlow<Unit>(extraBufferCapacity = 64)
 }
 
-private class Recorder : Badge {
+internal class Recorder : Badge {
     val all = CopyOnWriteArrayList<FromPhone>()
     private val arrived = Channel<FromPhone>(Channel.UNLIMITED)
     override fun send(message: FromPhone) {
@@ -92,7 +92,7 @@ private class Recorder : Badge {
 }
 
 /** Open WebUI, its sign-in and its voice calls. */
-private class Server(val web: FakeWebUi) : Dispatcher() {
+internal class Server(val web: FakeWebUi) : Dispatcher() {
     val revoked = CopyOnWriteArrayList<String>()
     val models = CopyOnWriteArrayList<String>()
     val sockets = CopyOnWriteArrayList<FakeSocket>()
