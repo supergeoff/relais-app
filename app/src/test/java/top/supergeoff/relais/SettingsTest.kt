@@ -110,6 +110,12 @@ class SettingsTest {
     }
 
     @Test
+    fun aMaskedAddressStoredEarlierIsReadAsHidden() {
+        settings.device = Chosen("XX:XX:XX:XX:EE:FF", "Earphones")
+        assertEquals(Chosen("", "Earphones"), settings.device)
+    }
+
+    @Test
     fun nullRemovesAValue() {
         settings.device = Chosen("address", "Earphones")
         settings.battery = 50

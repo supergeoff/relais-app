@@ -68,8 +68,6 @@ sealed interface Account {
 /** What the user is to be told, even with the app closed. */
 sealed interface Notice {
     data class Approve(val url: String) : Notice
-
-    data object SignIn : Notice
 }
 
 /** The account has no model that a call can use. */
@@ -277,11 +275,16 @@ class Engine(
         if (of != synchronized(lock) { generation } || base !is Account.In) return
         base = Account.Expired
         publish()
-        notices.tryEmit(Notice.SignIn)
     }
 
     /** Opens a sign-in: [account] is [Account.Waiting] until it is approved, cancelled or refused. */
-    fun signIn(address: String) = post {
+    fun signIn(address: String) {
+        // At once: the screen must not take the error of the last attempt for that of this one.
+        failure.value = null
+        post { start(address) }
+    }
+
+    private fun start(address: String) {
         stopSigningIn()
         publish()
         failure.value = null
@@ -325,9 +328,11 @@ class Engine(
         if (synchronized(lock) { generation } != saved) return
         // The models of one server mean nothing on another.
         val before = previous?.server ?: settings.server
-        if (before != null && before != new.server) settings.model = null
+        val moved = before != null && before != new.server
+        if (moved) settings.model = null
         settings.server = new.server
-        settings.account = ""
+        // The name of before stays until the server tells the new one, which is compared with it.
+        if (moved || settings.account == null) settings.account = ""
         base = Account.In("", new.server)
         build()
         val host = current
@@ -346,6 +351,8 @@ class Engine(
             val name = of.session.accountName()
             // An account that expired stays so until the next sign-in.
             if (of !== current || base !is Account.In) return
+            // A model chosen with another account may not exist for this one.
+            if (!settings.account.isNullOrEmpty() && settings.account != name) settings.model = null
             settings.account = name
             base = Account.In(name, of.session.server())
             if (waiting == null) publish()
@@ -388,6 +395,7 @@ class Engine(
             session
         }
         settings.account = null
+        settings.model = null
         base = Account.None
         publish()
         build()

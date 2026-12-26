@@ -91,8 +91,10 @@ class MicTrialTest {
     /** What the trial asked to run later, which each test runs when it chooses. */
     private val delayed = CopyOnWriteArrayList<Pair<Long, () -> Unit>>()
 
+    private val failures = CopyOnWriteArrayList<String>()
+
     private fun trial(engine: Engine) =
-        MicTrial(engine, ::open, now::get) { ms, action -> delayed += ms to action }
+        MicTrial(engine, ::open, now::get, { failures += it }) { ms, action -> delayed += ms to action }
 
     private fun elapse() = delayed.forEach { it.second() }
 
@@ -199,6 +201,41 @@ class MicTrialTest {
             trial.close()
             fake.sockets.clear()
         }
+    }
+
+    @Test
+    fun anApprovalIsNotAwaitedForEver() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        badge.send(FromPhone.Approval(1u))
+        badge.send(FromPhone.Approval(1u))
+        assertEquals(10 * 60_000L, delayed.single().first)
+        assertEquals(TrialState.Waiting, trial.state.value)
+        elapse()
+        assertEquals(TrialState.Failed("La réponse est dans Open WebUI."), trial.state.value)
+        assertEquals(listOf("La réponse est dans Open WebUI."), failures)
+    }
+
+    @Test
+    fun anApprovalAnsweredInTimeStaysAnswered() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        badge.send(FromPhone.Approval(1u))
+        badge.send(FromPhone.Answer(1u, "Because.", false))
+        elapse()
+        assertTrue(trial.state.value is TrialState.Done)
+        assertTrue(failures.isEmpty())
+    }
+
+    @Test
+    fun aFailedTrialIsKeptAsTheLastError() = runBlocking<Unit> {
+        val trial = trial(engine())
+        trial.thinking().send(FromPhone.Failed(1u, Failure.VoiceUnavailable))
+        assertEquals(listOf("Service vocal indisponible"), failures)
+        noMic = true
+        trial.start()
+        trial.reach<TrialState.Failed>()
+        assertEquals("Le micro ne s'ouvre pas.", failures.last())
     }
 
     @Test

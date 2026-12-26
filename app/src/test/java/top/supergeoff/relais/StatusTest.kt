@@ -93,6 +93,13 @@ class StatusTest {
     }
 
     @Test
+    fun theNotificationSaysThatATrialIsUnderWay() {
+        for (status in listOf(LinkStatus.NO_BADGE, LinkStatus.WAITING, LinkStatus.OFF, LinkStatus.REPAIR)) {
+            assertEquals("Essai d'appel en cours", noticeText(status, account, trying = true))
+        }
+    }
+
+    @Test
     fun aMismatchKeepsTheServiceButIsShownInPlaceOfWaiting() {
         settings.badge = "badge address"
         settings.badgeVersion = 0

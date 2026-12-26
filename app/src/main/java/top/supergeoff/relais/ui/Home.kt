@@ -1,5 +1,6 @@
 package top.supergeoff.relais.ui
 
+import android.Manifest
 import java.net.URI
 import java.time.Instant
 import java.time.ZoneId
@@ -121,6 +122,20 @@ fun refusedForGood(
     !granted[it] && asked[it] in among && asked[it] in silentBefore && !asksAgain(asked[it])
 }
 
+/** Between the tap on « Se connecter » and the browser, or what went wrong. */
+fun connecting(wanted: Boolean, account: Account, error: String?) =
+    wanted && (account == Account.None || account == Account.Expired) && error == null
+
+/**
+ * What to ask for before a trial of a call. The notifications, which a phone without a badge was never
+ * asked for, are only asked once: the trial does without them.
+ */
+fun trialPermissions(microphone: Boolean, notifications: Boolean, notificationsAsked: Boolean, sdk: Int) =
+    listOfNotNull(
+        Manifest.permission.RECORD_AUDIO.takeUnless { microphone },
+        Manifest.permission.POST_NOTIFICATIONS.takeIf { sdk >= 33 && !notifications && !notificationsAsked },
+    )
+
 /** The lines of the home page that open another one. */
 fun homeLines(step: Step, hasBadge: Boolean): List<Page> = when (step) {
     Step.READY -> listOf(Page.BADGE, Page.ACCOUNT, Page.CONVERSATION, Page.DIAGNOSTIC, Page.HELP)
@@ -215,7 +230,8 @@ private fun conversationLine(settings: Settings): String {
 }
 
 fun lastErrorText(error: Pair<Long, String>?, now: Long): String {
-    val (time, text) = error ?: return "Aucune"
+    val (time, said) = error ?: return "Aucune"
+    val text = said.removeSuffix(".")
     val day = if (sameDay(time, now)) "aujourd'hui " else ""
     return "$text, $day${moment(time, now)}"
 }

@@ -284,7 +284,7 @@ class EngineTest {
     }
 
     @Test
-    fun anExpiredSessionTellsTheBadgeAndNotifies() = runBlocking<Unit> {
+    fun anExpiredSessionTellsTheBadge() = runBlocking<Unit> {
         signedIn(expiresAt = 0)
         fake.refreshStatus = 401
         val engine = engine()
@@ -296,14 +296,14 @@ class EngineTest {
             assertEquals(FromPhone.Failed(turn.toUInt(), Failure.SessionExpired), failed)
         }
         engine.await { it == Account.Expired }
-        assertEquals(listOf<Notice>(Notice.SignIn), notices)
-        // A restart still knows that the account is to be reconnected, without saying it again.
+        // A restart still knows that the account is to be reconnected.
         assertEquals(Account.Expired, engine().account.value)
     }
 
     @Test
     fun signingOutDoesNotNotify() = runBlocking<Unit> {
         signedIn()
+        settings.model = "m"
         val engine = engine()
         val badge = Recorder()
         val link = engine.take(badge, "s1")
@@ -316,6 +316,7 @@ class EngineTest {
         assertEquals(listOf("old-session"), fake.revoked)
         assertNull(store.value)
         assertNull(settings.account)
+        assertNull(settings.model)
         assertEquals(address, settings.server)
         assertTrue(notices.isEmpty())
     }
@@ -532,6 +533,17 @@ class EngineTest {
     }
 
     @Test
+    fun anotherAccountOfTheSameServerForgetsTheChosenModel() = runBlocking<Unit> {
+        signedIn()
+        settings.account = "Bob"
+        settings.model = "n"
+        val engine = engine()
+        engine.signInNow()
+        assertEquals("Ann", settings.account)
+        assertNull(settings.model)
+    }
+
+    @Test
     fun aReplayDoesNotOutliveTheAccount() = runBlocking<Unit> {
         signedIn()
         discreet = true
@@ -548,21 +560,6 @@ class EngineTest {
         discreet = false
         engine.signOut()
         until { speaker.stops.get() > before }
-    }
-
-    @Test
-    fun anExpiryIsToldAgainAfterANewSignIn() = runBlocking<Unit> {
-        signedIn(expiresAt = 0)
-        fake.refreshStatus = 401
-        val engine = engine()
-        engine.take(Recorder(), "s1")
-        engine.await { it == Account.Expired }
-        engine.signInNow()
-        store.value = store.value!!.copy(expiresAt = 0)
-        engine.refresh()
-        engine.await { it == Account.Expired }
-        until { notices.size == 2 }
-        assertEquals(listOf<Notice>(Notice.SignIn, Notice.SignIn), notices)
     }
 
     @Test

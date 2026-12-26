@@ -3,11 +3,7 @@ package top.supergeoff.relais.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.StateListDrawable
@@ -18,7 +14,6 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.TextUtils
-import android.text.style.ReplacementSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -98,49 +93,20 @@ class Ui(private val context: Context) {
         PRIMARY(R.color.primary, R.color.primary_pressed, R.color.primary_foreground),
         SECONDARY(R.color.secondary, R.color.secondary_pressed, R.color.foreground),
         DANGER(R.color.destructive_surface, R.color.destructive_pressed, R.color.destructive),
-        GHOST(android.R.color.transparent, R.color.secondary_pressed, R.color.muted_foreground),
     }
 
-    /** 44 dp high, or 36 when [compact]; the inset keeps a touch target of 48 dp. */
-    fun button(label: String, kind: Kind = Kind.SECONDARY, compact: Boolean = true, icon: Int? = null, action: () -> Unit) =
+    /** 36 dp high; the inset keeps a touch target of 48 dp. */
+    fun button(label: String, kind: Kind = Kind.SECONDARY, action: () -> Unit) =
         Button(context, null, 0, 0).apply {
             text = label
-            style(if (compact) 13 else 15, 600, kind.text, 1.1f)
+            style(13, 600, kind.text, 1.1f)
             gravity = Gravity.CENTER
             isFocusable = true
             minHeight = dp(48)
-            val inset = dp(if (compact) 6 else 2)
-            background = InsetDrawable(states(kind.fill, kind.pressed, 10), 0, inset, 0, inset)
-            setPadding(dp(if (compact) 14 else 18), 0, dp(if (compact) 14 else 18), 0)
-            icon?.let { iconBefore(context.getDrawable(it)!!, 18, kind.text) }
+            background = InsetDrawable(states(kind.fill, kind.pressed, 10), 0, dp(6), 0, dp(6))
+            setPadding(dp(14), 0, dp(14), 0)
             setOnClickListener { action() }
         }
-
-    /** Draws the icon in the text itself, so that a wide button keeps both centered together. */
-    private fun Button.iconBefore(drawable: Drawable, size: Int, tint: Int) {
-        drawable.mutate().setTint(color(tint))
-        drawable.setBounds(0, 0, dp(size), dp(size))
-        val label = SpannableString("\u00A0$text")
-        label.setSpan(IconSpan(drawable, dp(8)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        contentDescription = text
-        text = label
-    }
-
-    /** Centered on the capitals. An ImageSpan would make the line taller and push the text down. */
-    private class IconSpan(private val icon: Drawable, private val gap: Int) : ReplacementSpan() {
-        override fun getSize(paint: Paint, text: CharSequence, start: Int, end: Int, fm: Paint.FontMetricsInt?) =
-            icon.bounds.width() + gap
-
-        override fun draw(
-            canvas: Canvas, text: CharSequence, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint,
-        ) {
-            val capitals = Rect().also { paint.getTextBounds("E", 0, 1, it) }
-            canvas.save()
-            canvas.translate(x, y - (capitals.height() + icon.bounds.height()) / 2f)
-            icon.draw(canvas)
-            canvas.restore()
-        }
-    }
 
     fun switch(label: String, on: Boolean, flip: (Boolean) -> Unit) = Switch(context).apply {
         isChecked = on

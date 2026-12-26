@@ -20,6 +20,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -45,12 +46,14 @@ import top.supergeoff.relais.ui.Ui
 import top.supergeoff.relais.ui.associating
 import top.supergeoff.relais.ui.badgeDetail
 import top.supergeoff.relais.ui.badgeNotice
+import top.supergeoff.relais.ui.connecting
 import top.supergeoff.relais.ui.home
 import top.supergeoff.relais.ui.lastErrorText
 import top.supergeoff.relais.ui.newMessages
 import top.supergeoff.relais.ui.refusedForGood
 import top.supergeoff.relais.ui.signInMessage
 import top.supergeoff.relais.ui.silentBefore
+import top.supergeoff.relais.ui.trialPermissions
 
 private const val ASK_TO_ASSOCIATE = 1
 private const val ASK_BLUETOOTH = 2
@@ -75,8 +78,6 @@ class MainActivity : Activity(), Actions {
     private var health = Health(bluetooth = false, notifications = true, battery = true)
     private var address: String? = null
 
-    /** The user asked to sign in: the page of the server is opened as soon as its address is known. */
-    private var wantsBrowser = false
     private var resumed = false
     private var refused: String? = null
     private var noBrowser = false
@@ -103,7 +104,6 @@ class MainActivity : Activity(), Actions {
         super.onCreate(savedInstanceState)
         navigator = Navigator(savedInstanceState)
         address = savedInstanceState?.getString("address")
-        wantsBrowser = savedInstanceState?.getBoolean("wantsBrowser") == true
         silent = savedInstanceState?.getStringArray("silent")?.toSet().orEmpty()
         ui = Ui(this)
         pages = Pages(ui, this, this)
@@ -146,7 +146,6 @@ class MainActivity : Activity(), Actions {
         super.onSaveInstanceState(outState)
         navigator.save(outState)
         outState.putString("address", address)
-        outState.putBoolean("wantsBrowser", wantsBrowser)
         outState.putStringArray("silent", silent.toTypedArray())
     }
 
@@ -253,6 +252,7 @@ class MainActivity : Activity(), Actions {
             status = status,
             problem = refused ?: RelayService.problem.value,
             signInError = signInMessage(account, engine.signInError.value, noBrowser),
+            connecting = connecting(wantsBrowser, account, engine.signInError.value),
             pairingNotice = badgeNotice(status, settings),
             version = version,
             health = health,
@@ -302,6 +302,9 @@ class MainActivity : Activity(), Actions {
             followBack()
         }
         showLevel()
+        // The screen stays on while the phrase is said.
+        if (micTrial.state.value is TrialState.Talking) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         openBrowser()
     }
 
@@ -393,12 +396,15 @@ class MainActivity : Activity(), Actions {
         noBrowser = false
         wantsBrowser = true
         engine.signIn((address ?: settings.server.orEmpty()).trim())
+        // The button says at once that it is working.
+        show()
     }
 
     override fun cancelSignIn() {
         wantsBrowser = false
         noBrowser = false
         engine.cancelSignIn()
+        show()
     }
 
     private fun openBrowser() {
@@ -421,6 +427,7 @@ class MainActivity : Activity(), Actions {
 
     override fun signOut() {
         address = null
+        wantsBrowser = false
         engine.signOut()
         open(Page.HOME)
     }
@@ -561,10 +568,13 @@ class MainActivity : Activity(), Actions {
     }
 
     override fun startTrial() {
-        if (!granted(Manifest.permission.RECORD_AUDIO)) {
-            ask(ASK_MICROPHONE, Manifest.permission.RECORD_AUDIO)
-            return
-        }
+        val wanted = trialPermissions(
+            granted(Manifest.permission.RECORD_AUDIO),
+            granted(Manifest.permission.POST_NOTIFICATIONS),
+            settings.asked(Manifest.permission.POST_NOTIFICATIONS),
+            Build.VERSION.SDK_INT,
+        )
+        if (wanted.isNotEmpty()) return ask(ASK_MICROPHONE, *wanted.toTypedArray())
         micTrial.start()
         show()
     }
@@ -585,6 +595,12 @@ class MainActivity : Activity(), Actions {
     }
 
     companion object {
+        /**
+         * The user asked to sign in: the page of the server is opened as soon as its address is known. Kept
+         * through a rotation, and forgotten with the process, as the sign-in itself.
+         */
+        private var wantsBrowser = false
+
         /** Two actions, so that Android does not take one pending intent of a notification for the other. */
         const val ACTION_HOME = "top.supergeoff.relais.HOME"
         const val ACTION_ACCOUNT = "top.supergeoff.relais.ACCOUNT"

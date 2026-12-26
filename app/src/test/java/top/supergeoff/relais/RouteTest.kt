@@ -60,6 +60,18 @@ class RouteTest {
         assertEquals(Route.Silent, route(Mode.LOUD, chosen(buds), listOf(phone, buds.copy(address = "ZZ"))))
     }
 
+    @Test
+    fun anAddressThatAndroidMasksCountsAsHidden() {
+        val masked = "XX:XX:XX:XX:EE:FF"
+        assertEquals("", shownAddress(masked))
+        assertEquals("AA:BB:CC:DD:EE:FF", shownAddress("AA:BB:CC:DD:EE:FF"))
+        // Chosen with the permission, listed without it.
+        val listed = buds.copy(address = shownAddress(masked))
+        assertEquals(media(listed), route(Mode.LOUD, chosen(buds), listOf(phone, listed)))
+        // And the other way round.
+        assertEquals(media(buds), route(Mode.LOUD, Chosen(shownAddress(masked), buds.name), listOf(phone, buds)))
+    }
+
     private fun device(id: Int, type: Int, address: String = "", watch: Boolean = false, name: String = "d$id") =
         Device(id, type, address, name, watch = watch)
 

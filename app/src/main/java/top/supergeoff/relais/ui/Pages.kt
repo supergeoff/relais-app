@@ -26,6 +26,7 @@ data class Shown(
     val status: LinkStatus,
     val problem: String?,
     val signInError: String?,
+    val connecting: Boolean,
     val pairingNotice: NoticeText?,
     val version: String?,
     val health: Health,
@@ -125,7 +126,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
     }
 
     private fun button(label: String, kind: Ui.Kind = Ui.Kind.SECONDARY, action: () -> Unit) =
-        ui.button(label, kind, compact = true, action = action)
+        ui.button(label, kind, action)
 
     private fun notice(text: NoticeText): View {
         said += text.text
@@ -243,11 +244,16 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             "Adresse d'Open WebUI", typedAddress, "https://chat.exemple.fr", actions::typed, actions::signIn,
         )
         address = field
-        val connect = button(if (shown.server == null) "Se connecter" else "Se reconnecter", Ui.Kind.PRIMARY) {
-            actions.signIn()
+        val idle = if (shown.server == null) "Se connecter" else "Se reconnecter"
+        val connect = button(if (shown.connecting) "Connexion…" else idle, Ui.Kind.PRIMARY) { actions.signIn() }
+        var cancel: View? = null
+        if (shown.connecting) {
+            connect.isEnabled = false
+            connect.alpha = 0.4f
+            cancel = button("Annuler") { actions.cancelSignIn() }
         }
         val error = shown.signInError?.let { notice(NoticeText(it, Tone.DANGER)) }
-        return ui.section(title, block(*listOfNotNull(label, field, connect, error).toTypedArray()))
+        return ui.section(title, block(*listOfNotNull(label, field, connect, cancel, error).toTypedArray()))
     }
 
     /** [above] is the message over the line, which may already have the button. */

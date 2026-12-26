@@ -124,7 +124,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
     private fun scan() = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { info ->
         Device(
-            info.id, info.type, info.address, info.label(),
+            info.id, info.type, shownAddress(info.address), info.label(),
             watch = classOf(info) == BluetoothClass.Device.WEARABLE_WRIST_WATCH,
         )
     }

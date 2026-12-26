@@ -19,7 +19,7 @@ class Settings(private val prefs: SharedPreferences) {
 
     var device: Chosen?
         get() {
-            val address = prefs.getString("deviceAddress", null) ?: return null
+            val address = shownAddress(prefs.getString("deviceAddress", null) ?: return null)
             return Chosen(address, prefs.getString("deviceName", null) ?: return null)
         }
         set(v) = prefs.edit().putString("deviceAddress", v?.address).putString("deviceName", v?.name).apply()

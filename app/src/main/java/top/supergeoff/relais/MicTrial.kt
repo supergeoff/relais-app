@@ -20,6 +20,9 @@ private const val LONGEST_PHRASE_MS = 60_000L
 /** How long the voice of an answer may take to start once its text is there. */
 private const val VOICE_WAIT_MS = 3_000L
 
+/** After that, the phone has changed conversation: the answer of an approval does not come here any more. */
+private const val APPROVAL_WAIT_MS = 10 * 60_000L
+
 private fun afterDelay(ms: Long, action: () -> Unit) {
     thread(name = "relais-voice-wait", isDaemon = true) {
         Thread.sleep(ms)
@@ -72,6 +75,8 @@ class MicTrial(
     private val engine: Engine,
     private val mic: () -> Mic?,
     private val ticks: () -> Long,
+    /** Told why a trial failed, with the words of the page. */
+    private val failed: (String) -> Unit = {},
     private val later: (Long, () -> Unit) -> Unit = ::afterDelay,
 ) {
     private val current = MutableStateFlow<TrialState>(TrialState.Idle)
@@ -124,7 +129,7 @@ class MicTrial(
         val next = Run()
         val link = engine.borrow(next, UUID.randomUUID().toString())
         if (link == null) {
-            current.value = TrialState.Failed("Le badge est relié. Attends qu'il se rendorme.")
+            fail("Le badge est relié. Attends qu'il se rendorme.")
             return
         }
         next.link = link
@@ -169,6 +174,23 @@ class MicTrial(
         engine.leave(of.link)
     }
 
+    private fun fail(text: String) {
+        current.value = TrialState.Failed(text)
+        failed(text)
+    }
+
+    private fun awaitApproval(of: Run) {
+        current.value = TrialState.Waiting
+        later(APPROVAL_WAIT_MS) {
+            synchronized(this) {
+                if (run === of && current.value == TrialState.Waiting) {
+                    drop()
+                    fail("La réponse est dans Open WebUI.")
+                }
+            }
+        }
+    }
+
     /** No voice of the trial is to be waited for any more. */
     private fun quiet() {
         awaited = null
@@ -195,9 +217,7 @@ class MicTrial(
             synchronized(this) {
                 if (run === of && busy) {
                     drop()
-                    current.value = TrialState.Failed(
-                        if (denied) "Autorise le micro pour essayer un appel." else "Le micro ne s'ouvre pas.",
-                    )
+                    fail(if (denied) "Autorise le micro pour essayer un appel." else "Le micro ne s'ouvre pas.")
                 }
             }
             return
@@ -230,7 +250,7 @@ class MicTrial(
                 end()
             } else {
                 drop()
-                current.value = TrialState.Failed("Le micro s'est arrêté.")
+                fail("Le micro s'est arrêté.")
             }
         }
     }
@@ -262,7 +282,7 @@ class MicTrial(
                     speaking.value = message.on
                 }
             }
-            is FromPhone.Approval -> if (answering && message.turn == TURN) current.value = TrialState.Waiting
+            is FromPhone.Approval -> if (current.value == TrialState.Thinking && message.turn == TURN) awaitApproval(of)
             is FromPhone.Answer -> if (answering && message.turn == TURN) {
                 val answerMs = (of.soundAt ?: ticks()) - of.sentAt
                 // Before the state: whoever sees the answer sees that its voice is awaited.
@@ -273,7 +293,7 @@ class MicTrial(
                 quiet()
                 if (busy) {
                     of.end = of.end ?: {}
-                    current.value = TrialState.Failed(words(message.failure))
+                    fail(words(message.failure))
                 }
             }
             else -> Unit
@@ -285,6 +305,6 @@ class MicTrial(
         run = null
         of.end = {}
         quiet()
-        if (busy) current.value = TrialState.Failed("Le badge a pris la main.")
+        if (busy) fail("Le badge a pris la main.")
     }
 }

@@ -50,7 +50,12 @@ class App : Application() {
     }
 
     val micTrial by lazy {
-        MicTrial(engine, { PhoneMic.open(this) }, SystemClock::elapsedRealtime).also { trial ->
+        MicTrial(
+            engine,
+            { PhoneMic.open(this) },
+            SystemClock::elapsedRealtime,
+            { settings.lastError = System.currentTimeMillis() to it },
+        ).also { trial ->
             val main = Handler(Looper.getMainLooper())
             // The level of the microphone changes all the time: only a change of step matters.
             watching.launch {
@@ -68,7 +73,11 @@ class App : Application() {
         val notices = Notices(this)
         // Subscribed before any badge or trial: an approval is told only once.
         watching.launch(start = CoroutineStart.UNDISPATCHED) {
-            engine.events.collect { if (it is Notice.Approve) notices.approve(it.url) }
+            engine.events.collect {
+                when (it) {
+                    is Notice.Approve -> notices.approve(it.url)
+                }
+            }
         }
         // The state of the account, unlike an event, is still there after a restart of the app.
         watching.launch {

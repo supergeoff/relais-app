@@ -25,6 +25,9 @@ data class Device(
     val watch: Boolean,
 )
 
+/** Android hides an address as `XX:XX:XX:XX:EE:FF` without the permission: the name then decides. */
+fun shownAddress(address: String) = if (address.startsWith("XX:")) "" else address
+
 fun isBluetooth(type: Int) = type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
     type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
     type == AudioDeviceInfo.TYPE_BLE_SPEAKER || type == AudioDeviceInfo.TYPE_HEARING_AID

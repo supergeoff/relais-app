@@ -16,6 +16,7 @@ import top.supergeoff.relais.ui.Step
 import top.supergeoff.relais.ui.Tone
 import top.supergeoff.relais.ui.badgeDetail
 import top.supergeoff.relais.ui.badgeNotice
+import top.supergeoff.relais.ui.connecting
 import top.supergeoff.relais.ui.deviceChoices
 import top.supergeoff.relais.ui.home
 import top.supergeoff.relais.ui.homeLines
@@ -27,6 +28,7 @@ import top.supergeoff.relais.ui.signInMessage
 import top.supergeoff.relais.ui.silentBefore
 import top.supergeoff.relais.ui.spokenState
 import top.supergeoff.relais.ui.stacked
+import top.supergeoff.relais.ui.trialPermissions
 
 /** One test per situation of the mockup's home page. */
 class HomeTest {
@@ -322,5 +324,36 @@ class HomeTest {
         assertFalse(stacked(1f))
         assertTrue(stacked(1.3f))
     }
-}
 
+    @Test
+    fun aSignInShowsThatItWorksUntilTheBrowserOrAnError() {
+        assertTrue(connecting(wanted = true, Account.None, null))
+        assertTrue(connecting(wanted = true, Account.Expired, null))
+        assertFalse(connecting(wanted = false, Account.None, null))
+        assertFalse(connecting(wanted = true, Account.Waiting("u"), null))
+        assertFalse(connecting(wanted = true, account, null))
+        assertFalse(connecting(wanted = true, Account.None, "refused"))
+    }
+
+    @Test
+    fun theFirstTrialAlsoAsksForTheNotifications() {
+        val microphone = "android.permission.RECORD_AUDIO"
+        val notifications = "android.permission.POST_NOTIFICATIONS"
+        fun asked(mic: Boolean, notified: Boolean, before: Boolean, sdk: Int = 34) =
+            trialPermissions(mic, notified, before, sdk)
+        assertEquals(listOf(microphone, notifications), asked(mic = false, notified = false, before = false))
+        assertEquals(listOf(notifications), asked(mic = true, notified = false, before = false))
+        // Refused once, the notifications are not asked again, and never stop the trial.
+        assertEquals(emptyList<String>(), asked(mic = true, notified = false, before = true))
+        assertEquals(listOf(microphone), asked(mic = false, notified = false, before = true))
+        assertEquals(listOf(microphone), asked(mic = false, notified = false, before = false, sdk = 32))
+    }
+
+    @Test
+    fun theLastErrorHasOneFullStopAtMost() {
+        assertEquals(
+            "Le micro ne s'ouvre pas, aujourd'hui à 08:12",
+            lastErrorText(at(26, 8, 12) to "Le micro ne s'ouvre pas.", now),
+        )
+    }
+}
