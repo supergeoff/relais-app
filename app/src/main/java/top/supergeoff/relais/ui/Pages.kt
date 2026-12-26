@@ -1,5 +1,6 @@
 package top.supergeoff.relais.ui
 
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -11,7 +12,9 @@ import top.supergeoff.relais.Account
 import top.supergeoff.relais.Chosen
 import top.supergeoff.relais.LinkStatus
 import top.supergeoff.relais.LinkTest
-import top.supergeoff.relais.Mode
+import top.supergeoff.relais.Answer
+import top.supergeoff.relais.Beep
+import top.supergeoff.relais.usesPhone
 import top.supergeoff.relais.Output
 import top.supergeoff.relais.R
 import top.supergeoff.relais.Settings
@@ -37,8 +40,8 @@ data class Shown(
     val linkOn: Boolean,
     val linkDetail: String,
     val battery: Int?,
-    val beep: Boolean,
-    val mode: Mode,
+    val beep: Beep,
+    val answer: Answer,
     val model: String?,
     val device: Chosen?,
     val idleSeconds: Int,
@@ -65,10 +68,10 @@ interface Actions {
     fun forget()
     fun keepLink(on: Boolean)
     fun model(model: String?)
-    fun mode(mode: Mode)
+    fun answer(answer: Answer)
     fun device(device: Chosen?)
     fun idle(seconds: Int)
-    fun beep(on: Boolean)
+    fun beep(beep: Beep)
     fun fix(fix: Fix)
     fun startTrial()
     fun sendTrial()
@@ -308,14 +311,19 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         val rows = mutableListOf<View>()
         rows += nav("Modèle", shown.model ?: ACCOUNT_MODEL) { actions.sheet(Sheet.MODEL) }
         rows += choices(
-            "Son de la réponse",
-            if (shown.mode == Mode.LOUD) "À voix haute, sur l'appareil choisi"
-            else "Dans tes écouteurs, sinon écrite sur le badge",
-            listOf("Discret", "Haut-parleur"),
-            shown.mode.ordinal,
-        ) { actions.mode(Mode.entries[it]) }
-        if (shown.mode == Mode.LOUD) {
-            rows += nav("Appareil", shown.device?.name ?: PHONE) { actions.sheet(Sheet.DEVICE) }
+            "Bip",
+            "Court signal sonore à l'ouverture du micro",
+            listOf("Aucun", "Badge", PHONE),
+            shown.beep.ordinal,
+        ) { actions.beep(Beep.entries[it]) }
+        rows += choices(
+            "Réponse",
+            "Où la réponse est lue à voix haute",
+            listOf("Silence", "Badge", PHONE),
+            shown.answer.ordinal,
+        ) { actions.answer(Answer.entries[it]) }
+        if (usesPhone(shown.answer, shown.beep)) {
+            rows += device(shown)
         }
         rows += choices(
             "Fermer l'appel après",
@@ -323,8 +331,18 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             Settings.IDLE_CHOICES.map { "$it s" },
             Settings.IDLE_CHOICES.indexOf(shown.idleSeconds),
         ) { actions.idle(Settings.IDLE_CHOICES[it]) }
-        rows += line("Bip du badge", "Quand tu peux parler", ui.switch("Bip du badge", shown.beep, actions::beep))
         return ui.section("", *rows.toTypedArray())
+    }
+
+    /** As [nav], with the help of the setting under its name and the device at the right. */
+    private fun device(shown: Shown): View {
+        val value = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ui.text(shown.device?.name ?: PHONE, 14, 500, R.color.muted_foreground))
+            addView(ui.icon(R.drawable.ic_chevron, 18, R.color.muted_foreground))
+        }
+        val help = "Haut-parleur du téléphone ou écouteurs"
+        return ui.Row("Appareil", help, value) { actions.sheet(Sheet.DEVICE) }.view
     }
 
     private fun choices(

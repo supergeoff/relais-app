@@ -264,7 +264,7 @@ class MainActivity : Activity(), Actions {
             linkDetail = badgeDetail(settings, status, now),
             battery = settings.battery,
             beep = settings.beep,
-            mode = settings.mode,
+            answer = settings.answer,
             model = settings.model,
             device = settings.device,
             idleSeconds = settings.idleSeconds,
@@ -502,8 +502,8 @@ class MainActivity : Activity(), Actions {
         sheet(null)
     }
 
-    override fun mode(mode: Mode) {
-        settings.mode = mode
+    override fun answer(answer: Answer) {
+        settings.answer = answer
         sound.changed()
         show()
     }
@@ -519,8 +519,8 @@ class MainActivity : Activity(), Actions {
         show()
     }
 
-    override fun beep(on: Boolean) {
-        settings.beep = on
+    override fun beep(beep: Beep) {
+        settings.beep = beep
         RelayService.refresh(this)
         show()
     }

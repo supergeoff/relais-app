@@ -6,7 +6,7 @@ RELAIS est l'application Android d'un badge vocal. Le badge capte la voix, l'env
 
 - Elle se connecte à un compte Open WebUI par le navigateur, avec la méthode de connexion du serveur.
 - Elle s'associe au badge par un code à six chiffres et se reconnecte à chacun de ses réveils, même téléphone verrouillé.
-- Elle envoie la question au serveur, puis dit la réponse sur le téléphone ou les écouteurs. En mode discret, la réponse s'affiche seulement sur le badge, sauf si des écouteurs sont connectés.
+- Elle envoie la question au serveur, puis dit la réponse sur le téléphone ou les écouteurs. Le bip et la réponse se règlent séparément. La réponse s'affiche toujours sur le badge, et en « Silence » elle n'est pas lue à voix haute.
 - Elle retrouve chaque conversation dans l'historique d'Open WebUI, et prévient quand une action attend une validation.
 - Elle permet d'essayer un appel avec le micro du téléphone, sans badge.
 

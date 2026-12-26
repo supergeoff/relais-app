@@ -98,7 +98,7 @@ class HomeTest {
         assertNull(home.notice)
         assertEquals("Dernier réveil à 09:12, batterie à 82 %", home.badge)
         assertEquals("Camille, chat.exemple.fr", home.account)
-        assertEquals("Celui de mon compte, son discret", home.conversation)
+        assertEquals("Celui de mon compte, réponse écrite", home.conversation)
     }
 
     @Test
@@ -207,10 +207,13 @@ class HomeTest {
         settings.lastWake = null
         assertEquals("Pas encore réveillé", home().badge)
         settings.model = "Modèle rapide"
-        settings.mode = Mode.LOUD
-        assertEquals("Modèle rapide, son sur le téléphone", home().conversation)
+        assertEquals("Modèle rapide, réponse écrite", home().conversation)
+        settings.answer = Answer.BADGE
+        assertEquals("Modèle rapide, réponse sur le badge", home().conversation)
+        settings.answer = Answer.PHONE
+        assertEquals("Modèle rapide, réponse sur le téléphone", home().conversation)
         settings.device = Chosen("address", "Écouteurs")
-        assertEquals("Modèle rapide, son sur Écouteurs", home().conversation)
+        assertEquals("Modèle rapide, réponse sur Écouteurs", home().conversation)
         assertEquals("chat.exemple.fr", home(Account.In("", "https://chat.exemple.fr/")).account)
     }
 

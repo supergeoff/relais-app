@@ -2,7 +2,11 @@ package top.supergeoff.relais
 
 import android.content.SharedPreferences
 
-enum class Mode { DISCREET, LOUD }
+/** Where the answer is read aloud. [BADGE] behaves as [SILENT] until the badge has its own line (task 5). */
+enum class Answer { SILENT, BADGE, PHONE }
+
+/** Where the beep that opens the microphone comes from. */
+enum class Beep { NONE, BADGE, PHONE }
 
 /** The audio device picked for the answers. Without one, it is the phone. */
 data class Chosen(val address: String, val name: String)
@@ -13,9 +17,14 @@ class Settings(private val prefs: SharedPreferences) {
         get() = prefs.getString("model", null)
         set(v) = put("model", v)
 
-    var mode: Mode
-        get() = Mode.entries.firstOrNull { it.name == prefs.getString("mode", null) } ?: Mode.DISCREET
-        set(v) = put("mode", v.name)
+    /** Until it is chosen, the "mode" of the earlier versions tells: only the loud one was on the phone. */
+    var answer: Answer
+        get() {
+            val stored = prefs.getString("answer", null)
+                ?: return if (prefs.getString("mode", null) == "LOUD") Answer.PHONE else Answer.SILENT
+            return Answer.entries.firstOrNull { it.name == stored } ?: Answer.SILENT
+        }
+        set(v) = put("answer", v.name)
 
     var device: Chosen?
         get() {
@@ -28,9 +37,14 @@ class Settings(private val prefs: SharedPreferences) {
         get() = prefs.getInt("idleSeconds", DEFAULT_IDLE).takeIf { it in IDLE_CHOICES } ?: DEFAULT_IDLE
         set(v) = prefs.edit().putInt("idleSeconds", v).apply()
 
-    var beep: Boolean
-        get() = prefs.getBoolean("beep", true)
-        set(v) = put("beep", v)
+    /** Until it is chosen, the switch "beep" of the earlier versions tells, on by default. */
+    var beep: Beep
+        get() {
+            val stored = prefs.getString("beepOn", null)
+                ?: return if (prefs.getBoolean("beep", true)) Beep.BADGE else Beep.NONE
+            return Beep.entries.firstOrNull { it.name == stored } ?: Beep.BADGE
+        }
+        set(v) = put("beepOn", v.name)
 
     var server: String?
         get() = prefs.getString("server", null)

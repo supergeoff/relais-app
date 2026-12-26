@@ -11,7 +11,7 @@ import relay.isNewer
 import top.supergeoff.relais.Account
 import top.supergeoff.relais.Chosen
 import top.supergeoff.relais.LinkStatus
-import top.supergeoff.relais.Mode
+import top.supergeoff.relais.Answer
 import top.supergeoff.relais.Output
 import top.supergeoff.relais.PAIRING_TEXT
 import top.supergeoff.relais.REPAIR_TEXT
@@ -225,8 +225,12 @@ private fun accountLine(account: Account) = if (account is Account.In) {
 const val ACCOUNT_MODEL = "Celui de mon compte"
 
 private fun conversationLine(settings: Settings): String {
-    val sound = if (settings.mode == Mode.DISCREET) "son discret" else "son sur ${settings.device?.name ?: "le téléphone"}"
-    return "${settings.model ?: ACCOUNT_MODEL}, $sound"
+    val answer = when (settings.answer) {
+        Answer.SILENT -> "réponse écrite"
+        Answer.BADGE -> "réponse sur le badge"
+        Answer.PHONE -> "réponse sur ${settings.device?.name ?: "le téléphone"}"
+    }
+    return "${settings.model ?: ACCOUNT_MODEL}, $answer"
 }
 
 fun lastErrorText(error: Pair<Long, String>?, now: Long): String {

@@ -41,10 +41,16 @@ private val EARPHONE_TYPES = setOf(
     AudioDeviceInfo.TYPE_HEARING_AID,
 )
 
-/** Without a chosen device, a loud answer comes from the phone. */
-fun route(mode: Mode, chosen: Chosen?, outputs: List<Output>): Route {
+/** Whether a sound is made on the phone, which then needs a device. */
+fun usesPhone(answer: Answer, beep: Beep) = answer == Answer.PHONE || beep == Beep.PHONE
+
+/** The route of the answer. Only the one said on the phone has any. */
+fun route(answer: Answer, chosen: Chosen?, outputs: List<Output>): Route =
+    if (answer == Answer.PHONE) deviceRoute(chosen, outputs) else Route.Silent
+
+/** The device picked, or the phone without one. Silent when the picked one is absent. */
+fun deviceRoute(chosen: Chosen?, outputs: List<Output>): Route {
     val output = when {
-        mode == Mode.DISCREET -> outputs.firstOrNull { it.kind == Kind.EARPHONES }
         chosen == null -> outputs.firstOrNull { it.kind == Kind.PHONE }
         // The phone is chosen by having no device: a chosen one never resolves to it, whatever its name.
         else -> outputs.filter { it.kind != Kind.PHONE }.let { others ->

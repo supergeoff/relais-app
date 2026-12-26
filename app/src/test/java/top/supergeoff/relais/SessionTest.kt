@@ -136,12 +136,15 @@ class SessionTest {
 
     @Test
     fun theBeepSettingFollowsHello() = runBlocking<Unit> {
-        settings.beep = false
+        settings.beep = Beep.NONE
         hello()
         until { told("link") }
         assertEquals("""{"type":"hello","version":1}""", messages[0])
         assertEquals("""{"type":"settings","beep":false}""", messages[1])
-        settings.beep = true
+        // The beep of the phone is not the badge's.
+        settings.beep = Beep.PHONE
+        session.settingsChanged()
+        settings.beep = Beep.BADGE
         session.settingsChanged()
         session.settingsChanged()
         until { messages.count { it == """{"type":"settings","beep":true}""" } == 1 }

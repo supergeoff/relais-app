@@ -82,7 +82,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         phone.output(route == Route.Silent)
     }
 
-    /** To be called when the mode or the chosen device was changed. */
+    /** To be called when the answer or the chosen device was changed. */
     fun changed() = refresh()
 
     /** A device not played on during the call is tried again at the next one. */
@@ -110,7 +110,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             found.value = outputs(devices)
             val gone = lost(route, removed, noisy)
             // Warned but still listed: silent until Android has removed it.
-            val next = if (noisy && gone) Route.Silent else route(settings.mode, settings.device, found.value)
+            val next = if (noisy && gone) Route.Silent else route(settings.answer, settings.device, found.value)
             reroute(route, next, gone, { phone?.output(it) }, ::use)
         }
     }

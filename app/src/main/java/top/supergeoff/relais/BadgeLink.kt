@@ -155,7 +155,7 @@ class BadgeSession(
     /** The beep was changed on the phone. */
     @Synchronized
     fun settingsChanged() {
-        if (link != null && settings.beep != toldBeep) tellBeep()
+        if (link != null && badgeBeeps() != toldBeep) tellBeep()
     }
 
     /** Measures the answer of the badge: its hello, or one write when it is already there. */
@@ -208,8 +208,10 @@ class BadgeSession(
         changed(LinkStatus.LINKED)
     }
 
+    private fun badgeBeeps() = settings.beep == Beep.BADGE
+
     private fun tellBeep() {
-        toldBeep = settings.beep
+        toldBeep = badgeBeeps()
         enqueue(FromPhone.Settings(toldBeep))
     }
 

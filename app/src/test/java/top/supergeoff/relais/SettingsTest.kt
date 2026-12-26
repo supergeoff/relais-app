@@ -54,10 +54,10 @@ class SettingsTest {
     @Test
     fun theDefaults() {
         assertNull(settings.model)
-        assertEquals(Mode.DISCREET, settings.mode)
+        assertEquals(Answer.SILENT, settings.answer)
         assertNull(settings.device)
         assertEquals(20, settings.idleSeconds)
-        assertTrue(settings.beep)
+        assertEquals(Beep.BADGE, settings.beep)
         assertTrue(settings.linkOn)
         assertFalse(settings.needsRepair)
         assertNull(settings.server)
@@ -72,10 +72,10 @@ class SettingsTest {
     @Test
     fun whatIsSetIsReadBack() {
         settings.model = "model"
-        settings.mode = Mode.LOUD
+        settings.answer = Answer.PHONE
         settings.device = Chosen("address", "Earphones")
         settings.idleSeconds = 60
-        settings.beep = false
+        settings.beep = Beep.PHONE
         settings.server = "https://webui.example.test"
         settings.account = "Name"
         settings.badge = "badge address"
@@ -87,10 +87,10 @@ class SettingsTest {
 
         val again = Settings(prefs)
         assertEquals("model", again.model)
-        assertEquals(Mode.LOUD, again.mode)
+        assertEquals(Answer.PHONE, again.answer)
         assertEquals(Chosen("address", "Earphones"), again.device)
         assertEquals(60, again.idleSeconds)
-        assertFalse(again.beep)
+        assertEquals(Beep.PHONE, again.beep)
         assertEquals("https://webui.example.test", again.server)
         assertEquals("Name", again.account)
         assertEquals("badge address", again.badge)
@@ -99,6 +99,26 @@ class SettingsTest {
         assertEquals(0, again.battery)
         assertEquals(5L, again.lastWake)
         assertEquals(7L to "Failure", again.lastError)
+    }
+
+    /** The keys of the earlier versions: the mode and the switch of the beep. */
+    @Test
+    fun theOldSettingsAreTakenOver() {
+        prefs.edit().putString("mode", "LOUD").putBoolean("beep", true).apply()
+        assertEquals(Answer.PHONE, settings.answer)
+        assertEquals(Beep.BADGE, settings.beep)
+        prefs.edit().putString("mode", "DISCREET").putBoolean("beep", false).apply()
+        assertEquals(Answer.SILENT, settings.answer)
+        assertEquals(Beep.NONE, settings.beep)
+    }
+
+    @Test
+    fun aNewChoiceWinsOverTheOldSettings() {
+        prefs.edit().putString("mode", "LOUD").putBoolean("beep", false).apply()
+        settings.answer = Answer.SILENT
+        settings.beep = Beep.PHONE
+        assertEquals(Answer.SILENT, Settings(prefs).answer)
+        assertEquals(Beep.PHONE, Settings(prefs).beep)
     }
 
     @Test
@@ -138,7 +158,10 @@ class SettingsTest {
     @Test
     fun unknownValuesFallBackToTheDefaults() {
         prefs.edit().putString("mode", "SHOUTING").putInt("idleSeconds", 7).putInt("battery", 200).apply()
-        assertEquals(Mode.DISCREET, settings.mode)
+        assertEquals(Answer.SILENT, settings.answer)
+        prefs.edit().putString("answer", "SHOUTING").putString("beepOn", "EVERYWHERE").apply()
+        assertEquals(Answer.SILENT, settings.answer)
+        assertEquals(Beep.BADGE, settings.beep)
         assertEquals(20, settings.idleSeconds)
         assertNull(settings.battery)
     }

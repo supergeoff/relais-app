@@ -16,48 +16,51 @@ class RouteTest {
     private fun media(output: Output) = Route.On(output)
 
     @Test
-    fun discreetUsesEarphones() =
-        assertEquals(media(buds), route(Mode.DISCREET, null, listOf(phone, watch, buds)))
+    fun onlyAnAnswerOnThePhoneHasARoute() {
+        // Silent stays silent with earphones; the badge line comes later.
+        listOf(Answer.SILENT, Answer.BADGE).forEach {
+            assertEquals(Route.Silent, route(it, null, listOf(phone, watch, buds)))
+            assertEquals(Route.Silent, route(it, chosen(buds), listOf(phone, buds)))
+        }
+    }
 
     @Test
-    fun discreetIsSilentWithoutEarphones() {
-        assertEquals(Route.Silent, route(Mode.DISCREET, chosen(watch), listOf(phone, watch)))
-        assertEquals(Route.Silent, route(Mode.DISCREET, null, listOf(phone)))
+    fun theDeviceIsNeededAsSoonAsOneSoundIsOnThePhone() {
+        assertTrue(usesPhone(Answer.PHONE, Beep.NONE))
+        assertTrue(usesPhone(Answer.SILENT, Beep.PHONE))
+        assertFalse(usesPhone(Answer.BADGE, Beep.BADGE))
+        assertFalse(usesPhone(Answer.SILENT, Beep.NONE))
     }
 
     @Test
     fun loudWithThePhoneChosenUsesItEvenWithEarphones() {
-        assertEquals(media(phone), route(Mode.LOUD, null, listOf(phone, buds)))
+        assertEquals(media(phone), route(Answer.PHONE, null, listOf(phone, buds)))
     }
 
     @Test
     fun aChosenDeviceIsNeverThePhoneEvenWithItsName() {
         // A wired headset has no address and may carry the name of the phone's model.
         val headset = Output(2, Kind.EARPHONES, "", "Phone")
-        assertEquals(media(headset), route(Mode.LOUD, chosen(headset), listOf(phone, headset)))
-        assertEquals(Route.Silent, route(Mode.LOUD, chosen(headset), listOf(phone)))
+        assertEquals(media(headset), route(Answer.PHONE, chosen(headset), listOf(phone, headset)))
+        assertEquals(Route.Silent, route(Answer.PHONE, chosen(headset), listOf(phone)))
     }
 
     @Test
     fun loudUsesTheChosenDevice() {
-        assertEquals(media(buds), route(Mode.LOUD, chosen(buds), listOf(phone, buds)))
-        assertEquals(media(watch), route(Mode.LOUD, chosen(watch), listOf(phone, buds, watch)))
+        assertEquals(media(buds), route(Answer.PHONE, chosen(buds), listOf(phone, buds)))
+        assertEquals(media(watch), route(Answer.PHONE, chosen(watch), listOf(phone, buds, watch)))
     }
 
     @Test
     fun loudIsSilentWhenTheChosenDeviceIsAbsent() =
-        assertEquals(Route.Silent, route(Mode.LOUD, chosen(watch), listOf(phone, buds)))
-
-    @Test
-    fun aWatchNeverCountsAsEarphones() =
-        assertEquals(Route.Silent, route(Mode.DISCREET, null, listOf(phone, watch)))
+        assertEquals(Route.Silent, route(Answer.PHONE, chosen(watch), listOf(phone, buds)))
 
     @Test
     fun theChosenDeviceIsFoundByNameWhenItsAddressIsHidden() {
         val hidden = buds.copy(address = "")
-        assertEquals(media(hidden), route(Mode.LOUD, chosen(buds), listOf(phone, hidden)))
+        assertEquals(media(hidden), route(Answer.PHONE, chosen(buds), listOf(phone, hidden)))
         // Another address is another device, whatever its name.
-        assertEquals(Route.Silent, route(Mode.LOUD, chosen(buds), listOf(phone, buds.copy(address = "ZZ"))))
+        assertEquals(Route.Silent, route(Answer.PHONE, chosen(buds), listOf(phone, buds.copy(address = "ZZ"))))
     }
 
     @Test
@@ -67,9 +70,9 @@ class RouteTest {
         assertEquals("AA:BB:CC:DD:EE:FF", shownAddress("AA:BB:CC:DD:EE:FF"))
         // Chosen with the permission, listed without it.
         val listed = buds.copy(address = shownAddress(masked))
-        assertEquals(media(listed), route(Mode.LOUD, chosen(buds), listOf(phone, listed)))
+        assertEquals(media(listed), route(Answer.PHONE, chosen(buds), listOf(phone, listed)))
         // And the other way round.
-        assertEquals(media(buds), route(Mode.LOUD, Chosen(shownAddress(masked), buds.name), listOf(phone, buds)))
+        assertEquals(media(buds), route(Answer.PHONE, Chosen(shownAddress(masked), buds.name), listOf(phone, buds)))
     }
 
     private fun device(id: Int, type: Int, address: String = "", watch: Boolean = false, name: String = "d$id") =
@@ -107,7 +110,7 @@ class RouteTest {
             ),
         )
         assertEquals(listOf(1), found.map { it.id })
-        assertEquals(Route.Silent, route(Mode.DISCREET, null, found))
+        assertEquals(Route.Silent, route(Answer.SILENT, null, found))
     }
 
     @Test
