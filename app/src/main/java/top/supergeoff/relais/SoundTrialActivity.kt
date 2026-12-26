@@ -5,6 +5,7 @@ import android.app.Activity
 import android.bluetooth.BluetoothClass
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
+import android.os.Build
 import android.os.Bundle
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -16,24 +17,30 @@ class SoundTrialActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var list: LinearLayout
     private var sound: Sound? = null
+    private var watch: WatchTrial? = null
+    private lateinit var hands: LinearLayout
+    private lateinit var journal: TextView
+    private var playing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
         status = ui.text("Touche une sortie pour l'entendre.", 14, 400)
         list = ui.column(8)
-        val page = ui.column(12, ui.title("Son (essai)"), status, list).apply {
+        hands = ui.column(8)
+        journal = ui.text("", 12, 500).apply { setTextIsSelectable(true) }
+        val page = ui.column(12, ui.title("Son (essai)"), hands, journal, status, list).apply {
             setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12))
         }
         setContentView(ScrollView(this).apply {
             fitsSystemWindows = true
             addView(page)
         })
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
-            listen()
-        } else {
-            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
-        }
+        val missing = listOfNotNull(
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Manifest.permission.POST_NOTIFICATIONS.takeIf { Build.VERSION.SDK_INT >= 33 },
+        ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) listen() else requestPermissions(missing.toTypedArray(), 1)
     }
 
     // Refused or not, the outputs are listed: only the watches cannot be told apart without it.
@@ -44,11 +51,55 @@ class SoundTrialActivity : Activity() {
         if (sound != null || isDestroyed) return
         sound = Sound(this, settings).also { it.onScan = ::show }
         show()
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+            watch = WatchTrial(this, ::showWatch)
+        }
+        showWatch()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        showWatch()
+    }
+
+    override fun onStop() {
+        watch?.stop()
+        super.onStop()
     }
 
     override fun onDestroy() {
+        watch?.close()
+        watch = null
         sound?.close()
         super.onDestroy()
+    }
+
+    private fun showWatch() {
+        if (isDestroyed) return
+        hands.removeAllViews()
+        val watch = watch
+        journal.text = watch?.log.orEmpty()
+        val devices = watch?.connected().orEmpty()
+        val title = if (devices.isEmpty()) {
+            "Montre\n" + if (watch == null) "Autorise le Bluetooth pour RELAIS." else "Aucun appareil d'appel connecté"
+        } else {
+            "Montre"
+        }
+        hands.addView(ui.text(title, 15, 700))
+        for (device in devices) {
+            val watched = watch ?: break
+            val seen = if (watched.seen(device)) "vu" else "pas vu"
+            hands.addView(
+                ui.text("${watched.name(device)}\n${className(watched.deviceClass(device))}\n$seen par Android (SCO)", 14, 500),
+            )
+            val free = !watched.busy && !playing
+            val available = Build.VERSION.SDK_INT >= 34
+            val quiet = ui.button("Sans appel") { watched.start(device, false) }.apply { isEnabled = free }
+            val call = ui.button(if (available) "Avec appel" else "Avec appel : Android 14 requis") {
+                watched.start(device, true)
+            }.apply { isEnabled = free && available }
+            hands.addView(ui.column(4, quiet, call))
+        }
     }
 
     private fun show() {
@@ -67,7 +118,10 @@ class SoundTrialActivity : Activity() {
     }
 
     private fun play(output: Output) {
+        if (watch?.busy == true) return
         sound?.trial(output) { heard ->
+            playing = heard == Heard.PLAYING
+            showWatch()
             status.text = "${output.name} : " + when (heard) {
                 Heard.PLAYING -> "lecture en cours…"
                 Heard.PLAYED -> "son joué."

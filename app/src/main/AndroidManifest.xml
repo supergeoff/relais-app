@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Temporary: the trial of a call to the watch. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -29,6 +32,10 @@
         </activity>
         <!-- Temporary: the trial of the sound outputs. -->
         <activity android:name=".SoundTrialActivity" android:exported="false" />
+        <service
+            android:name=".WatchCallService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall" />
         <service
             android:name=".LinkService"
             android:exported="false"
