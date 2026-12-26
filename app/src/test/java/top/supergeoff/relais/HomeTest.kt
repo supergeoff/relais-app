@@ -3,17 +3,26 @@ package top.supergeoff.relais
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import top.supergeoff.relais.ui.DeviceChoice
 import top.supergeoff.relais.ui.Fix
 import top.supergeoff.relais.ui.Health
 import top.supergeoff.relais.ui.NoticeText
 import top.supergeoff.relais.ui.Step
 import top.supergeoff.relais.ui.Tone
 import top.supergeoff.relais.ui.badgeDetail
+import top.supergeoff.relais.ui.badgeNotice
+import top.supergeoff.relais.ui.deviceChoices
 import top.supergeoff.relais.ui.home
 import top.supergeoff.relais.ui.lastErrorText
+import top.supergeoff.relais.ui.newMessages
 import top.supergeoff.relais.ui.problemNotice
+import top.supergeoff.relais.ui.refusedForGood
+import top.supergeoff.relais.ui.signInMessage
+import top.supergeoff.relais.ui.stacked
 
 /** One test per situation of the mockup's home page. */
 class HomeTest {
@@ -224,4 +233,60 @@ class HomeTest {
         assertEquals(urgent, problemNotice(urgent, "Badge introuvable."))
         assertNull(problemNotice(null, null))
     }
+
+    @Test
+    fun aRefusalThatAndroidNoLongerAsksAboutLeadsToTheSettings() {
+        val nearby = setOf("scan", "connect")
+        fun forGood(granted: List<Boolean>, asksAgain: Boolean) =
+            refusedForGood(listOf("scan", "connect", "notify"), granted, nearby) { asksAgain }
+        assertTrue(forGood(listOf(false, false, false), asksAgain = false))
+        assertFalse(forGood(listOf(false, false, false), asksAgain = true))
+        // A refusal of the notifications alone does not count.
+        assertFalse(forGood(listOf(true, true, false), asksAgain = false))
+    }
+
+    @Test
+    fun theSignInMessageIsNotAProblemOfTheBadge() {
+        assertEquals("Aucun navigateur sur ce téléphone.", signInMessage(Account.Waiting("u"), null, noBrowser = true))
+        assertEquals("refused", signInMessage(Account.None, "refused", noBrowser = false))
+        assertNull(signInMessage(account, "refused", noBrowser = true))
+    }
+
+    @Test
+    fun aChosenDeviceThatIsAbsentStaysInTheList() {
+        val outputs = listOf(Output(2, Kind.EARPHONES, "AA", "Buds", bluetooth = true), Output(3, Kind.EARPHONES, "", "Wire"))
+        assertEquals(
+            listOf(
+                DeviceChoice(Chosen("AA", "Buds"), "Connectés en Bluetooth", true),
+                DeviceChoice(Chosen("", "Wire"), "Branchés au téléphone", false),
+            ),
+            deviceChoices(Chosen("AA", "Buds"), outputs),
+        )
+        assertEquals(DeviceChoice(Chosen("BB", "Car"), "Non connecté", true), deviceChoices(Chosen("BB", "Car"), outputs).last())
+        assertEquals(listOf(false, true), deviceChoices(Chosen("CC", "Wire"), outputs).map { it.selected })
+        assertEquals(2, deviceChoices(null, outputs).size)
+    }
+
+    @Test
+    fun theMessageOfTheBadgePage() {
+        associated()
+        assertNull(badgeNotice(LinkStatus.WAITING, settings))
+        assertEquals("Tape le code à six chiffres affiché sur le badge.", badgeNotice(LinkStatus.PAIRING, settings)!!.text)
+        settings.needsRepair = true
+        assertEquals(Fix.ASSOCIATE, badgeNotice(LinkStatus.REPAIR, settings)!!.fix)
+        assertNull(badgeNotice(LinkStatus.SEARCHING, settings))
+    }
+
+    @Test
+    fun aMessageIsAnnouncedWhenItsTextIsNew() {
+        assertEquals(listOf("b"), newMessages(listOf("a"), listOf("a", "b")))
+        assertEquals(emptyList<String>(), newMessages(listOf("a", "b"), listOf("b")))
+    }
+
+    @Test
+    fun aButtonGoesUnderItsTextWhenTheTextIsLarge() {
+        assertFalse(stacked(1f))
+        assertTrue(stacked(1.3f))
+    }
 }
+

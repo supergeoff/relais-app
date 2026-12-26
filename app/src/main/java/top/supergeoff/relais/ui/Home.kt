@@ -8,8 +8,10 @@ import java.util.Locale
 import relay.SUPPORTED_VERSION
 import relay.isNewer
 import top.supergeoff.relais.Account
+import top.supergeoff.relais.Chosen
 import top.supergeoff.relais.LinkStatus
 import top.supergeoff.relais.Mode
+import top.supergeoff.relais.Output
 import top.supergeoff.relais.PAIRING_TEXT
 import top.supergeoff.relais.REPAIR_TEXT
 import top.supergeoff.relais.Settings
@@ -79,8 +81,7 @@ private fun notice(
 ): NoticeText? = when {
     account == Account.Expired ->
         NoticeText("Ta session a expiré. Reconnecte-toi pour reparler au badge.", Tone.DANGER)
-    status == LinkStatus.PAIRING -> NoticeText(PAIRING_TEXT, Tone.NEUTRAL)
-    settings.needsRepair && !associating(status, settings) -> NoticeText(REPAIR_TEXT, Tone.DANGER, Fix.ASSOCIATE)
+    badgeNotice(status, settings) != null -> badgeNotice(status, settings)
     status == LinkStatus.UPDATE_BADGE || status == LinkStatus.UPDATE_APP ->
         NoticeText("${pill(status).word}.", Tone.DANGER)
     // Without a badge, the phone has nothing to keep yet.
@@ -93,6 +94,50 @@ private fun notice(
     )
     else -> null
 }
+
+/** What is said of the badge itself, on the home page and on its own. */
+fun badgeNotice(status: LinkStatus, settings: Settings): NoticeText? = when {
+    status == LinkStatus.PAIRING -> NoticeText(PAIRING_TEXT, Tone.NEUTRAL)
+    settings.needsRepair && !associating(status, settings) -> NoticeText(REPAIR_TEXT, Tone.DANGER, Fix.ASSOCIATE)
+    else -> null
+}
+
+/**
+ * Whether Android no longer asks for a permission of [among] that was just refused: only the settings of
+ * the app can then allow it. [asksAgain] is Android's `shouldShowRequestPermissionRationale`.
+ */
+fun refusedForGood(
+    asked: List<String>, granted: List<Boolean>, among: Set<String>, asksAgain: (String) -> Boolean,
+) = asked.indices.any { !granted[it] && asked[it] in among && !asksAgain(asked[it]) }
+
+/** What the sign-in has to say, once it has not succeeded. */
+fun signInMessage(account: Account, error: String?, noBrowser: Boolean) = when {
+    account is Account.In -> null
+    noBrowser -> "Aucun navigateur sur ce téléphone."
+    else -> error
+}
+
+data class DeviceChoice(val device: Chosen, val detail: String, val selected: Boolean)
+
+/** The devices of the list, the phone apart. The chosen one stays there while it is away. */
+fun deviceChoices(chosen: Chosen?, outputs: List<Output>): List<DeviceChoice> {
+    // As the route finds it: by its address, else by its name when Android hides an address.
+    val there = chosen?.let {
+        outputs.firstOrNull { it.address.isNotEmpty() && it.address == chosen.address }
+            ?: outputs.firstOrNull { (it.address.isEmpty() || chosen.address.isEmpty()) && it.name == chosen.name }
+    }
+    val listed = outputs.map {
+        val detail = if (it.bluetooth) "Connectés en Bluetooth" else "Branchés au téléphone"
+        DeviceChoice(Chosen(it.address, it.name), detail, it === there)
+    }
+    return if (chosen == null || there != null) listed else listed + DeviceChoice(chosen, "Non connecté", true)
+}
+
+/** The messages that were not there before, which alone are announced. */
+fun newMessages(before: List<String>, now: List<String>) = now.filter { it !in before }
+
+/** Whether a button at the end of a line goes under its text. */
+fun stacked(fontScale: Float) = fontScale > 1.15f
 
 /** Why the last thing asked of the badge failed, unless something more urgent is said. */
 fun problemNotice(notice: NoticeText?, problem: String?) =

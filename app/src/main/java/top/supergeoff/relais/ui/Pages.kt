@@ -26,6 +26,7 @@ data class Shown(
     val status: LinkStatus,
     val problem: String?,
     val signInError: String?,
+    val pairingNotice: NoticeText?,
     val version: String?,
     val health: Health,
     val server: String?,
@@ -84,6 +85,9 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         private set
     private lateinit var typedAddress: String
 
+    /** The messages and the state of the trial on the page, for TalkBack. */
+    val said = mutableListOf<String>()
+
     fun header(shown: Shown): View {
         val row = LinearLayout(context).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
         if (shown.page == Page.HOME) {
@@ -104,6 +108,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
     fun body(shown: Shown, address: String): View {
         level = null
         this.address = null
+        said.clear()
         typedAddress = address
         val parts = when (shown.page) {
             Page.HOME -> home(shown)
@@ -123,6 +128,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         ui.button(label, kind, compact = true, action = action)
 
     private fun notice(text: NoticeText): View {
+        said += text.text
         val buttons = text.fix?.let { fix ->
             val kind = if (fix == Fix.TRY_CALL) Ui.Kind.SECONDARY else Ui.Kind.PRIMARY
             arrayOf(button(fixLabel(fix), kind) { actions.fix(fix) })
@@ -134,19 +140,8 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         ui.Row(title, detail, trailing).view
 
     /** A line that opens something else, with its value at the right. */
-    private fun nav(title: String, detail: String?, value: String? = null, action: () -> Unit): View {
-        val end = LinearLayout(context).apply { gravity = android.view.Gravity.CENTER_VERTICAL }
-        value?.let {
-            val text = ui.text(it, 14, 500, R.color.muted_foreground).apply {
-                maxWidth = ui.dp(VALUE_WIDTH)
-                gravity = android.view.Gravity.END
-                setPadding(0, 0, ui.dp(6), 0)
-            }
-            end.addView(text)
-        }
-        end.addView(ui.icon(R.drawable.ic_chevron, 18, R.color.muted_foreground))
-        return ui.Row(title, detail, end, action).view
-    }
+    private fun nav(title: String, detail: String?, action: () -> Unit): View =
+        ui.Row(title, detail, ui.icon(R.drawable.ic_chevron, 18, R.color.muted_foreground), action).view
 
     private fun block(vararg children: View) = ui.column(14, *children).apply {
         setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14))
@@ -173,7 +168,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
                 )
             }
             Step.PAIR -> {
-                parts += pairing(shown)
+                parts += pairing(shown, home.notice)
                 parts += account(shown, "Compte")
             }
             Step.SIGN_IN, Step.WAIT_BROWSER -> if (shown.hasBadge) {
@@ -214,18 +209,33 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         if (account is Account.In) {
             val host = host(account.server)
             val signOut = button("Se déconnecter") { actions.signOut() }
-            val line = if (account.name.isEmpty()) line(host, null, signOut) else line(account.name, host, signOut)
-            return ui.section(title, line)
+            val name = account.name.ifEmpty { host }
+            val detail = host.takeIf { account.name.isNotEmpty() }
+            if (!stacked(context.resources.configuration.fontScale)) {
+                return ui.section(title, line(name, detail, signOut))
+            }
+            val under = ui.column(0).apply {
+                addView(line(name, detail))
+                addView(
+                    signOut,
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                        marginStart = ui.dp(14)
+                        bottomMargin = ui.dp(6)
+                    },
+                )
+            }
+            return ui.section(title, under)
         }
         if (account is Account.Waiting) {
             val buttons = ui.row(
                 button("Annuler") { actions.cancelSignIn() },
                 button("Rouvrir la page", Ui.Kind.PRIMARY) { actions.reopenBrowser() },
             )
+            val error = shown.signInError?.let { notice(NoticeText(it, Tone.DANGER)) }
             return ui.section(
                 title,
                 line("Termine dans le navigateur", "Cette page se met à jour dès que tu as accepté."),
-                block(buttons),
+                block(*listOfNotNull(buttons, error).toTypedArray()),
             )
         }
         val label = ui.text("Adresse d'Open WebUI", 14, 600)
@@ -240,7 +250,8 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         return ui.section(title, block(*listOfNotNull(label, field, connect, error).toTypedArray()))
     }
 
-    private fun pairing(shown: Shown): View {
+    /** [above] is the message over the line, which may already have the button. */
+    private fun pairing(shown: Shown, above: NoticeText?): View {
         val cancel = { button("Annuler") { actions.cancelAssociation() } }
         val line = when {
             shown.associating && shown.status == LinkStatus.SEARCHING ->
@@ -249,8 +260,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             else -> line(
                 "Aucun badge associé",
                 shown.problem ?: "Allume le badge, puis touche Associer",
-                // The message above has the button when the badge is to be associated again.
-                if (shown.needsRepair && shown.account is Account.In) null
+                if (above?.fix == Fix.ASSOCIATE) null
                 else button("Associer", Ui.Kind.PRIMARY) { actions.associate() },
             )
         }
@@ -259,12 +269,8 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
 
     private fun badgePage(shown: Shown): List<View> {
         if (!shown.hasBadge || shown.needsRepair || shown.associating) {
-            val again = if (shown.needsRepair && !shown.associating) {
-                notice(NoticeText(top.supergeoff.relais.REPAIR_TEXT, Tone.DANGER, Fix.ASSOCIATE))
-            } else {
-                null
-            }
-            return listOfNotNull(again, pairing(shown))
+            val above = shown.pairingNotice
+            return listOfNotNull(above?.let(::notice), pairing(shown, above))
         }
         val battery = ui.text(shown.battery?.let { "$it %" } ?: "Inconnue", 14, 600)
         val card = ui.section(
@@ -294,7 +300,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
 
     private fun conversation(shown: Shown): View {
         val rows = mutableListOf<View>()
-        rows += nav("Modèle", null, shown.model ?: ACCOUNT_MODEL) { actions.sheet(Sheet.MODEL) }
+        rows += nav("Modèle", shown.model ?: ACCOUNT_MODEL) { actions.sheet(Sheet.MODEL) }
         rows += choices(
             "Son de la réponse",
             if (shown.mode == Mode.LOUD) "À voix haute, sur l'appareil choisi"
@@ -303,7 +309,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             shown.mode.ordinal,
         ) { actions.mode(Mode.entries[it]) }
         if (shown.mode == Mode.LOUD) {
-            rows += nav("Appareil", null, shown.device?.name ?: PHONE) { actions.sheet(Sheet.DEVICE) }
+            rows += nav("Appareil", shown.device?.name ?: PHONE) { actions.sheet(Sheet.DEVICE) }
         }
         rows += choices(
             "Fermer l'appel après",
@@ -344,7 +350,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         fun cancel() = button("Annuler") { actions.closeTrial() }
         fun close() = button("Fermer") { actions.closeTrial() }
         fun again() = button("Parler encore", Ui.Kind.PRIMARY) { actions.startTrial() }
-        fun under(title: String) = line("Appel vocal", title)
+        fun under(title: String) = line("Appel vocal", title).also { said += title }
         return when (state) {
             TrialState.Idle -> listOf(
                 line(
@@ -361,6 +367,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             TrialState.Thinking -> listOf(under("Réponse en cours…"), block(cancel()))
             TrialState.Waiting -> listOf(under("À valider dans Open WebUI"), block(cancel()))
             is TrialState.Done -> {
+                said += "Réussi"
                 val badge = ui.pill().also { ui.paint(it, "Réussi", Tone.SUCCESS) }
                 listOf(
                     line("Appel vocal", null, badge),
@@ -414,15 +421,10 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             }
             "Modèle des nouvelles conversations"
         } else {
-            val chosen = shown.device
-            options += ui.option(PHONE, "Haut-parleur intégré", chosen == null) { actions.device(null) }
-            shown.outputs.forEach { output ->
-                val selected = chosen != null &&
-                    if (chosen.address.isEmpty() || output.address.isEmpty()) chosen.name == output.name
-                    else chosen.address == output.address
-                val detail = if (output.bluetooth) "Connectés en Bluetooth" else "Branchés au téléphone"
-                options += ui.option(output.name, detail, selected) {
-                    actions.device(Chosen(output.address, output.name))
+            options += ui.option(PHONE, "Haut-parleur intégré", shown.device == null) { actions.device(null) }
+            deviceChoices(shown.device, shown.outputs).forEach { choice ->
+                options += ui.option(choice.device.name, choice.detail, choice.selected) {
+                    actions.device(choice.device)
                 }
             }
             "Appareil de sortie"
@@ -439,6 +441,5 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
 
     private companion object {
         const val PHONE = "Téléphone"
-        const val VALUE_WIDTH = 180
     }
 }

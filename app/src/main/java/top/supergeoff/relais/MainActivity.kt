@@ -18,17 +18,20 @@ import android.provider.Settings as SystemSettings
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.Window
 import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import top.supergeoff.relais.ui.Actions
 import top.supergeoff.relais.ui.Fix
@@ -41,8 +44,12 @@ import top.supergeoff.relais.ui.Shown
 import top.supergeoff.relais.ui.Ui
 import top.supergeoff.relais.ui.associating
 import top.supergeoff.relais.ui.badgeDetail
+import top.supergeoff.relais.ui.badgeNotice
 import top.supergeoff.relais.ui.home
 import top.supergeoff.relais.ui.lastErrorText
+import top.supergeoff.relais.ui.newMessages
+import top.supergeoff.relais.ui.refusedForGood
+import top.supergeoff.relais.ui.signInMessage
 
 private const val ASK_TO_ASSOCIATE = 1
 private const val ASK_BLUETOOTH = 2
@@ -64,13 +71,16 @@ class MainActivity : Activity(), Actions {
     private var asking: Job? = null
 
     private var shown: Shown? = null
-    private var health = Health(bluetooth = true, notifications = true, battery = true)
+    private var health = Health(bluetooth = false, notifications = true, battery = true)
     private var address: String? = null
 
     /** The user asked to sign in: the page of the server is opened as soon as its address is known. */
     private var wantsBrowser = false
     private var resumed = false
     private var refused: String? = null
+    private var noBrowser = false
+    private var said = emptyList<String>()
+    private var sheetList: ScrollView? = null
     private var models: Result<List<String>>? = null
     private var sheet: Dialog? = null
     private val levels = ArrayDeque<Int>()
@@ -138,11 +148,13 @@ class MainActivity : Activity(), Actions {
         super.onStart()
         val scope = CoroutineScope(Dispatchers.Default)
         watching = scope
+        // Read here: the first use of the engine and of the sound is made on the main thread.
+        val changes = merge(
+            RelayService.status, RelayService.problem, RelayService.linkTest, engine.account, engine.version,
+            engine.signInError, micTrial.state, sound.outputs,
+        )
         scope.launch {
-            merge(
-                RelayService.status, RelayService.problem, RelayService.linkTest, engine.account, engine.version,
-                engine.signInError, micTrial.state, sound.outputs,
-            ).collect {
+            changes.collect {
                 handler.removeCallbacks(draw)
                 handler.post(draw)
             }
@@ -171,13 +183,14 @@ class MainActivity : Activity(), Actions {
         watching = null
         handler.removeCallbacks(draw)
         // A rotation is not leaving.
-        if (!isChangingConfigurations) micTrial.close()
+        if (!isChangingConfigurations) micTrial.pause()
         super.onStop()
     }
 
     override fun onDestroy() {
         sheet?.dismiss()
         sheet = null
+        sheetList = null
         super.onDestroy()
     }
 
@@ -206,11 +219,14 @@ class MainActivity : Activity(), Actions {
 
     /** The settings of the phone, read again each time the app comes back. */
     private fun readPhone() {
+        val couldNot = !health.bluetooth
         health = Health(
             bluetooth = granted(Manifest.permission.BLUETOOTH_SCAN) && bluetoothAllowed(this),
             notifications = getSystemService(NotificationManager::class.java).areNotificationsEnabled(),
             battery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName),
         )
+        // The names and classes of the Bluetooth outputs can now be read.
+        if (couldNot && health.bluetooth) sound.changed()
         // Allowed meanwhile in the settings of Android.
         if (health.bluetooth && refused == PERMISSION_TEXT) refused = null
     }
@@ -230,7 +246,8 @@ class MainActivity : Activity(), Actions {
             account = account,
             status = status,
             problem = refused ?: RelayService.problem.value,
-            signInError = engine.signInError.value,
+            signInError = signInMessage(account, engine.signInError.value, noBrowser),
+            pairingNotice = badgeNotice(status, settings),
             version = version,
             health = health,
             server = settings.server,
@@ -254,6 +271,9 @@ class MainActivity : Activity(), Actions {
     }
 
     private fun show() {
+        if (isDestroyed) return
+        // A sign-in that succeeded has nothing left to say.
+        if (engine.account.value is Account.In) noBrowser = false
         val next = snapshot()
         val last = shown
         if (next != last) {
@@ -271,11 +291,18 @@ class MainActivity : Activity(), Actions {
                     it.setSelection(typing.coerceIn(0, it.length()))
                 }
             }
+            announce()
             showSheet(next)
             followBack()
         }
         showLevel()
         openBrowser()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun announce() {
+        newMessages(said, pages.said).forEach { scroll.announceForAccessibility(it) }
+        said = pages.said.toList()
     }
 
     private fun showLevel() {
@@ -291,13 +318,22 @@ class MainActivity : Activity(), Actions {
         if (next.sheet == null) {
             sheet?.dismiss()
             sheet = null
+            sheetList = null
             return
         }
         val dialog = sheet ?: Dialog(this).also { made ->
+            made.requestWindowFeature(Window.FEATURE_NO_TITLE)
             made.setOnCancelListener { sheet(null) }
             sheet = made
         }
-        dialog.setContentView(ScrollView(this).apply { addView(pages.sheet(next)) })
+        val list = sheetList ?: ScrollView(this).also {
+            sheetList = it
+            dialog.setContentView(it)
+        }
+        val at = list.scrollY
+        list.removeAllViews()
+        list.addView(pages.sheet(next))
+        list.post { list.scrollTo(0, at) }
         dialog.window?.run {
             setBackgroundDrawable(ui.sheetBackground())
             setLayout(MATCH_PARENT, WRAP_CONTENT)
@@ -308,7 +344,7 @@ class MainActivity : Activity(), Actions {
 
     override fun open(page: Page) {
         // The microphone is never left open behind another page.
-        if (navigator.page == Page.DIAGNOSTIC && page != Page.DIAGNOSTIC) micTrial.close()
+        if (navigator.page == Page.DIAGNOSTIC && page != Page.DIAGNOSTIC) micTrial.pause()
         navigator.go(page)
         if (page == Page.ACCOUNT) engine.refresh()
         show()
@@ -326,8 +362,17 @@ class MainActivity : Activity(), Actions {
         models = null
         val engine = engine
         asking = scope.launch {
-            val answer = runCatching { engine.models() }
+            val mine = coroutineContext.job
+            val answer = try {
+                Result.success(engine.models())
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Exception) {
+                Result.failure(failure)
+            }
             handler.post {
+                // Asked again meanwhile, or the activity was left.
+                if (asking !== mine || watching !== scope) return@post
                 models = answer
                 show()
             }
@@ -339,13 +384,14 @@ class MainActivity : Activity(), Actions {
     }
 
     override fun signIn() {
-        refused = null
+        noBrowser = false
         wantsBrowser = true
         engine.signIn((address ?: settings.server.orEmpty()).trim())
     }
 
     override fun cancelSignIn() {
         wantsBrowser = false
+        noBrowser = false
         engine.cancelSignIn()
     }
 
@@ -359,10 +405,12 @@ class MainActivity : Activity(), Actions {
         val url = (engine.account.value as? Account.Waiting)?.url ?: return
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            noBrowser = false
         } catch (_: ActivityNotFoundException) {
-            refused = "Aucun navigateur sur ce téléphone."
-            show()
+            noBrowser = true
         }
+        // Not from [openBrowser], which is inside [show].
+        handler.post(draw)
     }
 
     override fun signOut() {
@@ -382,21 +430,35 @@ class MainActivity : Activity(), Actions {
         // An interrupted request answers with nothing.
         if (permissions.isEmpty()) return
         readPhone()
+        // Refused twice, Android does not ask any more: only the settings of the app can allow it.
+        fun forGood(vararg among: String) = refusedForGood(
+            permissions.toList(),
+            results.map { it == PackageManager.PERMISSION_GRANTED },
+            among.toSet(),
+            ::shouldShowRequestPermissionRationale,
+        )
+        val nearby = arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         when (requestCode) {
             ASK_TO_ASSOCIATE ->
-                if (health.bluetooth) RelayService.associate(this)
-                else refused = PERMISSION_TEXT
-            // Refused twice, Android does not ask any more: only the page of the app can allow it.
-            ASK_BLUETOOTH, ASK_NOTIFICATIONS -> {
-                val silent = permissions.indices.any {
-                    results[it] != PackageManager.PERMISSION_GRANTED &&
-                        !shouldShowRequestPermissionRationale(permissions[it])
+                if (health.bluetooth) {
+                    RelayService.associate(this)
+                } else {
+                    refused = PERMISSION_TEXT
+                    if (forGood(*nearby)) appSettings()
                 }
-                if (silent) appSettings()
+            ASK_BLUETOOTH -> {
+                if (forGood(*nearby)) appSettings()
                 RelayService.refresh(this)
             }
-            // Refused, the trial says why it cannot start.
-            ASK_MICROPHONE -> micTrial.start()
+            ASK_NOTIFICATIONS -> {
+                if (forGood(*permissions)) appSettings()
+                RelayService.refresh(this)
+            }
+            ASK_MICROPHONE -> {
+                // Refused, the trial says why it cannot start.
+                micTrial.start()
+                if (forGood(Manifest.permission.RECORD_AUDIO)) appSettings()
+            }
         }
         show()
     }

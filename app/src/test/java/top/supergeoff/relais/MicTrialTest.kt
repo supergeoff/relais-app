@@ -137,6 +137,29 @@ class MicTrialTest {
     private fun MicTrial.answerMs() = (state.value as TrialState.Done).answerMs
 
     @Test
+    fun aPauseClosesATrialThatListens() = runBlocking<Unit> {
+        val trial = trial(engine())
+        trial.talk()
+        trial.pause()
+        assertEquals(TrialState.Idle, trial.state.value)
+        until { mics.single().closed.get() }
+    }
+
+    @Test
+    fun aPauseLeavesTheAnswerAndTheApprovalToCome() = runBlocking<Unit> {
+        val trial = trial(engine())
+        val badge = trial.thinking()
+        trial.pause()
+        assertEquals(TrialState.Thinking, trial.state.value)
+        badge.at(2_000, FromPhone.Approval(1u))
+        trial.pause()
+        assertEquals(TrialState.Waiting, trial.state.value)
+        badge.at(4_000, FromPhone.Answer(1u, "Because.", false))
+        trial.pause()
+        assertEquals("Because.", (trial.state.value as TrialState.Done).answer)
+    }
+
+    @Test
     fun measuresFromTheEndOfThePhrase() = runBlocking<Unit> {
         val trial = trial(engine())
         trial.talk()

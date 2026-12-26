@@ -54,7 +54,7 @@ internal fun words(failure: Failure) = when (failure) {
 
 /**
  * A call tried with the microphone of the phone in place of the badge. It makes a real conversation.
- * The screen calls [close] when it leaves the foreground. Every method may be called from any thread.
+ * The screen calls [pause] when it leaves the foreground. Every method may be called from any thread.
  * [mic] may take a moment: it gives null when the microphone does not open, and throws a [SecurityException]
  * without the permission. [ticks] is a monotonic time in milliseconds.
  */
@@ -120,6 +120,12 @@ class MicTrial(private val engine: Engine, private val mic: () -> Mic?, private 
         current.value = TrialState.Thinking
         // After the last of the voice.
         of.end = { engine.receive(of.link, ToPhone.Send(TURN)) }
+    }
+
+    /** The screen is left: the microphone is never left open, but what is asked goes on to its answer. */
+    @Synchronized
+    fun pause() {
+        if (current.value is TrialState.Talking) close()
     }
 
     @Synchronized

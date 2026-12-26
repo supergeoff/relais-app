@@ -22,6 +22,7 @@ import android.text.style.ReplacementSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.graphics.drawable.LayerDrawable
@@ -318,7 +319,6 @@ class Ui(private val context: Context) {
             setPadding(dp(16), dp(14), dp(16), dp(if (buttons.isEmpty()) 14 else 8))
             // Stacked, so that a large font never cuts a label.
             buttons.forEach { addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
 
         fun show(content: String?, tone: Tone) {
@@ -352,6 +352,13 @@ class Ui(private val context: Context) {
                 background = states(android.R.color.transparent, R.color.accent, 0)
                 isFocusable = true
                 setOnClickListener { act() }
+                // TalkBack calls it a button.
+                accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        info.className = Button::class.java.name
+                    }
+                }
             }
         }
     }
