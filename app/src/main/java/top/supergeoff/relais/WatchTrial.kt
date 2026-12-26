@@ -56,6 +56,9 @@ private const val AUDIO_WAIT = 5_000L
 private const val ACCOUNT = "watch-trial"
 private val ADDRESS = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
 
+/** Also the anonymized form, to keep any of them off the screen. */
+private val MASKED = Regex("([0-9A-Fa-fXx]{2}:){5}[0-9A-Fa-f]{2}")
+
 /**
  * Whether an audio device is the wanted hands-free device. Two full addresses decide alone; a hidden
  * or anonymized one leaves the name.
@@ -175,7 +178,7 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
     fun seen(device: BluetoothDevice) = scoDevices().any { it.isFor(device) }
 
     private fun log(line: String) {
-        lines += "${SystemClock.elapsedRealtime() - since} ms ${line.replace(ADDRESS, "…")}"
+        lines += "${SystemClock.elapsedRealtime() - since} ms ${line.replace(MASKED, "…")}"
         changed()
     }
 
@@ -209,16 +212,16 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
                 log("arrêt : écran quitté")
                 throw cancelled
             } catch (error: RuntimeException) {
-                log("arrêt : erreur ${error.javaClass.simpleName}")
+                log("arrêt : erreur ${error.javaClass.simpleName} : ${error.message}")
             } finally {
                 while (cleanups.isNotEmpty()) {
-                    runCatching(cleanups.removeLast()).onFailure { log("libération : ${it.javaClass.simpleName}") }
+                    runCatching(cleanups.removeLast()).onFailure { log("libération : ${it.javaClass.simpleName} : ${it.message}") }
                 }
-                log("tout est libéré")
+                log("libération demandée")
             }
             logSeen("fin")
             delay(3_000)
-            logSeen("3 s après la fin")
+            logSeen("3 s après la fin (mode audio ${audio.mode})")
         }.also { it.invokeOnCompletion { main.post(changed) } }
         changed()
     }
@@ -234,38 +237,51 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
     }
 
     private suspend fun recognition(proxy: BluetoothHeadset, device: BluetoothDevice, cleanups: ArrayDeque<() -> Unit>) {
-        var started = proxy.startVoiceRecognition(device)
-        log("startVoiceRecognition : $started")
-        if (!started) {
-            delay(500)
-            stopReason?.let { throw Stop(it) }
-            started = proxy.startVoiceRecognition(device)
-            log("second essai : $started")
-        }
-        if (!started) throw Stop("la reconnaissance vocale est refusée")
+        // Before the first try: one that returns false may still have started the recognition.
         cleanups.addLast {
             log("stopVoiceRecognition : ${proxy.stopVoiceRecognition(device)}")
             audio.clearCommunicationDevice()
             audio.mode = AudioManager.MODE_NORMAL
         }
-        if (!waitFor(AUDIO_WAIT) { proxy.isAudioConnected(device) }) throw Stop("son non ouvert après 5 s")
-        log("son de l'appareil ouvert")
+        // Where the audio system manages the link, a first try only makes the device active and a second
+        // one only stops what is left of it.
+        var started = false
+        var tries = 0
+        while (!started && tries < 4) {
+            if (tries > 0) {
+                delay(700)
+                stopReason?.let { throw Stop(it) }
+            }
+            started = proxy.startVoiceRecognition(device)
+            log("startVoiceRecognition, essai ${++tries} : $started")
+        }
+        if (!started) throw Stop("la reconnaissance vocale est refusée")
+
+        var open = waitFor(1_500) { proxy.isAudioConnected(device) }
+        log(if (open) "son de l'appareil ouvert" else "son pas encore ouvert, piste muette vers l'appareil")
         var offered: AudioDeviceInfo? = null
         var listed: AudioDeviceInfo? = null
-        waitFor(1_000) {
+        waitFor(1_500) {
             offered = audio.availableCommunicationDevices.firstOrNull { it.isFor(device) }
             listed = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.isFor(device) }
             offered != null
         }
         val target = offered ?: listed ?: throw Stop("aucune sortie SCO pour cet appareil")
-        val preferred = offered == null
+        // Earlier than the link, the communication device can replace the recognition by a virtual call.
+        val preferred = !open || offered == null
         if (preferred) {
             log("sortie choisie par setPreferredDevice")
         } else {
             log("setCommunicationDevice : ${audio.setCommunicationDevice(target)}")
         }
-        play(device, target.takeIf { preferred }, cleanups) {
-            if (proxy.isAudioConnected(device)) null else "le son de l'appareil s'est fermé"
+        val linked = {
+            val now = proxy.isAudioConnected(device)
+            if (now && !open) log("son de l'appareil ouvert")
+            open = open || now
+            now
+        }
+        play(device, target.takeIf { preferred }, cleanups, linked) {
+            if (!linked() && open) "le son de l'appareil s'est fermé" else null
         }
     }
 
@@ -276,7 +292,8 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         var active = false
         var endpoints = emptyList<CallEndpoint>()
         var current: CallEndpoint? = null
-        var disconnected = false
+        var hangingUp = false
+        var hungUp = false
 
         /** The try is over: a call that arrives afterwards is dropped. */
         var over = false
@@ -289,10 +306,13 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
     }
 
     @TargetApi(34)
-    private fun hangUp(control: CallControl, done: () -> Unit) = control.disconnect(
+    private fun hangUp(control: CallControl, done: (Boolean) -> Unit) = control.disconnect(
         DisconnectCause(DisconnectCause.LOCAL),
         context.mainExecutor,
-        outcome<Void?>({ log("raccrochage refusé : $it") }) { done() },
+        outcome<Void?>({
+            log("raccrochage refusé : $it")
+            done(false)
+        }) { done(true) },
     )
 
     private fun describe(endpoint: CallEndpoint) = if (Build.VERSION.SDK_INT >= 34) {
@@ -318,17 +338,31 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
                 .setCapabilities(PhoneAccount.CAPABILITY_SUPPORTS_TRANSACTIONAL_OPERATIONS)
                 .build(),
         )
-        cleanups.addLast { telecom.unregisterPhoneAccount(handle) }
         log("compte d'appel enregistré")
 
         val call = Call()
+        // Never while the call or its hang-up is still in flight: the answer then does it.
+        fun unregister() {
+            runCatching { telecom.unregisterPhoneAccount(handle) }
+        }
+        fun hang(control: CallControl) {
+            call.hangingUp = true
+            hangUp(control) { done ->
+                call.hungUp = true
+                if (done) log("appel raccroché")
+                if (call.over) unregister()
+            }
+        }
         val notifications = context.getSystemService(NotificationManager::class.java)
         if (!notifications.areNotificationsEnabled()) log("attention : notifications refusées pour RELAIS")
         cleanups.addLast {
             call.over = true
             WatchCallService.onHangUp = null
-            call.control?.let { control ->
-                if (!call.disconnected) hangUp(control) { log("appel raccroché") }
+            val control = call.control
+            if (control == null) {
+                if (call.error != null) unregister()
+            } else {
+                if (!call.hangingUp) hang(control) else if (call.hungUp) unregister()
                 WatchCallService.stop(context)
             }
         }
@@ -338,9 +372,12 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         telecom.addCall(
             attributes,
             context.mainExecutor,
-            outcome<CallControl>({ call.error = "appel refusé : $it" }) { control ->
+            outcome<CallControl>({
+                call.error = "appel refusé : $it"
+                if (call.over) unregister()
+            }) { control ->
                 if (call.over) {
-                    hangUp(control) {}
+                    hang(control)
                 } else {
                     call.control = control
                     // Within 5 s of the call, as Telecom requires.
@@ -348,7 +385,7 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
                     try {
                         context.startForegroundService(Intent(context, WatchCallService::class.java))
                     } catch (error: RuntimeException) {
-                        call.error = "service d'appel refusé : ${error.javaClass.simpleName}"
+                        call.error = "service d'appel refusé : ${error.javaClass.simpleName} : ${error.message}"
                     }
                 }
             },
@@ -398,19 +435,43 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         if (!waitFor(3_000) { wanted() != null }) throw Stop("Telecom ne propose pas cet appareil")
         val endpoint = wanted() ?: throw Stop("Telecom ne propose plus cet appareil")
         fun onEndpoint() = call.current?.identifier == endpoint.identifier
-        control.requestCallEndpointChange(
-            endpoint,
-            context.mainExecutor,
-            outcome<Void?>({ call.error = "changement de sortie refusé : $it" }) { log("changement de sortie accepté") },
-        )
-        if (!waitFor(AUDIO_WAIT) { onEndpoint() || call.error != null }) throw Stop("sortie inchangée après 5 s")
-        call.error?.let { throw Stop(it) }
+        // Telecom may report a failure after 2 s although the switch lands just after: only the endpoint
+        // counts, with one more request if it stays wrong.
+        var asked = SystemClock.elapsedRealtime()
+        var patience = 4_000L
+        var requests = 0
+        fun request() {
+            requests++
+            asked = SystemClock.elapsedRealtime()
+            control.requestCallEndpointChange(
+                endpoint,
+                context.mainExecutor,
+                outcome<Void?>({
+                    log("changement de sortie en erreur : $it")
+                    asked = SystemClock.elapsedRealtime()
+                    patience = 1_000
+                }) {
+                    // No event comes if it already was the current one.
+                    call.current = endpoint
+                    log("changement de sortie accepté")
+                },
+            )
+        }
+        request()
+        val switched = waitFor(10_000) {
+            if (!onEndpoint() && requests < 2 && SystemClock.elapsedRealtime() - asked >= patience) {
+                log("sortie toujours différente, nouvelle demande")
+                request()
+            }
+            onEndpoint()
+        }
+        if (!switched) throw Stop("sortie inchangée après 10 s")
 
         // No preferred nor communication device: Telecom alone routes the sound of its calls.
-        play(device, null, cleanups) { if (onEndpoint()) null else "Telecom a changé de sortie" }
+        play(device, null, cleanups, { true }) { if (onEndpoint()) null else "Telecom a changé de sortie" }
 
-        hangUp(control) { call.disconnected = true }
-        if (waitFor(2_000) { call.disconnected }) log("appel raccroché")
+        hang(control)
+        waitFor(2_000) { call.hungUp }
     }
 
     /**
@@ -421,6 +482,7 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         device: BluetoothDevice,
         preferred: AudioDeviceInfo?,
         cleanups: ArrayDeque<() -> Unit>,
+        linked: () -> Boolean,
         problem: () -> String?,
     ) {
         val rate = 24_000
@@ -466,7 +528,7 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         track.setStartThresholdInFrames(rate / 50)
         track.play()
 
-        val zeros = ByteArray(rate / 100 * 2)
+        val zeros = ByteArray(rate / 10 * 2)
         var written = 0L
         fun push(bytes: ByteArray, offset: Int, length: Int): Int {
             val taken = track.write(bytes, offset, length, AudioTrack.WRITE_NON_BLOCKING)
@@ -474,11 +536,14 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
             written += taken / 2
             return taken
         }
-        val confirmed = waitFor(2_000) {
+        // The silence may be what opens the link.
+        val opened = waitFor(AUDIO_WAIT) {
             push(zeros, 0, zeros.size)
-            onTarget()
+            onTarget() && linked()
         }
         log("routedDevice : ${routed(track)}")
+        val confirmed = onTarget()
+        if (confirmed && !opened) log("liaison toujours fermée, le son est joué quand même")
         if (!confirmed) throw Stop("la sortie voulue n'est pas confirmée, rien n'a été joué")
         log("sortie confirmée : ${name(device)}")
 
@@ -504,7 +569,8 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         val whole = waitFor(6_000) {
             check()
             toned = true
-            if (offset < tone.size) offset += push(tone, offset, minOf(zeros.size * 2, tone.size - offset))
+            // All that the track accepts: small writes at this pace would leave it starved.
+            if (offset < tone.size) offset += push(tone, offset, tone.size - offset)
             offset == tone.size && (track.playbackHeadPosition.toLong() and 0xffffffffL) >= written
         }
         if (!whole) throw Stop("le son n'a pas été joué en entier")
