@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -15,6 +16,7 @@ import android.os.IBinder
 import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import relay.link.Wire
 
 enum class LinkStatus {
     OFF, NO_BADGE, SEARCHING, CONNECTING, PAIRING, WAITING, LINKED, REPAIR, BLUETOOTH_OFF, UPDATE_BADGE, UPDATE_APP
@@ -39,8 +41,10 @@ fun pill(status: LinkStatus) = when (status) {
 
 const val PAIRING_TEXT = "Tape le code à six chiffres affiché sur le badge."
 const val UNPAIR_BY_HAND = "Retire le badge dans les réglages Bluetooth d'Android."
-private const val REPAIR_TEXT = "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau."
-private const val PERMISSION_TEXT = "Autorise les appareils à proximité."
+const val REPAIR_TEXT = "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau."
+const val PERMISSION_TEXT = "Autorise les appareils à proximité."
+const val BLUETOOTH_TEXT = "Active le Bluetooth."
+private const val REFUSED_TEXT = "Android a refusé de démarrer la liaison."
 
 /** What the permanent notification says. */
 fun noticeText(status: LinkStatus, account: Account) = when {
@@ -57,20 +61,44 @@ fun noticeText(status: LinkStatus, account: Account) = when {
     }
 }
 
+/** Whether there is a badge to reach, as the user wants it. */
+fun wantsLink(settings: Settings) = !settings.needsRepair && settings.badge != null && settings.linkOn
+
 /** What the settings alone say, without a connection. */
 fun idleStatus(settings: Settings) = when {
     settings.needsRepair -> LinkStatus.REPAIR
     settings.badge == null -> LinkStatus.NO_BADGE
     !settings.linkOn -> LinkStatus.OFF
-    else -> LinkStatus.WAITING
+    else -> when (val version = settings.badgeVersion) {
+        null, Wire.VERSION -> LinkStatus.WAITING
+        else -> if (version < Wire.VERSION) LinkStatus.UPDATE_BADGE else LinkStatus.UPDATE_APP
+    }
 }
+
+/** [idleStatus], where a badge that the app may not reach is not said to be awaited. */
+fun shownStatus(settings: Settings, allowed: Boolean) =
+    if (!allowed && wantsLink(settings)) LinkStatus.OFF else idleStatus(settings)
+
+/** Why a test of the link cannot succeed now, or null. */
+fun testRefusal(settings: Settings, allowed: Boolean, bluetoothOn: Boolean): String? =
+    when (val status = idleStatus(settings)) {
+        LinkStatus.OFF -> "Liaison arrêtée."
+        LinkStatus.REPAIR -> REPAIR_TEXT
+        LinkStatus.NO_BADGE -> "Aucun badge associé."
+        else -> when {
+            !allowed -> PERMISSION_TEXT
+            !bluetoothOn -> BLUETOOTH_TEXT
+            status != LinkStatus.WAITING -> "${pill(status).word}."
+            else -> null
+        }
+    }
 
 private fun TrialState.running() =
     this is TrialState.Talking || this == TrialState.Thinking || this == TrialState.Waiting
 
 /** Whether the service must run. */
 fun needed(settings: Settings, account: Account, trial: TrialState): Boolean =
-    account is Account.Waiting || trial.running() || idleStatus(settings) == LinkStatus.WAITING
+    account is Account.Waiting || trial.running() || wantsLink(settings)
 
 /**
  * Keeps the app alive for the badge, a sign-in and a trial of a call. The companion is what the screens
@@ -102,7 +130,7 @@ class RelayService : Service() {
                     main.post(::evaluate)
                 }
             },
-            problem = { reason.value = it },
+            problem = reason,
             ended = { main.post(::evaluate) },
             test = result,
         )
@@ -112,7 +140,13 @@ class RelayService : Service() {
         running = this
         lastStart = startId
         // Before anything else: Android gives a few seconds for it.
-        startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        try {
+            startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } catch (_: IllegalStateException) {
+            return refused(startId)
+        } catch (_: SecurityException) {
+            return refused(startId)
+        }
         when (intent?.action) {
             ACTION_ASSOCIATE -> link.requestAssociation()
             ACTION_STOP -> settings.linkOn = false
@@ -121,6 +155,13 @@ class RelayService : Service() {
         // After the link is open, so that the test has something to wait for.
         if (intent?.action == ACTION_TEST) handler.post(link::test)
         return START_STICKY
+    }
+
+    private fun refused(startId: Int): Int {
+        refusedStart()
+        if (running === this) running = null
+        stopSelf(startId)
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -189,6 +230,9 @@ class RelayService : Service() {
         private val reason = MutableStateFlow<String?>(null)
         private val result = MutableStateFlow<LinkTest>(LinkTest.Idle)
 
+        /** What [associate] found, for [cancelAssociation]. */
+        private var linkWasOn = true
+
         val status: StateFlow<LinkStatus> = state
 
         /** Why the last thing asked of the badge failed, as said to the user. */
@@ -209,20 +253,33 @@ class RelayService : Service() {
         fun refresh(context: Context) {
             val service = running
             if (service != null) return service.sync()
-            state.value = idleStatus(context.settings)
+            val allowed = bluetoothAllowed(context)
+            if (allowed) reason.compareAndSet(PERMISSION_TEXT, null)
+            else if (wantsLink(context.settings)) reason.value = PERMISSION_TEXT
+            state.value = shownStatus(context.settings, allowed)
             if (wanted(context, false)) start(context, null)
         }
 
         fun associate(context: Context) {
+            linkWasOn = context.settings.linkOn
             context.settings.linkOn = true
             reason.value = null
             start(context, ACTION_ASSOCIATE)
+        }
+
+        /** Leaves the badge associated before as it was. */
+        fun cancelAssociation(context: Context) {
+            val service = running ?: return
+            if (!service.link.associating) return
+            context.settings.linkOn = linkWasOn
+            service.handler.post(service.link::cancelAssociation)
         }
 
         fun forget(context: Context) {
             val settings = context.settings
             val address = settings.badge ?: return
             settings.badge = null
+            settings.badgeVersion = null
             settings.needsRepair = false
             settings.battery = null
             settings.lastWake = null
@@ -237,12 +294,8 @@ class RelayService : Service() {
         }
 
         fun tryLink(context: Context) {
-            val refused = when (idleStatus(context.settings)) {
-                LinkStatus.WAITING -> if (bluetoothAllowed(context)) null else PERMISSION_TEXT
-                LinkStatus.OFF -> "Liaison arrêtée."
-                LinkStatus.REPAIR -> REPAIR_TEXT
-                else -> "Aucun badge associé."
-            }
+            val adapter = context.getSystemService(BluetoothManager::class.java).adapter
+            val refused = testRefusal(context.settings, bluetoothAllowed(context), adapter?.isEnabled == true)
             if (refused != null) {
                 result.value = LinkTest.Failed(refused)
                 return
@@ -256,9 +309,15 @@ class RelayService : Service() {
                 context.startForegroundService(Intent(context, RelayService::class.java).setAction(action))
             } catch (_: IllegalStateException) {
                 // Android refuses a start from the background: the next opening of the app starts it.
+                refusedStart()
             } catch (_: SecurityException) {
-                reason.value = PERMISSION_TEXT
+                refusedStart()
             }
+        }
+
+        private fun refusedStart() {
+            reason.value = REFUSED_TEXT
+            result.compareAndSet(LinkTest.Running, LinkTest.Failed(REFUSED_TEXT))
         }
     }
 }

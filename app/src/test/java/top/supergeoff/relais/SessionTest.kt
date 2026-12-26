@@ -19,6 +19,7 @@ import org.junit.Before
 import org.junit.Test
 import relay.account.Stored
 import relay.link.Adpcm
+import relay.link.FromPhone
 import relay.link.Reassembly
 import relay.link.Wire
 import relay.link.fragments
@@ -172,6 +173,63 @@ class SessionTest {
         session.written()
         delay(200)
         assertEquals(1, written.size)
+        // The next link starts with the first fragment of its own hello, not with the rest of the old one.
+        session.mtu(23)
+        hello()
+        assertEquals(2, written.size)
+        assertEquals(0x80, written[1][0].toInt() and 0xFF)
+        assertTrue(written[1].decodeToString(startIndex = 1).startsWith("{\"type\":\"hello\""))
+    }
+
+    @Test
+    fun aLargeMtuKeepsTheFragmentsWithinAnAttribute() = runBlocking<Unit> {
+        session.mtu(517)
+        hello()
+        session.send(FromPhone.Answer(1u, "a".repeat(2_000), false))
+        until { told("answer") }
+        assertEquals(512, written.maxOf { it.size })
+    }
+
+    @Test
+    fun aForgottenPhoneEndsTheLinkTest() = runBlocking<Unit> {
+        hello()
+        until { told("link") }
+        session.startTest()
+        badge("""{"type":"forget_phone"}""")
+        assertEquals(LinkTest.Failed(REPAIR_TEXT), session.test.value)
+    }
+
+    @Test
+    fun anEndedTestSaysWhyOnce() {
+        session.endTest("Liaison arrêtée.")
+        assertEquals(LinkTest.Idle, session.test.value)
+        session.startTest()
+        session.endTest("Liaison arrêtée.")
+        session.endTest("Active le Bluetooth.")
+        assertEquals(LinkTest.Failed("Liaison arrêtée."), session.test.value)
+    }
+
+    @Test
+    fun aVersionMismatchIsRememberedWhileTheBadgeSleeps() {
+        settings.badge = "badge address"
+        hello(Wire.VERSION - 1)
+        session.closed()
+        assertEquals(LinkStatus.UPDATE_BADGE, idleStatus(settings))
+        hello(Wire.VERSION + 1)
+        session.closed()
+        assertEquals(LinkStatus.UPDATE_APP, idleStatus(settings))
+        hello()
+        session.closed()
+        assertEquals(LinkStatus.WAITING, idleStatus(settings))
+    }
+
+    @Test
+    fun aForgottenPhoneForgetsTheVersion() {
+        settings.badgeVersion = Wire.VERSION - 1
+        hello()
+        settings.badgeVersion = Wire.VERSION - 1
+        badge("""{"type":"forget_phone"}""")
+        assertEquals(null, settings.badgeVersion)
     }
 
     @Test

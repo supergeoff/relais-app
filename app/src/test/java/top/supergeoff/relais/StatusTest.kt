@@ -85,6 +85,53 @@ class StatusTest {
     }
 
     @Test
+    fun aMismatchKeepsTheServiceButIsShownInPlaceOfWaiting() {
+        settings.badge = "badge address"
+        settings.badgeVersion = 0
+        assertEquals(LinkStatus.UPDATE_BADGE, idleStatus(settings))
+        assertTrue(needed())
+        settings.linkOn = false
+        assertEquals(LinkStatus.OFF, idleStatus(settings))
+    }
+
+    @Test
+    fun withoutThePermissionASavedBadgeIsNotAwaited() {
+        assertEquals(LinkStatus.NO_BADGE, shownStatus(settings, allowed = false))
+        settings.badge = "badge address"
+        assertEquals(LinkStatus.OFF, shownStatus(settings, allowed = false))
+        assertEquals(LinkStatus.WAITING, shownStatus(settings, allowed = true))
+    }
+
+    @Test
+    fun theLinkTestIsRefusedWithTheRealReason() {
+        fun refusal(allowed: Boolean = true, bluetooth: Boolean = true) = testRefusal(settings, allowed, bluetooth)
+        assertEquals("Aucun badge associé.", refusal())
+        settings.badge = "badge address"
+        assertEquals(null, refusal())
+        assertEquals("Autorise les appareils à proximité.", refusal(allowed = false))
+        assertEquals("Active le Bluetooth.", refusal(bluetooth = false))
+        settings.badgeVersion = 0
+        assertEquals("Mets à jour le badge.", refusal())
+        settings.badgeVersion = 2
+        assertEquals("Mets à jour RELAIS.", refusal())
+        settings.linkOn = false
+        assertEquals("Liaison arrêtée.", refusal())
+        settings.needsRepair = true
+        assertEquals(REPAIR_TEXT, refusal())
+    }
+
+    @Test
+    fun theSignInNoticeRingsOnlyWhenTheAccountExpires() {
+        val waiting = Account.Waiting("u")
+        assertTrue(signInRings(account, Account.Expired))
+        // A restart of the app, then a cancelled sign-in: it was said already.
+        assertFalse(signInRings(null, Account.Expired))
+        assertFalse(signInRings(Account.Expired, Account.Expired))
+        assertFalse(signInRings(account, waiting))
+        assertFalse(signInRings(Account.None, Account.Expired))
+    }
+
+    @Test
     fun anApprovalIsKnownByItsChat() {
         assertEquals("chat1", chatOf("https://webui.example.test/c/chat1"))
     }

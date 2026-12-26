@@ -45,6 +45,15 @@ class Settings(private val prefs: SharedPreferences) {
         get() = prefs.getString("badge", null)
         set(v) = put("badge", v)
 
+    /** The version of a badge that does not speak ours, remembered while it sleeps. */
+    var badgeVersion: Int?
+        get() = prefs.getInt("badgeVersion", -1).takeIf { it >= 0 }
+        set(v) {
+            val edit = prefs.edit()
+            if (v == null) edit.remove("badgeVersion") else edit.putInt("badgeVersion", v)
+            edit.apply()
+        }
+
     var needsRepair: Boolean
         get() = prefs.getBoolean("needsRepair", false)
         set(v) = put("needsRepair", v)

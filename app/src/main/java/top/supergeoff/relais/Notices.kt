@@ -15,11 +15,17 @@ private const val SIGN_IN = 3
 /** The chat of an approval, which names its notification. */
 internal fun chatOf(url: String) = url.substringAfterLast('/')
 
+/** Whether the account has just expired: a restart or a cancelled sign-in does not say it again. */
+internal fun signInRings(last: Account?, now: Account) = now == Account.Expired && last is Account.In
+
 /** What must be seen even with the app closed, with sound. */
 class Notices(private val context: Context) {
     private val manager = context.getSystemService(NotificationManager::class.java).apply {
         createNotificationChannel(NotificationChannel(CHANNEL, "Alertes", NotificationManager.IMPORTANCE_DEFAULT))
     }
+
+    /** The last state of the account that was not a sign-in under way. */
+    private var settled: Account? = null
 
     /** The same approval may be told twice: it rings once. */
     fun approve(url: String) {
@@ -30,7 +36,12 @@ class Notices(private val context: Context) {
     }
 
     fun account(account: Account) {
+        // The notice stays while a new sign-in waits.
+        if (account is Account.Waiting) return
+        val rings = signInRings(settled, account)
+        settled = account
         if (account != Account.Expired) return manager.cancel(SIGN_IN)
+        if (!rings) return
         val open = PendingIntent.getActivity(
             context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )

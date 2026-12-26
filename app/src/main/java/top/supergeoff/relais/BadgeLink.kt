@@ -47,6 +47,8 @@ sealed interface LinkTest {
 
 private const val TEST_MS = 30_000L
 private const val SMALLEST_MTU = 23
+/** A fragment is 3 bytes shorter than the MTU, and an attribute holds 512 bytes at most. */
+private const val LARGEST_MTU = 515
 private const val NOT_FOUND = "Badge introuvable. Allume-le, puis recommence."
 
 /**
@@ -107,6 +109,8 @@ class BadgeSession(
             is ToPhone.Battery -> settings.battery = message.percent
             ToPhone.ForgetPhone -> {
                 settings.needsRepair = true
+                settings.badgeVersion = null
+                endTest(REPAIR_TEXT)
                 closed()
                 forgotten()
             }
@@ -123,7 +127,7 @@ class BadgeSession(
 
     @Synchronized
     fun mtu(value: Int) {
-        mtu = value
+        mtu = value.coerceAtMost(LARGEST_MTU)
     }
 
     @Synchronized
@@ -174,15 +178,24 @@ class BadgeSession(
         }
     }
 
+    /** A test under way cannot succeed any more. */
+    @Synchronized
+    fun endTest(reason: String) {
+        if (result.value != LinkTest.Running) return
+        testWrites = 0
+        result.value = LinkTest.Failed(reason)
+    }
+
     private fun tested() {
         if (result.value == LinkTest.Running) result.value = LinkTest.Done(now() - testedAt)
     }
 
     private fun hello(message: ToPhone.Hello) {
         enqueue(FromPhone.Hello(Wire.VERSION))
+        settings.badgeVersion = message.version.takeIf { it != Wire.VERSION }
         if (message.version != Wire.VERSION) {
             val status = if (message.version < Wire.VERSION) LinkStatus.UPDATE_BADGE else LinkStatus.UPDATE_APP
-            if (result.value == LinkTest.Running) result.value = LinkTest.Failed("${pill(status).word}.")
+            endTest("${pill(status).word}.")
             changed(status)
             return
         }
@@ -253,7 +266,7 @@ class BadgeLink(
     engine: Engine,
     private val handler: Handler,
     private val status: (LinkStatus) -> Unit,
-    private val problem: (String?) -> Unit,
+    private val problem: MutableStateFlow<String?>,
     private val ended: () -> Unit,
     test: MutableStateFlow<LinkTest>,
 ) {
@@ -282,6 +295,8 @@ class BadgeLink(
     private var connected = false
     private var setupStarted = false
     private var scan: ScanCallback? = null
+    /** The badge being associated, while Android removes the pairing it had. */
+    private var unbonding: BluetoothDevice? = null
 
     /** Read from any thread. */
     @Volatile var associating = false
@@ -299,14 +314,28 @@ class BadgeLink(
                     BluetoothAdapter.STATE_OFF -> {
                         if (associating) associationFailed("Active le Bluetooth")
                         handler.removeCallbacks(retry)
+                        session.endTest(BLUETOOTH_TEXT)
                         closeGatt()
-                        if (usable()) status(LinkStatus.BLUETOOTH_OFF)
+                        if (wantsLink(settings)) status(LinkStatus.BLUETOOTH_OFF)
                     }
-                    BluetoothAdapter.STATE_ON -> if (usable()) restartLater()
+                    BluetoothAdapter.STATE_ON -> {
+                        problem.compareAndSet(BLUETOOTH_TEXT, null)
+                        if (wantsLink(settings)) restartLater()
+                    }
                 }
                 return
             }
             val device = intent.device() ?: return
+            val removing = unbonding
+            if (device.address == removing?.address) {
+                // Asked for by the association itself: not a refusal. It goes on once the pairing is gone.
+                val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)
+                if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED && state == BluetoothDevice.BOND_NONE) {
+                    unbonding = null
+                    connect(removing, auto = false)
+                }
+                return
+            }
             if (device.address != gatt?.device?.address) return
             if (intent.action == ACTION_KEY_MISSING) return needsRepair()
             when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
@@ -338,24 +367,23 @@ class BadgeLink(
         }
     }
 
-    /** Whether there is a badge to reach, as the user wants it. */
-    private fun usable() = idleStatus(settings) == LinkStatus.WAITING
-
-    private fun idle() = status(idleStatus(settings))
+    private fun idle() = status(shownStatus(settings, bluetoothAllowed(context)))
 
     /** Waits for the badge, unless the link is already there or not wanted. */
     fun open() {
+        if (bluetoothAllowed(context)) problem.compareAndSet(PERMISSION_TEXT, null)
         if (!settings.linkOn) return stop()
         if (associating || gatt != null) return
         handler.removeCallbacks(retry)
         val address = settings.badge
         if (address == null || settings.needsRepair) return idle()
         if (!bluetoothAllowed(context)) {
-            problem("Autorise les appareils à proximité.")
-            return status(LinkStatus.OFF)
+            problem.value = PERMISSION_TEXT
+            return idle()
         }
         val adapter = adapter?.takeIf { it.isEnabled } ?: return status(LinkStatus.BLUETOOTH_OFF)
-        status(LinkStatus.WAITING)
+        problem.compareAndSet(BLUETOOTH_TEXT, null)
+        idle()
         // The bonded device knows that its address is a random static one.
         val device = adapter.bondedDevices.orEmpty().firstOrNull { it.address == address }
             ?: if (Build.VERSION.SDK_INT >= 33) {
@@ -370,6 +398,8 @@ class BadgeLink(
     fun stop() {
         val wasAssociating = associating
         associating = false
+        unbonding = null
+        session.endTest(testRefusal(settings, bluetoothAllowed(context), true) ?: "Liaison arrêtée.")
         stopScan()
         handler.removeCallbacks(retry)
         handler.removeCallbacks(bondTimeout)
@@ -391,18 +421,33 @@ class BadgeLink(
         handler.post(::associate)
     }
 
+    /** Ends the association under way, and goes back to the badge there was before. */
+    fun cancelAssociation() {
+        if (!associating) return
+        associating = false
+        unbonding = null
+        stopScan()
+        handler.removeCallbacks(bondTimeout)
+        closeGatt()
+        problem.value = null
+        open()
+        ended()
+    }
+
     private fun associate() {
         if (!associating) return
+        unbonding = null
+        settings.badgeVersion = null
         stopScan()
         handler.removeCallbacks(retry)
         handler.removeCallbacks(bondTimeout)
         closeGatt()
         val scanning = context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
         if (scanning != PackageManager.PERMISSION_GRANTED || !bluetoothAllowed(context)) {
-            return associationFailed("Autorise les appareils à proximité")
+            return associationFailed(PERMISSION_TEXT)
         }
         val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner
-            ?: return associationFailed("Active le Bluetooth")
+            ?: return associationFailed(BLUETOOTH_TEXT)
         status(LinkStatus.SEARCHING)
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -414,8 +459,8 @@ class BadgeLink(
                     if (scan !== found) return@post
                     stopScan()
                     status(LinkStatus.CONNECTING)
-                    connect(result.device, auto = false)
-                    if (associating) handler.postDelayed(bondTimeout, 60_000)
+                    handler.postDelayed(bondTimeout, 60_000)
+                    pair(result.device)
                 }
             }
 
@@ -429,10 +474,20 @@ class BadgeLink(
         handler.postDelayed(scanTimeout, 30_000)
     }
 
+    /**
+     * Android keeps its pairing when the badge loses its own, and encryption then fails for ever:
+     * the old one is removed before pairing.
+     */
+    private fun pair(device: BluetoothDevice) {
+        if (device.bondState != BluetoothDevice.BOND_BONDED) return connect(device, auto = false)
+        unbonding = device
+        if (!unpair(context, device.address)) associationFailed(UNPAIR_BY_HAND)
+    }
+
     /** Ends the link, then removes the pairing. */
     fun forget(address: String) {
         stop()
-        if (!unpair(context, address)) problem(UNPAIR_BY_HAND)
+        if (!unpair(context, address)) problem.value = UNPAIR_BY_HAND
     }
 
     fun test() {
@@ -454,18 +509,26 @@ class BadgeLink(
         stopScan()
         handler.removeCallbacks(bondTimeout)
         associating = false
+        unbonding = null
         closeGatt()
-        problem("$reason.")
-        settings.lastError = System.currentTimeMillis() to reason
+        report(reason.removeSuffix("."))
         idle()
         // The badge associated before, if any.
-        if (usable()) restartLater()
+        if (wantsLink(settings)) restartLater()
         ended()
+    }
+
+    private fun report(reason: String) {
+        problem.value = "$reason."
+        settings.lastError = System.currentTimeMillis() to reason
     }
 
     private fun needsRepair() {
         settings.needsRepair = true
+        if (associating) report(REPAIR_TEXT.removeSuffix("."))
+        session.endTest(REPAIR_TEXT)
         associating = false
+        unbonding = null
         handler.removeCallbacks(retry)
         handler.removeCallbacks(bondTimeout)
         closeGatt()
@@ -602,11 +665,12 @@ class BadgeLink(
                 // Subscribing needs the encrypted link: the badge is kept once it has succeeded.
                 subscribe(g, toPhone) {
                     if (associating) {
-                        associating = false
                         handler.removeCallbacks(bondTimeout)
+                        // Saved first: the service reads them once the association is over.
                         settings.badge = g.device.address
                         settings.needsRepair = false
-                        problem(null)
+                        associating = false
+                        problem.value = null
                         ended()
                     }
                 }
