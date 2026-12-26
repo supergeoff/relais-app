@@ -53,6 +53,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val AUDIO_WAIT = 5_000L
+private const val PLAY_WINDOW = 12_000L
+private const val RATE = 24_000
 private const val ACCOUNT = "watch-trial"
 private val ADDRESS = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
 
@@ -77,6 +79,11 @@ private object Main : CoroutineDispatcher() {
     override fun dispatch(context: CoroutineContext, block: Runnable) {
         handler.post(block)
     }
+}
+
+/** The way to open the audio of the device. */
+enum class Way(val label: String) {
+    QUIET("sans appel"), CALL("avec appel"), INCOMING("avec appel entrant"), SIMPLE("appel simple")
 }
 
 /** Why a try ends before the tone was played. */
@@ -106,6 +113,11 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
 
     /** Told the address of each audio state change of the current try. */
     private var watched: BluetoothDevice? = null
+
+    /** Of the current try: samples of the tone played, and closings of the audio before the release. */
+    private var played = 0L
+    private var closings = 0
+    private var counting = false
 
     private val profile = object : BluetoothProfile.ServiceListener {
         override fun onServiceConnected(which: Int, proxy: BluetoothProfile) {
@@ -137,6 +149,12 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
                     else -> "inconnu"
                 }
                 val other = if (device == watched) "" else " (autre appareil)"
+                val previous = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
+                if (counting && device == watched && previous == BluetoothHeadset.STATE_AUDIO_CONNECTED &&
+                    state == "fermé"
+                ) {
+                    closings++
+                }
                 log("audio mains libres $state : ${name(device)}$other")
             } else {
                 changed()
@@ -187,24 +205,29 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         log("$moment, appareil d'appel vu par Android : ${names.joinToString().ifEmpty { "aucun" }}")
     }
 
-    fun start(device: BluetoothDevice, withCall: Boolean) {
+    fun start(device: BluetoothDevice, way: Way) {
         if (busy || closed) return
         lines.clear()
         since = SystemClock.elapsedRealtime()
         stopReason = null
         watched = device
+        played = 0
+        closings = 0
+        counting = true
         job = scope.launch {
             val cleanups = ArrayDeque<() -> Unit>()
             try {
-                log("demande ${if (withCall) "avec" else "sans"} appel : ${name(device)}")
+                log("demande ${way.label} : ${name(device)}")
                 if (audio.mode != AudioManager.MODE_NORMAL) {
                     throw Stop("un appel ou un autre usage vocal est en cours (mode ${audio.mode})")
                 }
                 val proxy = headset ?: throw Stop("service mains libres indisponible")
-                if (!withCall) {
+                if (way == Way.QUIET) {
                     recognition(proxy, device, cleanups)
+                } else if (way == Way.SIMPLE) {
+                    simple(proxy, device, cleanups)
                 } else if (Build.VERSION.SDK_INT >= 34) {
-                    call(device, cleanups)
+                    call(proxy, device, way == Way.INCOMING, cleanups)
                 }
             } catch (stop: Stop) {
                 log("arrêt : ${stop.message}")
@@ -214,6 +237,7 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
             } catch (error: RuntimeException) {
                 log("arrêt : erreur ${error.javaClass.simpleName} : ${error.message}")
             } finally {
+                counting = false
                 while (cleanups.isNotEmpty()) {
                     runCatching(cleanups.removeLast()).onFailure { log("libération : ${it.javaClass.simpleName} : ${it.message}") }
                 }
@@ -222,7 +246,13 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
             logSeen("fin")
             delay(3_000)
             logSeen("3 s après la fin (mode audio ${audio.mode})")
-        }.also { it.invokeOnCompletion { main.post(changed) } }
+        }.also {
+            it.invokeOnCompletion {
+                counting = false
+                log("Bilan : ${played * 1000 / RATE} ms de son joués sur la montre, $closings fermetures")
+                main.post(changed)
+            }
+        }
         changed()
     }
 
@@ -257,7 +287,7 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         }
         if (!started) throw Stop("la reconnaissance vocale est refusée")
 
-        var open = waitFor(1_500) { proxy.isAudioConnected(device) }
+        val open = waitFor(1_500) { proxy.isAudioConnected(device) }
         log(if (open) "son de l'appareil ouvert" else "son pas encore ouvert, piste muette vers l'appareil")
         var offered: AudioDeviceInfo? = null
         var listed: AudioDeviceInfo? = null
@@ -274,15 +304,29 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         } else {
             log("setCommunicationDevice : ${audio.setCommunicationDevice(target)}")
         }
-        val linked = {
-            val now = proxy.isAudioConnected(device)
-            if (now && !open) log("son de l'appareil ouvert")
-            open = open || now
-            now
+        play(device, target.takeIf { preferred }, cleanups, { proxy.isAudioConnected(device) })
+    }
+
+    /** The mode and the communication device of a call, without any call. */
+    private suspend fun simple(proxy: BluetoothHeadset, device: BluetoothDevice, cleanups: ArrayDeque<() -> Unit>) {
+        fun target() = audio.availableCommunicationDevices.firstOrNull { it.isFor(device) }
+        cleanups.addLast {
+            audio.clearCommunicationDevice()
+            audio.mode = AudioManager.MODE_NORMAL
         }
-        play(device, target.takeIf { preferred }, cleanups, linked) {
-            if (!linked() && open) "le son de l'appareil s'est fermé" else null
+        audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        log("mode audio demandé : communication")
+        fun select(): Boolean {
+            val wanted = target() ?: return false
+            log("setCommunicationDevice : ${audio.setCommunicationDevice(wanted)}")
+            return true
         }
+        if (!select()) throw Stop("cet appareil n'est pas proposé pour les appels")
+        play(device, null, cleanups, { proxy.isAudioConnected(device) }, reopen = {
+            // The same device asked twice changes nothing: given back first.
+            audio.clearCommunicationDevice()
+            if (!select()) log("appareil plus proposé pour les appels")
+        })
     }
 
     /** What Telecom says of one call. */
@@ -330,7 +374,12 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
     }
 
     @TargetApi(34)
-    private suspend fun call(device: BluetoothDevice, cleanups: ArrayDeque<() -> Unit>) {
+    private suspend fun call(
+        proxy: BluetoothHeadset,
+        device: BluetoothDevice,
+        incoming: Boolean,
+        cleanups: ArrayDeque<() -> Unit>,
+    ) {
         val telecom = context.getSystemService(TelecomManager::class.java)
         val handle = PhoneAccountHandle(ComponentName(context, WatchCallService::class.java), ACCOUNT)
         telecom.registerPhoneAccount(
@@ -366,7 +415,8 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
                 WatchCallService.stop(context)
             }
         }
-        val attributes = CallAttributes.Builder(handle, CallAttributes.DIRECTION_OUTGOING, "RELAIS", Uri.parse("sip:relais"))
+        val direction = if (incoming) CallAttributes.DIRECTION_INCOMING else CallAttributes.DIRECTION_OUTGOING
+        val attributes = CallAttributes.Builder(handle, direction, "RELAIS", Uri.parse("sip:relais"))
             .setCallType(CallAttributes.AUDIO_CALL)
             .build()
         telecom.addCall(
@@ -383,20 +433,31 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
                     // Within 5 s of the call, as Telecom requires.
                     WatchCallService.onHangUp = { stopReason = "raccroché depuis la notification" }
                     try {
-                        context.startForegroundService(Intent(context, WatchCallService::class.java))
+                        val service = Intent(context, WatchCallService::class.java)
+                        if (incoming) service.action = WatchCallService.INCOMING
+                        context.startForegroundService(service)
                     } catch (error: RuntimeException) {
                         call.error = "service d'appel refusé : ${error.javaClass.simpleName} : ${error.message}"
                     }
                 }
             },
             object : CallControlCallback {
-                override fun onSetActive(done: Consumer<Boolean>) = done.accept(true)
+                override fun onSetActive(done: Consumer<Boolean>) {
+                    log("Telecom : appel à reprendre")
+                    done.accept(true)
+                }
+
                 override fun onSetInactive(done: Consumer<Boolean>) {
                     stopReason = "appel mis en attente par le système"
                     done.accept(true)
                 }
 
-                override fun onAnswer(videoState: Int, done: Consumer<Boolean>) = done.accept(true)
+                override fun onAnswer(videoState: Int, done: Consumer<Boolean>) {
+                    log("appel décroché par le système ou l'appareil")
+                    call.active = true
+                    done.accept(true)
+                }
+
                 override fun onDisconnect(cause: DisconnectCause, done: Consumer<Boolean>) {
                     stopReason = "raccroché par le système ou l'appareil (code ${cause.code})"
                     done.accept(true)
@@ -424,69 +485,79 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
         call.error?.let { throw Stop(it) }
         val control = call.control ?: throw Stop("appel absent")
         log("appel ajouté")
-        control.setActive(context.mainExecutor, outcome<Void?>({ call.error = "setActive refusé : $it" }) { call.active = true })
-        if (!waitFor(AUDIO_WAIT) { call.active || call.error != null }) throw Stop("setActive sans réponse après 5 s")
+        if (incoming) {
+            log("appel entrant, décroché dans 1 s")
+            if (!waitFor(1_000) { call.active }) {
+                log("demande answer")
+                control.answer(
+                    CallAttributes.AUDIO_CALL,
+                    context.mainExecutor,
+                    outcome<Void?>({ call.error = "answer refusé : $it" }) { call.active = true },
+                )
+            }
+        } else {
+            log("demande setActive")
+            control.setActive(context.mainExecutor, outcome<Void?>({ call.error = "setActive refusé : $it" }) { call.active = true })
+        }
+        if (!waitFor(AUDIO_WAIT) { call.active || call.error != null }) throw Stop("appel pas actif après 5 s")
         call.error?.let { throw Stop(it) }
         log("appel actif")
+        // The notification of an ongoing call takes the place of the ringing one.
+        if (incoming) context.startService(Intent(context, WatchCallService::class.java))
 
         fun wanted() = call.endpoints.firstOrNull {
             it.endpointType == CallEndpoint.TYPE_BLUETOOTH && it.endpointName.toString() in names(device)
         }
         if (!waitFor(3_000) { wanted() != null }) throw Stop("Telecom ne propose pas cet appareil")
         val endpoint = wanted() ?: throw Stop("Telecom ne propose plus cet appareil")
-        fun onEndpoint() = call.current?.identifier == endpoint.identifier
-        // Telecom may report a failure after 2 s although the switch lands just after: only the endpoint
-        // counts, with one more request if it stays wrong.
-        var asked = SystemClock.elapsedRealtime()
-        var patience = 4_000L
-        var requests = 0
+        fun onEndpoint() = call.current?.let {
+            it.endpointType == CallEndpoint.TYPE_BLUETOOTH && it.endpointName.toString() in names(device)
+        } == true
         fun request() {
-            requests++
-            asked = SystemClock.elapsedRealtime()
+            log("demande de sortie : ${describe(endpoint)}")
+            val asked = wanted() ?: endpoint
             control.requestCallEndpointChange(
-                endpoint,
+                asked,
                 context.mainExecutor,
-                outcome<Void?>({
-                    log("changement de sortie en erreur : $it")
-                    asked = SystemClock.elapsedRealtime()
-                    patience = 1_000
-                }) {
+                outcome<Void?>({ log("changement de sortie en erreur : $it") }) {
                     // No event comes if it already was the current one.
-                    call.current = endpoint
+                    call.current = asked
                     log("changement de sortie accepté")
                 },
             )
         }
-        request()
-        val switched = waitFor(10_000) {
-            if (!onEndpoint() && requests < 2 && SystemClock.elapsedRealtime() - asked >= patience) {
-                log("sortie toujours différente, nouvelle demande")
-                request()
-            }
-            onEndpoint()
-        }
-        if (!switched) throw Stop("sortie inchangée après 10 s")
+        waitFor(500) { false }
+        // An answered call may still be seen as ringing for a moment.
+        waitFor(1_500) { audio.mode != AudioManager.MODE_RINGTONE }
+        if (onEndpoint()) log("Telecom envoie déjà sur l'appareil, rien à demander") else request()
 
         // No preferred nor communication device: Telecom alone routes the sound of its calls.
-        play(device, null, cleanups, { true }) { if (onEndpoint()) null else "Telecom a changé de sortie" }
+        play(
+            device, null, cleanups, { proxy.isAudioConnected(device) },
+            moved = { if (onEndpoint()) null else "Telecom envoie ailleurs" },
+            reopen = ::request,
+        )
 
+        counting = false
+        log("demande de raccrochage")
         hang(control)
         waitFor(2_000) { call.hungUp }
     }
 
     /**
-     * Writes silence until the track is routed to [device], then the tone, and stops as soon as it goes
-     * elsewhere: the tone is never heard on another output.
+     * Writes silence, and the tone only while the audio of [device] is open and the track is routed to
+     * it: the tone is never heard on another output. A closed link or a sound [moved] elsewhere is asked
+     * for again with [reopen], three times at most; without it, a link that closes ends the try.
      */
     private suspend fun play(
         device: BluetoothDevice,
         preferred: AudioDeviceInfo?,
         cleanups: ArrayDeque<() -> Unit>,
         linked: () -> Boolean,
-        problem: () -> String?,
+        moved: () -> String? = { null },
+        reopen: (() -> Unit)? = null,
     ) {
-        val rate = 24_000
-        val least = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val least = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -496,87 +567,113 @@ class WatchTrial(private val context: Context, private val changed: () -> Unit) 
             )
             .setAudioFormat(
                 AudioFormat.Builder()
-                    .setSampleRate(rate)
+                    .setSampleRate(RATE)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build(),
             )
-            .setBufferSizeInBytes(maxOf(least, rate / 10 * 2))
+            .setBufferSizeInBytes(maxOf(least, RATE / 10 * 2))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        var toned = false
+        fun head() = track.playbackHeadPosition.toLong() and 0xffffffffL
+        fun onTarget() = track.routedDevice?.isFor(device) == true
+
+        val zeros = ByteArray(RATE / 10 * 2)
+        // Silence around the tone: a link just opened may swallow the first samples, and what is still on
+        // its way when it closes is then silence.
+        val pause = ByteArray(RATE * 2 * 3 / 10)
+        val tone = tone()
+        var queue = ByteArray(0)
+        var offset = 0
+        var written = 0L
+
+        /** Where the tone starts in the track, or null while it is silent. */
+        var from: Long? = null
+        var before = 0L
+        fun count() {
+            from?.let { played = before + (head() - it).coerceIn(0, TONE_SAMPLES - before) }
+        }
         fun silence() {
+            count()
+            runCatching {
+                track.pause()
+                track.flush()
+                track.play()
+                written = head()
+            }
+            from = null
+            before = played
+        }
+        val rerouted = AudioRouting.OnRoutingChangedListener {
+            if (from != null && !onTarget()) {
+                silence()
+                log("son coupé, routedDevice : ${routed(track)}")
+            }
+        }
+        cleanups.addLast {
+            count()
+            from = null
             runCatching {
                 track.pause()
                 track.flush()
             }
-        }
-        fun onTarget() = track.routedDevice?.isFor(device) == true
-        val moved = AudioRouting.OnRoutingChangedListener {
-            if (toned && !onTarget()) {
-                silence()
-                stopReason = "le son partait ailleurs : ${routed(track)}"
-            }
-        }
-        cleanups.addLast {
-            silence()
-            track.removeOnRoutingChangedListener(moved)
+            track.removeOnRoutingChangedListener(rerouted)
             track.release()
         }
         if (preferred != null) log("setPreferredDevice : ${track.setPreferredDevice(preferred)}")
-        track.addOnRoutingChangedListener(moved, main)
-        track.setStartThresholdInFrames(rate / 50)
+        track.addOnRoutingChangedListener(rerouted, main)
+        track.setStartThresholdInFrames(RATE / 50)
         track.play()
 
-        val zeros = ByteArray(rate / 10 * 2)
-        var written = 0L
-        fun push(bytes: ByteArray, offset: Int, length: Int): Int {
-            val taken = track.write(bytes, offset, length, AudioTrack.WRITE_NON_BLOCKING)
+        fun push(bytes: ByteArray, at: Int): Int {
+            val taken = track.write(bytes, at, bytes.size - at, AudioTrack.WRITE_NON_BLOCKING)
             if (taken < 0) throw Stop("écriture du son refusée ($taken)")
             written += taken / 2
             return taken
         }
-        // The silence may be what opens the link.
-        val opened = waitFor(AUDIO_WAIT) {
-            push(zeros, 0, zeros.size)
-            onTarget() && linked()
-        }
-        log("routedDevice : ${routed(track)}")
-        val confirmed = onTarget()
-        if (confirmed && !opened) log("liaison toujours fermée, le son est joué quand même")
-        if (!confirmed) throw Stop("la sortie voulue n'est pas confirmée, rien n'a été joué")
-        log("sortie confirmée : ${name(device)}")
-
-        fun check() {
-            problem()?.let {
-                silence()
-                throw Stop(it)
-            }
-            if (!onTarget()) {
-                silence()
-                throw Stop("le son partait ailleurs : ${routed(track)}")
-            }
+        var opened = closings > 0
+        var state: String? = null
+        var requests = 0
+        var asked = SystemClock.elapsedRealtime()
+        val whole = waitFor(PLAY_WINDOW) {
             if (audio.mode == AudioManager.MODE_IN_CALL || audio.mode == AudioManager.MODE_RINGTONE) {
                 silence()
                 throw Stop("un appel téléphonique arrive")
             }
+            val open = linked()
+            opened = opened || open
+            val elsewhere = moved()
+            val wait = elsewhere
+                ?: if (!open) "liaison fermée" else if (!onTarget()) "routedDevice ${routed(track)}" else null
+            if (wait == null) {
+                if (from == null) {
+                    log(if (before == 0L) "son lancé sur ${name(device)}" else "son repris sur ${name(device)}")
+                    from = written + pause.size / 2
+                    queue = pause + tone.copyOfRange(before.toInt() * 2, tone.size) + pause
+                    offset = 0
+                }
+                // All that the track accepts: small writes at this pace would leave it starved.
+                if (offset < queue.size) offset += push(queue, offset)
+                count()
+            } else {
+                if (from != null) silence()
+                if (wait != state) log("silence : $wait")
+                push(zeros, 0)
+                val lost = elsewhere != null || (opened && !open)
+                if (lost && reopen == null && !open) throw Stop("le son de l'appareil s'est fermé")
+                if (lost && reopen != null && requests < 3 && SystemClock.elapsedRealtime() - asked >= 1_000) {
+                    requests++
+                    asked = SystemClock.elapsedRealtime()
+                    log("nouvelle demande $requests sur 3")
+                    reopen()
+                }
+            }
+            state = wait
+            from != null && offset == queue.size && head() >= written
         }
-        // A moment of silence first: a link just opened may swallow the first samples.
-        // And some after it: what is still on its way when the link closes is then silence.
-        val pause = ByteArray(rate * 2 * 3 / 10)
-        val tone = pause + tone() + pause
-        var offset = 0
-        val whole = waitFor(6_000) {
-            check()
-            toned = true
-            // All that the track accepts: small writes at this pace would leave it starved.
-            if (offset < tone.size) offset += push(tone, offset, tone.size - offset)
-            offset == tone.size && (track.playbackHeadPosition.toLong() and 0xffffffffL) >= written
-        }
-        if (!whole) throw Stop("le son n'a pas été joué en entier")
-        log("son joué en entier, routedDevice : ${routed(track)}")
-        // The routing changes that the end of the call brings are no longer a failure.
-        toned = false
+        log(if (whole) "son joué en entier" else "fin des ${PLAY_WINDOW / 1000} s, son incomplet")
+        log("routedDevice : ${routed(track)}")
+        // The routing changes that the end brings are no longer a failure.
         silence()
     }
 
@@ -609,26 +706,38 @@ class WatchCallService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             HANG_UP -> onHangUp?.invoke()
+            // The app answers by itself.
+            ANSWER -> Unit
             STOP -> {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-            else -> startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
+            else -> startForeground(
+                NOTIFICATION,
+                notification(intent?.action == INCOMING),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL,
+            )
         }
         return START_NOT_STICKY
     }
 
-    private fun notification(): Notification {
+    private fun notification(incoming: Boolean): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             // Low: the notification itself must make no sound on the phone.
             NotificationChannel(CHANNEL, "Essai d'appel", NotificationManager.IMPORTANCE_LOW),
         )
-        val hangUp = PendingIntent.getService(
-            this, 0, Intent(this, WatchCallService::class.java).setAction(HANG_UP), PendingIntent.FLAG_IMMUTABLE,
+        fun send(action: String) = PendingIntent.getService(
+            this, 0, Intent(this, WatchCallService::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE,
         )
+        val caller = Person.Builder().setName("RELAIS").build()
+        val style = if (incoming) {
+            Notification.CallStyle.forIncomingCall(caller, send(HANG_UP), send(ANSWER))
+        } else {
+            Notification.CallStyle.forOngoingCall(caller, send(HANG_UP))
+        }
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
-            .setStyle(Notification.CallStyle.forOngoingCall(Person.Builder().setName("RELAIS").build(), hangUp))
+            .setStyle(style)
             .setCategory(Notification.CATEGORY_CALL)
             .build()
     }
@@ -638,6 +747,8 @@ class WatchCallService : Service() {
         private const val NOTIFICATION = 90
         private const val HANG_UP = "top.supergeoff.relais.HANG_UP"
         private const val STOP = "top.supergeoff.relais.STOP"
+        private const val ANSWER = "top.supergeoff.relais.ANSWER"
+        const val INCOMING = "top.supergeoff.relais.INCOMING"
 
         var onHangUp: (() -> Unit)? = null
 

@@ -11,6 +11,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
+private const val IDLE = "Touche une sortie pour l'entendre."
+
 /** Temporary screen to hear each output of the phone. To be deleted with its button and manifest entry. */
 class SoundTrialActivity : Activity() {
     private lateinit var ui: Ui
@@ -25,7 +27,7 @@ class SoundTrialActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
-        status = ui.text("Touche une sortie pour l'entendre.", 14, 400)
+        status = ui.text(IDLE, 14, 400)
         list = ui.column(8)
         hands = ui.column(8)
         journal = ui.text("", 12, 500).apply { setTextIsSelectable(true) }
@@ -94,11 +96,20 @@ class SoundTrialActivity : Activity() {
             )
             val free = !watched.busy && !playing
             val available = Build.VERSION.SDK_INT >= 34
-            val quiet = ui.button("Sans appel") { watched.start(device, false) }.apply { isEnabled = free }
-            val call = ui.button(if (available) "Avec appel" else "Avec appel : Android 14 requis") {
-                watched.start(device, true)
-            }.apply { isEnabled = free && available }
-            hands.addView(ui.column(4, quiet, call))
+            fun tryButton(label: String, way: Way, enabled: Boolean) = ui.button(label) {
+                status.text = IDLE
+                watched.start(device, way)
+            }.apply { isEnabled = free && enabled }
+            val since = if (available) "" else " : Android 14 requis"
+            hands.addView(
+                ui.column(
+                    4,
+                    tryButton("Sans appel", Way.QUIET, true),
+                    tryButton("Avec appel$since", Way.CALL, available),
+                    tryButton("Avec appel entrant$since", Way.INCOMING, available),
+                    tryButton("Appel simple", Way.SIMPLE, watched.seen(device)),
+                ),
+            )
         }
     }
 
