@@ -22,6 +22,7 @@
     <color name="destructive_surface">#FDE4E1</color>
     <color name="destructive_pressed">#FBD2CD</color>
     <color name="destructive_border">#47B3130B</color>
+    <color name="switch_bg_off">#8A8A8A</color>
     <color name="focus">#1F5FE0</color>
     <bool name="light_bars">true</bool>
 

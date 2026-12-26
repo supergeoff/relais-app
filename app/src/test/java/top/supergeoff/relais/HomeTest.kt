@@ -1,0 +1,227 @@
+package top.supergeoff.relais
+
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+import top.supergeoff.relais.ui.Fix
+import top.supergeoff.relais.ui.Health
+import top.supergeoff.relais.ui.NoticeText
+import top.supergeoff.relais.ui.Step
+import top.supergeoff.relais.ui.Tone
+import top.supergeoff.relais.ui.badgeDetail
+import top.supergeoff.relais.ui.home
+import top.supergeoff.relais.ui.lastErrorText
+import top.supergeoff.relais.ui.problemNotice
+
+/** One test per situation of the mockup's home page. */
+class HomeTest {
+    private val settings = Settings(MemoryPreferences())
+    private val account = Account.In("Camille", "https://chat.exemple.fr")
+    private val good = Health(bluetooth = true, notifications = true, battery = true)
+
+    private fun at(day: Int, hour: Int, minute: Int) =
+        ZonedDateTime.of(2026, 12, day, hour, minute, 0, 0, ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    private val now = at(26, 10, 0)
+
+    private fun home(
+        account: Account = this.account,
+        status: LinkStatus = LinkStatus.WAITING,
+        version: String? = "0.14.2",
+        health: Health = good,
+    ) = home(account, status, settings, version, health, now)
+
+    private fun associated() {
+        settings.badge = "badge address"
+        settings.battery = 82
+        settings.lastWake = at(26, 9, 12)
+        settings.server = "https://chat.exemple.fr"
+    }
+
+    @Test
+    fun firstLaunch() {
+        val home = home(Account.None, LinkStatus.NO_BADGE, null, Health(false, false, false))
+        assertEquals("Aucun badge", home.pill)
+        assertEquals(Step.SIGN_IN, home.step)
+        assertNull(home.notice)
+    }
+
+    @Test
+    fun signingInThroughTheBrowser() {
+        val home = home(Account.Waiting("https://chat.exemple.fr/auth"), LinkStatus.NO_BADGE, null)
+        assertEquals("Aucun badge", home.pill)
+        assertEquals(Step.WAIT_BROWSER, home.step)
+        assertNull(home.notice)
+    }
+
+    @Test
+    fun accountLinkedBadgeToAssociate() {
+        val home = home(status = LinkStatus.NO_BADGE)
+        assertEquals("Aucun badge", home.pill)
+        assertEquals(Step.PAIR, home.step)
+        assertEquals("Camille, chat.exemple.fr", home.account)
+        assertNull(home.notice)
+    }
+
+    @Test
+    fun associationCode() {
+        val home = home(status = LinkStatus.PAIRING)
+        assertEquals("Association", home.pill)
+        assertEquals(Step.PAIR, home.step)
+        assertEquals(NoticeText("Tape le code à six chiffres affiché sur le badge.", Tone.NEUTRAL), home.notice)
+    }
+
+    @Test
+    fun everythingIsReady() {
+        associated()
+        val home = home()
+        assertEquals("En attente", home.pill)
+        assertEquals(Tone.NEUTRAL, home.tone)
+        assertEquals(Step.READY, home.step)
+        assertNull(home.notice)
+        assertEquals("Dernier réveil à 09:12, batterie à 82 %", home.badge)
+        assertEquals("Camille, chat.exemple.fr", home.account)
+        assertEquals("Celui de mon compte, son discret", home.conversation)
+    }
+
+    @Test
+    fun conversationUnderWay() {
+        associated()
+        val home = home(status = LinkStatus.LINKED)
+        assertEquals("Relié", home.pill)
+        assertEquals(Tone.SUCCESS, home.tone)
+        assertEquals("Relié, batterie à 82 %", home.badge)
+    }
+
+    @Test
+    fun aPhoneSettingToCorrect() {
+        associated()
+        val home = home(health = good.copy(battery = false))
+        assertEquals(
+            NoticeText("L'économiseur de batterie peut couper la liaison avec le badge.", Tone.WARNING, Fix.BATTERY),
+            home.notice,
+        )
+    }
+
+    @Test
+    fun anApprovalIsAskedLikeAConversation() {
+        associated()
+        val home = home(status = LinkStatus.LINKED)
+        assertEquals("Relié", home.pill)
+        assertNull(home.notice)
+    }
+
+    @Test
+    fun signedOut() {
+        associated()
+        val home = home(Account.None, version = null)
+        assertEquals("En attente", home.pill)
+        assertEquals(Step.SIGN_IN, home.step)
+        assertNull(home.notice)
+        assertEquals("Dernier réveil à 09:12, batterie à 82 %", home.badge)
+    }
+
+    @Test
+    fun theSessionExpired() {
+        associated()
+        val home = home(Account.Expired, version = null)
+        assertEquals("En attente", home.pill)
+        assertEquals(Step.SIGN_IN, home.step)
+        assertEquals(
+            NoticeText("Ta session a expiré. Reconnecte-toi pour reparler au badge.", Tone.DANGER),
+            home.notice,
+        )
+    }
+
+    @Test
+    fun aNewerServer() {
+        associated()
+        val home = home(version = "0.15.0")
+        assertEquals(
+            NoticeText(
+                "Ton serveur est en version 0.15.0. RELAIS a été vérifiée avec la 0.14.2. " +
+                    "Lance l'essai d'appel pour contrôler.",
+                Tone.WARNING,
+                Fix.TRY_CALL,
+            ),
+            home.notice,
+        )
+    }
+
+    @Test
+    fun theBadgeIsToAssociateAgain() {
+        associated()
+        settings.needsRepair = true
+        val home = home(status = LinkStatus.REPAIR)
+        assertEquals("À associer", home.pill)
+        assertEquals(Tone.DANGER, home.tone)
+        assertEquals(Step.PAIR, home.step)
+        assertEquals(
+            NoticeText("Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau.", Tone.DANGER, Fix.ASSOCIATE),
+            home.notice,
+        )
+    }
+
+    @Test
+    fun oneMessageInTheOrderOfPriority() {
+        associated()
+        settings.needsRepair = true
+        val bad = Health(false, false, false)
+        fun text(account: Account = this.account, status: LinkStatus = LinkStatus.REPAIR, health: Health = bad) =
+            home(account, status, "0.15.0", health).notice!!.text
+        assertEquals("Ta session a expiré. Reconnecte-toi pour reparler au badge.", text(Account.Expired))
+        assertEquals("Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau.", text())
+        settings.needsRepair = false
+        assertEquals("Mets à jour le badge.", text(status = LinkStatus.UPDATE_BADGE))
+        assertEquals("Mets à jour RELAIS.", text(status = LinkStatus.UPDATE_APP))
+        assertEquals("Autorise les appareils à proximité.", text(status = LinkStatus.WAITING))
+        assertEquals(Fix.TRY_CALL, home(version = "0.15.0").notice!!.fix)
+    }
+
+    @Test
+    fun theLinesOfTheHomePage() {
+        associated()
+        settings.linkOn = false
+        assertEquals("Liaison arrêtée", home(status = LinkStatus.OFF).badge)
+        settings.linkOn = true
+        settings.battery = null
+        settings.lastWake = at(24, 18, 5)
+        assertEquals("Dernier réveil le 24/12 à 18:05", home().badge)
+        settings.lastWake = null
+        assertEquals("Pas encore réveillé", home().badge)
+        settings.model = "Modèle rapide"
+        settings.mode = Mode.LOUD
+        assertEquals("Modèle rapide, son sur le téléphone", home().conversation)
+        settings.device = Chosen("address", "Écouteurs")
+        assertEquals("Modèle rapide, son sur Écouteurs", home().conversation)
+        assertEquals("chat.exemple.fr", home(Account.In("", "https://chat.exemple.fr/")).account)
+    }
+
+    @Test
+    fun theBadgePageSaysSinceWhenOrThatTheLinkIsOff() {
+        associated()
+        assertEquals("Dernier réveil à 09:12", badgeDetail(settings, LinkStatus.WAITING, now))
+        assertEquals("Relié depuis 09:12", badgeDetail(settings, LinkStatus.LINKED, now))
+        settings.linkOn = false
+        assertEquals("Le badge ne peut pas joindre le téléphone", badgeDetail(settings, LinkStatus.OFF, now))
+    }
+
+    @Test
+    fun theLastError() {
+        assertEquals("Aucune", lastErrorText(null, now))
+        assertEquals("Pas de réseau, aujourd'hui à 08:12", lastErrorText(at(26, 8, 12) to "Pas de réseau", now))
+        assertEquals("Pas de réseau, le 24/12 à 08:12", lastErrorText(at(24, 8, 12) to "Pas de réseau", now))
+    }
+
+    @Test
+    fun aProblemOfTheBadgeIsSaidWhenNothingMoreUrgentIs() {
+        val newer = NoticeText("new", Tone.WARNING, Fix.TRY_CALL)
+        val urgent = NoticeText("expired", Tone.DANGER)
+        assertEquals(NoticeText("Badge introuvable.", Tone.DANGER), problemNotice(null, "Badge introuvable."))
+        assertEquals("Badge introuvable.", problemNotice(newer, "Badge introuvable.")!!.text)
+        assertEquals(urgent, problemNotice(urgent, "Badge introuvable."))
+        assertNull(problemNotice(null, null))
+    }
+}

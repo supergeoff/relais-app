@@ -2,7 +2,6 @@ package top.supergeoff.relais
 
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -185,17 +184,5 @@ class RouteTest {
         assertFalse(lost(media(buds), removed = setOf(watch.id), noisy = false))
         assertFalse(lost(media(phone), removed = emptySet(), noisy = true))
         assertFalse(lost(Route.Silent, removed = setOf(buds.id), noisy = true))
-    }
-
-    @Test
-    fun theTrialSoundIsTwoSoftSecondsThatFade() {
-        val pcm = tone()
-        val samples = List(pcm.size / 2) { ((pcm[it * 2].toInt() and 0xff) or (pcm[it * 2 + 1].toInt() shl 8)) }
-        assertEquals(TONE_SAMPLES, samples.size)
-        assertEquals(48_000, TONE_SAMPLES)
-        assertTrue(samples.max() in 3_000..3_277)
-        assertEquals(0, samples.first())
-        assertTrue(samples.takeLast(24).all { kotlin.math.abs(it) < 100 })
-        assertArrayEquals(pcm, tone())
     }
 }

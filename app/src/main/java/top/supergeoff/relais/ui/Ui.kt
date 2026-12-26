@@ -1,4 +1,4 @@
-package top.supergeoff.relais
+package top.supergeoff.relais.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -13,6 +13,10 @@ import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.StateListDrawable
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.Editable
+import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.text.TextUtils
 import android.text.style.ReplacementSpan
 import android.util.TypedValue
@@ -20,13 +24,18 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.graphics.drawable.LayerDrawable
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.Switch
 import android.widget.TextView
-
-/** What a colour says, always with a word beside it. */
-enum class Tone { NEUTRAL, SUCCESS, WARNING, DANGER }
+import top.supergeoff.relais.R
 
 /** The Stack UI components of the screen, with the measures of dictee. */
 class Ui(private val context: Context) {
@@ -132,6 +141,147 @@ class Ui(private val context: Context) {
         }
     }
 
+    fun switch(label: String, on: Boolean, flip: (Boolean) -> Unit) = Switch(context).apply {
+        isChecked = on
+        contentDescription = label
+        showText = false
+        minHeight = dp(48)
+        switchMinWidth = dp(44)
+        trackDrawable = StateListDrawable().apply {
+            fun track(fill: Int) = box(fill, 12).apply { setSize(dp(44), dp(24)) }
+            addState(intArrayOf(android.R.attr.state_checked), track(R.color.primary))
+            addState(intArrayOf(), track(R.color.switch_bg_off))
+        }
+        thumbDrawable = InsetDrawable(
+            GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color(R.color.card))
+                setSize(dp(18), dp(18))
+            },
+            dp(3),
+        )
+        background = null
+        setOnCheckedChangeListener { _, checked -> flip(checked) }
+    }
+
+    /** Choices side by side. Each one is 48 dp high to the finger, 40 to the eye. */
+    fun segmented(label: String, options: List<String>, selected: Int, choose: (Int) -> Unit) =
+        LinearLayout(context).apply {
+            background = box(R.color.muted, 12)
+            setPadding(dp(4), 0, dp(4), 0)
+            contentDescription = label
+            options.forEachIndexed { index, option ->
+                val choice = RadioButton(context).apply {
+                    text = option
+                    buttonDrawable = null
+                    gravity = Gravity.CENTER
+                    isChecked = index == selected
+                    style(13, 600, if (index == selected) R.color.foreground else R.color.muted_foreground, 1.1f)
+                    val fill = if (index == selected) box(R.color.card, 8, R.color.border) else box(android.R.color.transparent, 8)
+                    background = InsetDrawable(fill, dp(2), dp(4), dp(2), dp(4))
+                    setPadding(dp(4), 0, dp(4), 0)
+                    minHeight = dp(48)
+                    setOnClickListener { choose(index) }
+                }
+                addView(choice, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }
+        }
+
+    /** One line of a list of choices, with its round mark. */
+    fun option(name: String, detail: String?, selected: Boolean, choose: () -> Unit) = RadioButton(context).apply {
+        val label = SpannableString(if (detail == null) name else "$name\n$detail")
+        if (detail != null) {
+            label.setSpan(RelativeSizeSpan(13f / 15f), name.length, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            label.setSpan(
+                ForegroundColorSpan(color(R.color.muted_foreground)),
+                name.length, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        text = label
+        style(15, 500, R.color.foreground, 1.3f)
+        isChecked = selected
+        minHeight = dp(52)
+        gravity = Gravity.CENTER_VERTICAL
+        buttonDrawable = null
+        background = states(android.R.color.transparent, R.color.accent, 0)
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        val mark = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setStroke(dp(if (selected) 6 else 2), color(if (selected) R.color.foreground else R.color.muted_foreground))
+            setSize(dp(20), dp(20))
+        }
+        compoundDrawablePadding = dp(12)
+        setCompoundDrawablesRelativeWithIntrinsicBounds(mark, null, null, null)
+        setOnClickListener { choose() }
+    }
+
+    fun input(label: String, value: String, hint: String, typed: (String) -> Unit, done: () -> Unit) =
+        EditText(context).apply {
+            setText(value)
+            this.hint = hint
+            contentDescription = label
+            style(15, 400, R.color.foreground, 1.3f)
+            setHintTextColor(color(R.color.muted_foreground))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            minHeight = dp(48)
+            background = box(R.color.secondary, 10, R.color.border)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable) = typed(s.toString())
+            })
+            setOnEditorActionListener { _, action, _ ->
+                (action == EditorInfo.IME_ACTION_GO).also { if (it) done() }
+            }
+        }
+
+    fun back(action: () -> Unit) = ImageButton(context).apply {
+        setImageResource(R.drawable.ic_back)
+        imageTintList = ColorStateList.valueOf(color(R.color.foreground))
+        contentDescription = "Retour"
+        background = states(android.R.color.transparent, R.color.accent, 24)
+        scaleType = ImageView.ScaleType.CENTER
+        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        setOnClickListener { action() }
+    }
+
+    fun row(vararg children: View, gap: Int = 8) = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        spaced(gap)
+        children.forEach { addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
+    }
+
+    /** The bars of the level of the microphone, the latest at the right. */
+    inner class Level {
+        private val bars = List(BARS) {
+            View(context).apply { background = box(R.color.foreground, 4) }
+        }
+        val view = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = "Niveau du micro"
+            minimumHeight = dp(32)
+            spaced(4)
+            bars.forEach { addView(it, LinearLayout.LayoutParams(dp(4), dp(4))) }
+        }
+
+        fun show(levels: List<Int>) {
+            val padded = List(BARS - levels.size) { 0 } + levels.takeLast(BARS)
+            bars.zip(padded).forEach { (bar, level) ->
+                val height = dp(4 + level.coerceIn(0, 100) * 28 / 100)
+                if (bar.layoutParams.height == height) return@forEach
+                bar.layoutParams = bar.layoutParams.apply { this.height = height }
+            }
+        }
+    }
+
+    /** Of the list of choices that rises from the bottom. */
+    fun sheetBackground() = box(R.color.card, 0).apply {
+        val round = dp(24).toFloat()
+        cornerRadii = floatArrayOf(round, round, round, round, 0f, 0f, 0f, 0f)
+    }
+
     fun pill() = text("", 12, 600, line = 1.2f).apply {
         minHeight = dp(26)
         gravity = Gravity.CENTER
@@ -206,8 +356,8 @@ class Ui(private val context: Context) {
         }
     }
 
-    @SuppressLint("SetTextI18n")
-    fun section(name: String, vararg rows: Row): View {
+    /** A card of lines, under its name when [name] is not empty. */
+    fun section(name: String, vararg rows: View): View {
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = box(R.color.card, 16, R.color.border)
@@ -215,8 +365,9 @@ class Ui(private val context: Context) {
             elevation = dp(1).toFloat()
             showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
             dividerDrawable = box(R.color.border, 0).apply { setSize(0, dp(1)) }
-            rows.forEach { addView(it.view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+            rows.forEach { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
         }
+        if (name.isEmpty()) return card
         val title = text(name.uppercase(), 12, 700, R.color.muted_foreground, 1.2f, 0.06f).apply {
             setPadding(dp(4), 0, dp(4), 0)
             isAccessibilityHeading = true
@@ -231,3 +382,5 @@ class Ui(private val context: Context) {
         addView(icon(id, 28, R.color.foreground))
     }
 }
+
+private const val BARS = 16

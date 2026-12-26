@@ -17,6 +17,7 @@ import android.os.Looper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import relay.link.Wire
+import top.supergeoff.relais.ui.Tone
 
 enum class LinkStatus {
     OFF, NO_BADGE, SEARCHING, CONNECTING, PAIRING, WAITING, LINKED, REPAIR, BLUETOOTH_OFF, UPDATE_BADGE, UPDATE_APP
@@ -147,8 +148,12 @@ class RelayService : Service() {
         } catch (_: SecurityException) {
             return refused(startId)
         }
+        reason.compareAndSet(REFUSED_TEXT, null)
         when (intent?.action) {
-            ACTION_ASSOCIATE -> link.requestAssociation()
+            ACTION_ASSOCIATE -> {
+                associationAsked = false
+                link.requestAssociation()
+            }
             ACTION_STOP -> settings.linkOn = false
         }
         sync()
@@ -196,7 +201,8 @@ class RelayService : Service() {
     private fun notification(): Notification {
         val account = engine.account.value
         val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+            this, 0, Intent(this, MainActivity::class.java).setAction(MainActivity.ACTION_HOME),
+            PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
@@ -233,6 +239,9 @@ class RelayService : Service() {
         /** What [associate] found, for [cancelAssociation]. */
         private var linkWasOn = true
 
+        /** Asked and not yet taken by the service. */
+        private var associationAsked = false
+
         val status: StateFlow<LinkStatus> = state
 
         /** Why the last thing asked of the badge failed, as said to the user. */
@@ -261,7 +270,9 @@ class RelayService : Service() {
         }
 
         fun associate(context: Context) {
-            linkWasOn = context.settings.linkOn
+            // Asked twice, the switch read now is the one of the first time.
+            if (!associationAsked && running?.link?.associating != true) linkWasOn = context.settings.linkOn
+            associationAsked = true
             context.settings.linkOn = true
             reason.value = null
             start(context, ACTION_ASSOCIATE)
@@ -316,6 +327,7 @@ class RelayService : Service() {
         }
 
         private fun refusedStart() {
+            associationAsked = false
             reason.value = REFUSED_TEXT
             result.compareAndSet(LinkTest.Running, LinkTest.Failed(REFUSED_TEXT))
         }

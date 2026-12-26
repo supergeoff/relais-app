@@ -45,7 +45,7 @@ class TokensTest {
             nodes.item(it).attributes.getNamedItem("name").nodeValue to nodes.item(it).textContent.trim().uppercase()
         } - own
         val expected = written.keys.associateWith { color(aliases[it] ?: it.replace('_', '-'), theme) }
-        assertEquals(19, written.size)
+        assertEquals(20, written.size)
         assertEquals(expected, written)
     }
 

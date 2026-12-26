@@ -43,7 +43,8 @@ class Notices(private val context: Context) {
         if (account != Account.Expired) return manager.cancel(SIGN_IN)
         if (!rings) return
         val open = PendingIntent.getActivity(
-            context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+            context, 0, Intent(context, MainActivity::class.java).setAction(MainActivity.ACTION_ACCOUNT),
+            PendingIntent.FLAG_IMMUTABLE,
         )
         manager.notify(SIGN_IN, notification("Reconnecte-toi à Open WebUI", "Ouvrir RELAIS", open))
     }

@@ -2,13 +2,12 @@ package top.supergeoff.relais
 
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import kotlin.math.PI
-import kotlin.math.min
-import kotlin.math.sin
 
 enum class Kind { PHONE, EARPHONES, WATCH }
 
-data class Output(val id: Int, val kind: Kind, val address: String, val name: String)
+data class Output(
+    val id: Int, val kind: Kind, val address: String, val name: String, val bluetooth: Boolean = false,
+)
 
 /** Where the answer goes. */
 sealed interface Route {
@@ -24,8 +23,6 @@ data class Device(
     val name: String,
     /** Its Bluetooth class says it is a wrist watch. */
     val watch: Boolean,
-    /** Its Bluetooth device class, or null when it is not known. */
-    val bluetoothClass: Int? = null,
 )
 
 fun isBluetooth(type: Int) = type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
@@ -66,7 +63,7 @@ fun outputs(devices: List<Device>): List<Output> {
             device.type in EARPHONE_TYPES -> if (device.watch) Kind.WATCH else Kind.EARPHONES
             else -> return@mapNotNull null
         }
-        Output(device.id, kind, device.address, device.name)
+        Output(device.id, kind, device.address, device.name, isBluetooth(device.type))
     }.sortedBy { it.id }
 }
 
@@ -107,20 +104,4 @@ fun reroute(current: Route, next: Route, lost: Boolean, tell: (Boolean) -> Unit,
     if (!lost && next == current) return
     tell(next == Route.Silent)
     use(next)
-}
-
-const val TONE_SAMPLES = 48_000
-
-/** The trial sound: 2 s of a soft 440 Hz sine, PCM 16 bit mono at 24 kHz, faded in and out over 100 ms. */
-fun tone(): ByteArray {
-    val rate = 24_000.0
-    val fade = 2_400.0
-    val pcm = ByteArray(TONE_SAMPLES * 2)
-    for (i in 0 until TONE_SAMPLES) {
-        val gain = min(1.0, min(i, TONE_SAMPLES - 1 - i) / fade)
-        val sample = (sin(2 * PI * 440 * i / rate) * 0.1 * Short.MAX_VALUE * gain).toInt()
-        pcm[i * 2] = sample.toByte()
-        pcm[i * 2 + 1] = (sample shr 8).toByte()
-    }
-    return pcm
 }

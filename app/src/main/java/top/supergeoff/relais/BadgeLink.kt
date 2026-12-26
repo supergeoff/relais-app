@@ -251,7 +251,8 @@ fun unpair(context: Context, address: String): Boolean {
         // Nothing to remove without a pairing. With Bluetooth off, the list is empty and says nothing.
         if (!adapter.isEnabled) return false
         val device = adapter.bondedDevices.orEmpty().firstOrNull { it.address == address } ?: return true
-        // Android has no public call for this before version 16.
+        // A hidden system method, called by reflection: the public one of Android 16 belongs to
+        // CompanionDeviceManager.
         BluetoothDevice::class.java.getMethod("removeBond").invoke(device) as Boolean
     }.getOrDefault(false)
 }
@@ -337,7 +338,10 @@ class BadgeLink(
                 return
             }
             if (device.address != gatt?.device?.address) return
-            if (intent.action == ACTION_KEY_MISSING) return needsRepair()
+            if (intent.action == ACTION_KEY_MISSING) {
+                // During an association, the badge saved before is not to blame.
+                return if (associating) associationFailed("Association refusée") else needsRepair()
+            }
             when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
                 BluetoothDevice.BOND_BONDED -> if (connected) setUp()
                 BluetoothDevice.BOND_NONE ->
@@ -437,7 +441,6 @@ class BadgeLink(
     private fun associate() {
         if (!associating) return
         unbonding = null
-        settings.badgeVersion = null
         stopScan()
         handler.removeCallbacks(retry)
         handler.removeCallbacks(bondTimeout)
@@ -667,6 +670,7 @@ class BadgeLink(
                     if (associating) {
                         handler.removeCallbacks(bondTimeout)
                         // Saved first: the service reads them once the association is over.
+                        if (settings.badge != g.device.address) settings.badgeVersion = null
                         settings.badge = g.device.address
                         settings.needsRepair = false
                         associating = false
