@@ -9,5 +9,5 @@ apk=app/build/outputs/apk/debug/app-debug.apk
 scripts/gradle.sh testDebugUnitTest lintDebug assembleDebug
 
 mkdir -p "$(dirname "$apk")"
-scp -q "devbox:.cache/relais-app-build/$apk" "$apk"
+scp -q "devbox:.cache/relais-montre-build/$apk" "$apk"
 echo "APK : $PWD/$apk"
