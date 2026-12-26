@@ -120,7 +120,7 @@ class PhoneTest {
         val conversationJob = kotlinx.coroutines.Job(test.backgroundScope.coroutineContext[kotlinx.coroutines.Job])
         val heard = mutableListOf<FromPhone>()
         lateinit var talk: Talk
-        var starts = 0
+        val cues = mutableListOf<Cue>()
         private var ids = 0
         private var items = 0
         val clock = object : Clock() {
@@ -164,7 +164,7 @@ class PhoneTest {
             ticks = { onTicks(); test.testScheduler.currentTime },
             idleAfter = { idle },
             accessEnds = { ends() },
-            onStart = { starts++ },
+            onCue = { cues += it },
         )
 
         init {
@@ -302,38 +302,78 @@ class PhoneTest {
     }
 
     @Test
-    fun eachNewStartIsToldOnce() = phoneTest {
+    fun eachNewStartAndItsSendAreToldOnce() = phoneTest {
         connect()
         send(ToPhone.Start(1u))
         send(ToPhone.Start(1u))
-        assertEquals(1, starts)
+        assertEquals(listOf(Cue.OPEN), cues)
+        send(ToPhone.Send(1u))
         send(ToPhone.Send(1u))
         send(ToPhone.Start(1u))
-        assertEquals(1, starts)
+        assertEquals(listOf(Cue.OPEN, Cue.SENT), cues)
         send(ToPhone.Start(2u))
-        assertEquals(2, starts)
+        assertEquals(listOf(Cue.OPEN, Cue.SENT, Cue.OPEN), cues)
     }
 
     @Test
-    fun aTakeAlreadySentIsNotTold() = phoneTest {
+    fun aDiscardIsToldOnceBeforeOrAfterTheSend() = phoneTest {
+        connect()
+        send(ToPhone.Start(1u))
+        send(ToPhone.Discard(1u))
+        send(ToPhone.Discard(1u))
+        assertEquals(listOf(Cue.OPEN, Cue.CANCELLED), cues)
+        cues.clear()
+        send(ToPhone.Start(2u))
+        send(ToPhone.Send(2u))
+        send(ToPhone.Discard(2u))
+        assertEquals(listOf(Cue.OPEN, Cue.SENT, Cue.CANCELLED), cues)
+    }
+
+    @Test
+    fun whatIsNoTakeUnderWayIsNotTold() = phoneTest {
+        connect()
+        send(ToPhone.Send(4u))
+        send(ToPhone.Discard(5u))
+        send(ToPhone.Mute(4u))
+        assertEquals(emptyList(), cues)
+        exchange(1)
+        cues.clear()
+        send(ToPhone.Mute(1u))
+        // Answered: nothing left to cancel.
+        send(ToPhone.Discard(1u))
+        assertEquals(emptyList(), cues)
+    }
+
+    @Test
+    fun aFailureIsNotTold() = phoneTest {
+        connect()
+        ask(1, text = null)
+        pass(30_000)
+        assertEquals(listOf(Cue.OPEN, Cue.SENT), cues)
+    }
+
+    @Test
+    fun aTakeAlreadySentIsNotAnnouncedAsOpen() = phoneTest {
         connect()
         // Both waiting before the phone reads the first one.
         phone.receive(link, ToPhone.Start(1u))
         phone.receive(link, ToPhone.Send(1u))
         run()
-        assertEquals(0, starts)
+        assertEquals(listOf(Cue.SENT), cues)
         send(ToPhone.Start(2u))
-        assertEquals(1, starts)
+        assertEquals(listOf(Cue.SENT, Cue.OPEN), cues)
     }
 
     @Test
     fun aTrialOfTheLinkIsNotTold() = phoneTest {
         link = phone.connected("trial", trial = true)
         send(ToPhone.Start(1u))
-        assertEquals(0, starts)
+        send(ToPhone.Send(1u))
+        send(ToPhone.Discard(1u))
+        assertEquals(emptyList(), cues)
         connect()
         send(ToPhone.Start(1u))
-        assertEquals(1, starts)
+        assertEquals(listOf(Cue.OPEN), cues)
     }
 
     @Test

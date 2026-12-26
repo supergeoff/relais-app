@@ -1,7 +1,9 @@
 package top.supergeoff.relais
 
 import android.media.AudioManager
+import java.io.File
 import kotlin.math.abs
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -38,17 +40,20 @@ class BeepTest {
     }
 
     @Test
-    fun theSoundIsShortAt1kHzWithSoftEdges() {
-        val pcm = beepSamples(24_000)
-        assertEquals(1440, pcm.size)
-        val peak = pcm.maxOf { abs(it.toInt()) }
-        assertTrue(peak in 8_000..Short.MAX_VALUE.toInt())
-        // The first and last millisecond are far below the middle.
-        assertTrue(pcm.take(24).all { abs(it.toInt()) < peak / 4 })
-        assertTrue(pcm.takeLast(24).all { abs(it.toInt()) < peak / 4 })
-        // 60 periods of 1 kHz: two changes of sign each.
-        val changes = (1 until pcm.size).count { pcm[it - 1] < 0 != pcm[it] < 0 }
-        assertTrue(changes in 117..121)
+    fun theSamplesAreLittleEndianWithAFixedGain() {
+        // 1, -1 and the peak of the files.
+        val raw = byteArrayOf(1, 0, -1, -1, 0, 16)
+        assertArrayEquals(shortArrayOf(4, -4, 16_384), chimeSamples(raw))
+    }
+
+    @Test
+    fun theThreeChimesPeakAroundSixteenThousandOnThePhone() {
+        val lengths = mapOf("open" to 200, "sent" to 600, "cancelled" to 560)
+        lengths.forEach { (name, ms) ->
+            val pcm = chimeSamples(File("src/main/res/raw/$name.pcm").readBytes())
+            assertEquals(name, ms * CHIME_RATE / 1000, pcm.size)
+            assertTrue(name, pcm.maxOf { abs(it.toInt()) } in 15_000..17_000)
+        }
     }
 
     @Test

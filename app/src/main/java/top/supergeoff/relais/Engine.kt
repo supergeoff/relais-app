@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import relay.Cue
 import relay.Host
 import relay.Phone
 import relay.account.ServerError
@@ -79,7 +80,7 @@ private class NoModel : Exception("no model")
  * one thing at a time, as the phone and the call were tested.
  *
  * [attach] receives each new phone before it serves, and [callEnded] is told the end of each call: both are
- * called on the thread of the engine, as [onStart], which is told each new `start` of the badge.
+ * called on the thread of the engine, as [onCue], which is that of [Phone].
  */
 class Engine(
     private val scope: CoroutineScope,
@@ -90,7 +91,7 @@ class Engine(
     private val speaker: Speaker,
     private val attach: (Phone) -> Unit = {},
     private val callEnded: () -> Unit = {},
-    private val onStart: () -> Unit = {},
+    private val onCue: (Cue) -> Unit = {},
     /** Monotonic milliseconds, for the delays of the phone. */
     private val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
     private val phoneName: String = "Téléphone",
@@ -141,7 +142,7 @@ class Engine(
             ::model,
             { settings.idleSeconds.seconds },
             ticks,
-            onStart = onStart,
+            onCue = onCue,
             onApproval = { chat -> post { approve(of, chat) } },
             ::onCall,
         )

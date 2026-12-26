@@ -59,6 +59,9 @@ private val CAUSE_DELAY = 200.milliseconds
 /** 5 minutes of PCM 16 bit mono at 24 kHz. */
 private const val MEMORY = 5 * 60 * 48_000
 
+/** What happened to a take of the badge, for the sound that the host may make of it. */
+enum class Cue { OPEN, SENT, CANCELLED }
+
 /** One link of the badge, given by [Phone.connected]: what comes through an older one is ignored. */
 class Link internal constructor(internal val trial: Boolean = false) {
     /** The last `send` given to the phone, maybe not handled yet. */
@@ -189,8 +192,9 @@ private class Sound(private val real: Speaker) : Speaker {
  * [output], which first switches the sound from the calling thread.
  * [open] makes the call and its conversation, with the speaker and the listener that the phone gives.
  * [ticks] is a monotonic time in milliseconds, for the delays; [clock] gives the dates. [accessEnds] is
- * when the access of the open call expires. [onStart] is told each new `start` of the badge, unless its take
- * was already sent or the link is a trial. It runs on the queue of the phone and must return at once.
+ * when the access of the open call expires. [onCue] is told once each new `start` of the badge (unless its
+ * take was already sent), the `send` of the take under way and its `discard`, never those of a trial link.
+ * It runs on the queue of the phone and must return at once.
  */
 class Phone(
     scope: CoroutineScope,
@@ -203,7 +207,7 @@ class Phone(
     private val ticks: () -> Long,
     private val idleAfter: () -> Duration = { 20.seconds },
     private val accessEnds: () -> Instant? = { null },
-    private val onStart: () -> Unit = {},
+    private val onCue: (Cue) -> Unit = {},
 ) {
     private class Turn(val number: UInt, val choice: Int, var newsAt: Long) {
         var muted = false
@@ -443,7 +447,7 @@ class Phone(
         stopReplay()
         lastStart = number
         // A take that is already over has no microphone to announce.
-        link?.let { if (!it.trial && it.sent != number) onStart() }
+        if (link?.sent != number) cue(Cue.OPEN)
         callOpen = true
         closeFailure = null
         activeAt = ticks()
@@ -457,6 +461,10 @@ class Phone(
         mic = turn
         // While a question ends in the conversation left, this one waits for the new one.
         if (turn.choice == applied) begin() else turn.held = ByteArrayOutputStream()
+    }
+
+    private fun cue(cue: Cue) {
+        if (link?.trial == false) onCue(cue)
     }
 
     private suspend fun begin() {
@@ -475,6 +483,7 @@ class Phone(
             return
         }
         mic = null
+        cue(Cue.SENT)
         lastSent = number
         activeAt = ticks()
         turn.newsAt = activeAt
@@ -597,6 +606,7 @@ class Phone(
 
     private suspend fun discard(number: UInt) {
         val turn = turn(number) ?: return
+        if (!turn.done) cue(Cue.CANCELLED)
         turn.dropped = true
         if (turn === mic) mic = null
         if (number != lastStart || turn.held != null) return

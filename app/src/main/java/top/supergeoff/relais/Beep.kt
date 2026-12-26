@@ -1,29 +1,24 @@
 package top.supergeoff.relais
 
 import android.media.AudioManager
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.roundToInt
-import kotlin.math.sin
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
-private const val BEEP_HZ = 1_000
-private const val BEEP_MS = 60
-/** The soft edges, which keep the beep free of clicks. */
-private const val EDGE_MS = 5
-private const val LEVEL = 0.5
+/** The rate of the three chimes of `res/raw`, PCM 16 bit mono little endian. */
+const val CHIME_RATE = 16_000
 
-/** The beep, PCM 16 bit mono at [rate]. */
-fun beepSamples(rate: Int): ShortArray {
-    val size = rate * BEEP_MS / 1000
-    val edge = rate * EDGE_MS / 1000
-    return ShortArray(size) { i ->
-        val from = minOf(i, size - 1 - i)
-        val soft = if (from < edge) (1 - cos(PI * from / edge)) / 2 else 1.0
-        (sin(2 * PI * BEEP_HZ * i / rate) * soft * LEVEL * Short.MAX_VALUE).roundToInt().toShort()
+/** The files peak at 4096, set for the small amplifier of the badge: the phone plays them near 16000. */
+private const val GAIN = 4
+
+/** The samples of a chime file, as played on the phone. */
+fun chimeSamples(raw: ByteArray): ShortArray {
+    val read = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+    return ShortArray(read.remaining()) {
+        (read.get(it) * GAIN).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
     }
 }
 
-/** The output that beeps at a `start`, or null for none. An absent device is never replaced by another. */
+/** The output of the chimes of « Bip », or null for none. An absent device is never replaced by another. */
 fun beepOutput(beep: Beep, chosen: Chosen?, outputs: List<Output>, audioMode: Int): Output? {
     // The beep takes no focus: only a phone call forbids it.
     if (beep != Beep.PHONE || !mayOpen(audioMode, AudioManager.AUDIOFOCUS_REQUEST_GRANTED)) return null

@@ -39,7 +39,7 @@ class Host(val phone: Phone, val talk: Talk)
 /**
  * Builds the phone of a host, the Mac or Android. [onApproval] is told the chat that waits for an approval,
  * even when the badge is away or elsewhere. [onCall] sees each event of the call before the phone,
- * on the coroutine of the conversation. [store] is that of [session]. [onStart] is that of [Phone].
+ * on the coroutine of the conversation. [store] is that of [session]. [onCue] is that of [Phone].
  */
 fun host(
     scope: CoroutineScope,
@@ -53,7 +53,7 @@ fun host(
     model: suspend () -> String,
     idleAfter: () -> Duration,
     ticks: () -> Long,
-    onStart: () -> Unit = {},
+    onCue: (Cue) -> Unit = {},
     onApproval: (String) -> Unit = {},
     onCall: (CallEvent) -> Unit = {},
 ): Host {
@@ -93,7 +93,7 @@ fun host(
         ticks,
         idleAfter,
         { accessEnds },
-        onStart,
+        onCue,
     )
     return Host(phone, talk)
 }

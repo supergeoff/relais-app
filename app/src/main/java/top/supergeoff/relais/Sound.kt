@@ -23,8 +23,10 @@ import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import relay.Cue
 import relay.Phone
 import relay.call.AudioLine
 import relay.call.LineSpeaker
@@ -32,7 +34,7 @@ import relay.call.OUTPUT_BUFFER
 import relay.call.OUTPUT_RATE
 import relay.call.Speaker
 
-/** How long a beep may take to be played, and then to leave the device. */
+/** How long a chime may take beyond its own length, and then to leave the device. */
 private const val BEEP_WAIT = 1_000L
 private const val BEEP_DRAIN = 100L
 
@@ -63,9 +65,19 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
     private var devices = emptyList<Device>()
 
-    /** Beeps are played one at a time, away from the queue of the phone. */
+    /** Chimes are played one at a time, away from the queue of the phone. */
     private val beeps = Executors.newSingleThreadExecutor()
-    private val beepPcm = beepSamples(OUTPUT_RATE)
+    private val chimes = Cue.entries.associateWith { cue ->
+        val file = when (cue) {
+            Cue.OPEN -> R.raw.open
+            Cue.SENT -> R.raw.sent
+            Cue.CANCELLED -> R.raw.cancelled
+        }
+        chimeSamples(this.context.resources.openRawResource(file).use { it.readBytes() })
+    }
+
+    /** The number of the last chime asked for, which replaces the one still playing. */
+    private val asked = AtomicInteger()
     @Volatile private var closed = false
 
     private val line24k = LineSpeaker(::open)
@@ -103,11 +115,12 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         refresh()
     }
 
-    /** The beep of a `start`, if it is set on the phone. From any thread, returns at once. */
-    fun beep() {
-        val asked = System.nanoTime()
+    /** The chime of [cue], if the beep is set on the phone. From any thread, returns at once. */
+    fun chime(cue: Cue) {
+        val since = System.nanoTime()
+        val number = asked.incrementAndGet()
         // Refused once closed.
-        runCatching { beeps.execute { runCatching { playBeep(asked) } } }
+        runCatching { beeps.execute { runCatching { play(cue, number, since) } } }
     }
 
     override fun close() {
@@ -231,8 +244,13 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             ?: list.firstOrNull { sameDevice(it.type, it.address, it.label(), type, wanted.address, wanted.name) }
     }
 
-    /** Without audio focus: what plays on the phone goes on. [asked] is when the `start` was told. */
-    private fun playBeep(asked: Long) {
+    /**
+     * Without audio focus: what plays on the phone goes on. [since] is when the message of the badge was told.
+     * A later chime than [number] ends this one.
+     */
+    private fun play(cue: Cue, number: Int, since: Long) {
+        fun replaced() = closed || asked.get() != number
+        if (replaced()) return
         val wanted: Output
         val type: Int
         synchronized(lock) {
@@ -245,31 +263,35 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                 .setUsage(AudioAttributes.USAGE_ASSISTANT)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build(),
+            CHIME_RATE,
         )
         try {
             if (!track.setPreferredDevice(target)) return
             // Nothing is heard unless Android routes the track to the device asked for.
-            val lead = confirm(track, target) { closed } ?: return
-            val tail = ShortArray(OUTPUT_RATE / 50)
-            track.write(beepPcm, 0, beepPcm.size)
-            track.write(tail, 0, tail.size)
-            val end = lead + beepPcm.size
+            val lead = confirm(track, target, CHIME_RATE, ::replaced) ?: return
+            val pcm = chimes.getValue(cue)
+            val end = lead + pcm.size
             val stamp = AudioTimestamp()
+            var written = 0
             var first: Long? = null
-            val since = SystemClock.elapsedRealtime()
-            while (!closed && head(track) < end && SystemClock.elapsedRealtime() - since < BEEP_WAIT) {
+            val limit = SystemClock.elapsedRealtime() + pcm.size * 1000L / CHIME_RATE + BEEP_WAIT
+            while (!replaced() && head(track) < end && SystemClock.elapsedRealtime() < limit) {
+                // Never blocking: a later chime must be able to end this one.
+                val taken = track.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
+                check(taken >= 0)
+                written += taken
                 if (first == null && head(track) > lead) {
                     first = if (track.getTimestamp(stamp)) {
-                        presentedAt(lead, stamp.framePosition, stamp.nanoTime, OUTPUT_RATE)
+                        presentedAt(lead, stamp.framePosition, stamp.nanoTime, CHIME_RATE)
                     } else {
                         System.nanoTime()
                     }
                 }
                 SystemClock.sleep(5)
             }
-            first?.let { Log.d("RELAIS", "beep: first sample ${(it - asked) / 1_000_000} ms after start") }
+            first?.let { Log.d("RELAIS", "chime $cue: first sample after ${(it - since) / 1_000_000} ms") }
             // What the mixer took is still on its way out.
-            SystemClock.sleep(BEEP_DRAIN)
+            if (!replaced()) SystemClock.sleep(BEEP_DRAIN)
         } finally {
             track.release()
         }
@@ -279,11 +301,11 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
      * Plays silence until Android has routed the track to [target]. Returns the samples of silence written,
      * or null when it did not within [ROUTE_WAIT].
      */
-    private fun confirm(track: AudioTrack, target: AudioDeviceInfo, stale: () -> Boolean): Long? {
+    private fun confirm(track: AudioTrack, target: AudioDeviceInfo, rate: Int, stale: () -> Boolean): Long? {
         // A short sound must be played without filling the whole buffer.
-        track.setStartThresholdInFrames(OUTPUT_RATE / 50)
+        track.setStartThresholdInFrames(rate / 50)
         track.play()
-        val silence = ByteArray(OUTPUT_RATE / 100 * 2)
+        val silence = ByteArray(rate / 100 * 2)
         val since = SystemClock.elapsedRealtime()
         var lead = 0L
         while (!stale()) {
@@ -313,14 +335,14 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         }
     }
 
-    private fun track(attributes: AudioAttributes): AudioTrack {
+    private fun track(attributes: AudioAttributes, rate: Int = OUTPUT_RATE): AudioTrack {
         val format = AudioFormat.Builder()
-            .setSampleRate(OUTPUT_RATE)
+            .setSampleRate(rate)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
             .build()
         val least = AudioTrack.getMinBufferSize(
-            OUTPUT_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
         )
         return AudioTrack.Builder()
             .setAudioAttributes(attributes)
@@ -355,7 +377,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
         /** False when the track was not routed to the device asked for: no voice was written. */
         fun start(stale: () -> Boolean): Boolean {
-            lead = confirm(track, target, stale) ?: return false
+            lead = confirm(track, target, OUTPUT_RATE, stale) ?: return false
             track.addOnRoutingChangedListener(routed, main)
             return true
         }

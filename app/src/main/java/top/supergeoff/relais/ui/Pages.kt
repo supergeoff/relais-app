@@ -312,7 +312,7 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         rows += nav("Modèle", shown.model ?: ACCOUNT_MODEL) { actions.sheet(Sheet.MODEL) }
         rows += choices(
             "Bip",
-            "Court signal sonore à l'ouverture du micro",
+            "Petits sons quand tu parles, envoies ou annules",
             listOf("Aucun", "Badge", PHONE),
             shown.beep.ordinal,
         ) { actions.beep(Beep.entries[it]) }

@@ -31,6 +31,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import relay.Cue
 import relay.account.SessionStore
 import relay.account.Stored
 import relay.account.reply
@@ -168,7 +169,7 @@ class EngineTest {
     private val settings = Settings(preferences)
     private val speaker = Quiet()
     private val ended = AtomicInteger()
-    private val starts = AtomicInteger()
+    private val cues = CopyOnWriteArrayList<Cue>()
     /** [Quiet.stops] when the last call was reported ended. */
     private val stopsAtEnd = AtomicInteger()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
@@ -196,7 +197,7 @@ class EngineTest {
                 stopsAtEnd.set(speaker.stops.get())
                 ended.incrementAndGet()
             },
-            onStart = { starts.incrementAndGet() },
+            onCue = { cues += it },
         )
         scope.launch(start = CoroutineStart.UNDISPATCHED) { engine.events.collect { notices += it } }
         return engine
@@ -246,20 +247,22 @@ class EngineTest {
     }
 
     @Test
-    fun onlyTheStartOfTheBadgeIsTold() = runBlocking<Unit> {
+    fun onlyTheTakesOfTheBadgeAreTold() = runBlocking<Unit> {
         signedIn()
         val engine = engine()
         val trial = Recorder()
         val borrowed = engine.borrow(trial, "trial")!!
         engine.receive(borrowed, ToPhone.Start(1u))
+        engine.receive(borrowed, ToPhone.Send(1u))
         engine.leave(borrowed)
         val badge = Recorder()
         val link = engine.take(badge, "s1")
         engine.receive(link, ToPhone.Start(1u))
         engine.receive(link, ToPhone.Start(1u))
-        until { starts.get() > 0 }
+        engine.receive(link, ToPhone.Discard(1u))
+        until { cues.size >= 2 }
         delay(200)
-        assertEquals(1, starts.get())
+        assertEquals(listOf(Cue.OPEN, Cue.CANCELLED), cues.toList())
     }
 
     @Test
