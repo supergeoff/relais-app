@@ -10,7 +10,7 @@ RELAIS est l'application Android d'un badge vocal. Le badge capte la voix, l'env
 - Elle retrouve chaque conversation dans l'historique d'Open WebUI, et prévient quand une action attend une validation.
 - Elle permet d'essayer un appel avec le micro du téléphone, sans badge.
 
-Le format Bluetooth de cette version demande un firmware du badge qui le connaît. Celui de son firmware ne le parle pas encore : la liaison avec le badge n'est donc pas utilisable pour l'instant.
+Le badge doit avoir le firmware de son firmware en version 1.0.0 ou plus récente. Si sa voix manque après une mise à jour du badge, oublie-le dans RELAIS puis associe-le de nouveau.
 
 ## Contenu du dépôt
 
