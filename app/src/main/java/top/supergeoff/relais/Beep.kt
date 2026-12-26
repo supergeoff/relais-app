@@ -25,6 +25,10 @@ fun beepOutput(beep: Beep, chosen: Chosen?, outputs: List<Output>, audioMode: In
     return (deviceRoute(chosen, outputs) as? Route.On)?.output
 }
 
+/** Whether a chime under way ends at once: its track left the device asked for, or the phone took the sound. */
+fun chimeStops(onTarget: Boolean?, audioMode: Int) =
+    routing(true, onTarget, 0) == Routing.FAILED || audioMode != AudioManager.MODE_NORMAL
+
 /** When [frame] was or will be presented, from a track timestamp ([framePosition] at [nanoTime]). */
 fun presentedAt(frame: Long, framePosition: Long, nanoTime: Long, rate: Int): Long =
     nanoTime + (frame - framePosition) * 1_000_000_000 / rate

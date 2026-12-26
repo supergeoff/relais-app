@@ -326,6 +326,7 @@ class PhoneTest {
         send(ToPhone.Start(2u))
         send(ToPhone.Send(2u))
         send(ToPhone.Discard(2u))
+        send(ToPhone.Discard(2u))
         assertEquals(listOf(Cue.OPEN, Cue.SENT, Cue.CANCELLED), cues)
     }
 

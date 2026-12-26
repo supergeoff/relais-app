@@ -3,6 +3,7 @@ package top.supergeoff.relais
 import android.media.AudioManager
 import java.io.File
 import kotlin.math.abs
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -32,6 +33,16 @@ class BeepTest {
     @Test
     fun anAbsentDeviceIsNotReplacedByAnother() =
         assertNull(output(Beep.PHONE, Chosen("AA", "Buds"), listOf(phone)))
+
+    @Test
+    fun aChimeStopsWhenItsDeviceOrThePhoneIsTaken() {
+        assertFalse(chimeStops(true, AudioManager.MODE_NORMAL))
+        // Not known for a moment: the routing was confirmed before.
+        assertFalse(chimeStops(null, AudioManager.MODE_NORMAL))
+        assertTrue(chimeStops(false, AudioManager.MODE_NORMAL))
+        listOf(AudioManager.MODE_RINGTONE, AudioManager.MODE_IN_CALL, AudioManager.MODE_IN_COMMUNICATION)
+            .forEach { assertTrue(chimeStops(true, it)) }
+    }
 
     @Test
     fun aPhoneCallSilencesTheBeep() {

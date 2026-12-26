@@ -37,11 +37,14 @@ import relay.call.Speaker
 /** How long a chime may take beyond its own length, and then to leave the device. */
 private const val BEEP_WAIT = 1_000L
 private const val BEEP_DRAIN = 100L
+/** Zeros after a chime, in milliseconds, so that its last samples leave the buffers. */
+private const val BEEP_TAIL = 30
 
 /**
- * The sound of the phone, behind the queue of [LineSpeaker]. Lines are opened on the thread of the
+ * The sound of the phone: the voice of the answer, behind the queue of [LineSpeaker], and the chimes
+ * of « Bip », on a thread of their own. Lines are opened on the thread of the
  * speaker, which alone may wait there for the routing of a line; neither the main thread nor the queue of
- * the phone does. Everything else comes from the main thread.
+ * the phone does. Everything else, but [chime], comes from the main thread.
  */
 class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private val context = context.applicationContext
@@ -246,7 +249,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
 
     /**
      * Without audio focus: what plays on the phone goes on. [since] is when the message of the badge was told.
-     * A later chime than [number] ends this one.
+     * A later chime than [number] ends this one, and so does [chimeStops].
      */
     private fun play(cue: Cue, number: Int, since: Long) {
         fun replaced() = closed || asked.get() != number
@@ -269,17 +272,20 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             if (!track.setPreferredDevice(target)) return
             // Nothing is heard unless Android routes the track to the device asked for.
             val lead = confirm(track, target, CHIME_RATE, ::replaced) ?: return
-            val pcm = chimes.getValue(cue)
-            val end = lead + pcm.size
+            val chime = chimes.getValue(cue)
+            val end = lead + chime.size
+            val pcm = chime.copyOf(chime.size + CHIME_RATE * BEEP_TAIL / 1000)
             val stamp = AudioTimestamp()
             var written = 0
             var first: Long? = null
+            fun taken() = chimeStops(track.routedDevice?.isSame(target), audio.mode)
+            var stopped = taken()
             val limit = SystemClock.elapsedRealtime() + pcm.size * 1000L / CHIME_RATE + BEEP_WAIT
-            while (!replaced() && head(track) < end && SystemClock.elapsedRealtime() < limit) {
+            while (!stopped && !replaced() && head(track) < end && SystemClock.elapsedRealtime() < limit) {
                 // Never blocking: a later chime must be able to end this one.
-                val taken = track.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
-                check(taken >= 0)
-                written += taken
+                val count = track.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
+                check(count >= 0)
+                written += count
                 if (first == null && head(track) > lead) {
                     first = if (track.getTimestamp(stamp)) {
                         presentedAt(lead, stamp.framePosition, stamp.nanoTime, CHIME_RATE)
@@ -288,10 +294,17 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
                     }
                 }
                 SystemClock.sleep(5)
+                stopped = taken()
             }
             first?.let { Log.d("RELAIS", "chime $cue: first sample after ${(it - since) / 1_000_000} ms") }
             // What the mixer took is still on its way out.
-            if (!replaced()) SystemClock.sleep(BEEP_DRAIN)
+            if (stopped) {
+                // Nothing of it is heard anywhere else.
+                track.pause()
+                track.flush()
+            } else if (!replaced()) {
+                SystemClock.sleep(BEEP_DRAIN)
+            }
         } finally {
             track.release()
         }

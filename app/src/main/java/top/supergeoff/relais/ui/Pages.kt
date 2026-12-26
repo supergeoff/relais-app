@@ -1,5 +1,6 @@
 package top.supergeoff.relais.ui
 
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -338,7 +339,12 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
     private fun device(shown: Shown): View {
         val value = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(ui.text(shown.device?.name ?: PHONE, 14, 500, R.color.muted_foreground))
+            val name = ui.text(shown.device?.name ?: PHONE, 14, 500, R.color.muted_foreground).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = ui.dp(150)
+            }
+            addView(name)
             addView(ui.icon(R.drawable.ic_chevron, 18, R.color.muted_foreground))
         }
         val help = "Haut-parleur du téléphone ou écouteurs"

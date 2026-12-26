@@ -5,10 +5,10 @@ import android.content.SharedPreferences
 /** Where the answer is read aloud. [BADGE] behaves as [SILENT] until the badge has its own line (task 5). */
 enum class Answer { SILENT, BADGE, PHONE }
 
-/** Where the beep that opens the microphone comes from. */
+/** Where the chimes are heard: microphone open, take sent, take cancelled. */
 enum class Beep { NONE, BADGE, PHONE }
 
-/** The audio device picked for the answers. Without one, it is the phone. */
+/** The audio device picked for what the phone plays: answers and chimes. Without one, it is the phone. */
 data class Chosen(val address: String, val name: String)
 
 /** What the app keeps besides the session. A value it does not understand reads as the default. */
