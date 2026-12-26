@@ -36,17 +36,13 @@ import relay.call.Speaker
 
 /** What became of a trial sound. */
 enum class Heard {
-    PLAYING, PLAYED, NOT_REACHED, REFUSED, DEVICE_REFUSED, NOT_FOR_CALLS, ROUTE_CHANGED, ELSEWHERE, NOT_CONFIRMED, FAILED
+    PLAYING, PLAYED, REFUSED, DEVICE_REFUSED, ROUTE_CHANGED, ELSEWHERE, NOT_CONFIRMED, FAILED
 }
-
-private enum class CallDevice { ACTIVE, REFUSED, NOT_REACHED, STALE }
-
-private const val CALL_DEVICE_WAIT = 5_000L
 
 /**
  * The sound of the phone, behind the queue of [LineSpeaker]. Lines are opened on the thread of the
- * speaker, which alone may wait there for a call device; neither the main thread nor the queue of the
- * phone does. Everything else comes from the main thread.
+ * speaker, which alone may wait there for the routing of a line; neither the main thread nor the queue of
+ * the phone does. Everything else comes from the main thread.
  */
 class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private val context = context.applicationContext
@@ -60,14 +56,12 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private var phone: Phone? = null
     private var line: TrackLine? = null
     private var trial: Trial? = null
-    private var holdsCall = false
 
-    /** A device not reached, or not played on: not tried again until the route changes or the call ends. */
+    /** A device not played on: not tried again until the route changes or the call ends. */
     @Volatile private var banned: Int? = null
 
-    /** Changes of route, and calls ended: a line opened meanwhile is out of date. */
+    /** Changes of route: a line opened meanwhile is out of date. */
     @Volatile private var routes = 0
-    @Volatile private var ended = 0
 
     private val found = MutableStateFlow(emptyList<Output>())
     val outputs: StateFlow<List<Output>> = found
@@ -113,16 +107,9 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     /** To be called when the mode or the chosen device was changed. */
     fun changed() = refresh()
 
-    /** Gives the call device back. */
+    /** A device not played on during the call is tried again at the next one. */
     fun callEnded() {
-        synchronized(lock) {
-            ended++
-            banned = null
-            if (holdsCall) {
-                line?.kill()
-                giveCallBack()
-            }
-        }
+        synchronized(lock) { banned = null }
         refresh()
     }
 
@@ -140,7 +127,6 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         }
         // Outside the lock: the thread of the speaker may be waiting for it.
         line24k.close()
-        synchronized(lock) { giveCallBack() }
     }
 
     /**
@@ -151,7 +137,6 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         synchronized(lock) {
             if (trial != null) return false
             banned = null
-            giveCallBack()
             trial = Trial(output, heard)
         }
         line24k.stop()
@@ -163,7 +148,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     /** The queue was played to its end. */
     private fun played() {
         val current = synchronized(lock) { trial } ?: return
-        // A moment more for the last samples to be heard before the call device is given back.
+        // A moment more for the last samples to be heard.
         main.postDelayed({
             val whole = (current.line?.reached ?: 0) >= TONE_SAMPLES
             finish(current, if (whole) Heard.PLAYED else Heard.FAILED)
@@ -197,18 +182,14 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         banned = null
         trial?.let { main.post { finish(it, Heard.ROUTE_CHANGED) } }
         line?.kill()
-        giveCallBack()
     }
 
-    private fun scan(): List<Device> {
-        fun read(info: AudioDeviceInfo, media: Boolean, bluetoothClass: Int? = classOf(info)) = Device(
-            info.id, info.type, info.address, info.productName?.toString().orEmpty(),
-            media = media, call = !media, watch = bluetoothClass == BluetoothClass.Device.WEARABLE_WRIST_WATCH,
+    private fun scan() = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { info ->
+        val bluetoothClass = classOf(info)
+        Device(
+            info.id, info.type, info.address, info.label(),
+            watch = bluetoothClass == BluetoothClass.Device.WEARABLE_WRIST_WATCH,
             bluetoothClass = bluetoothClass,
-        )
-        return merge(
-            audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { read(it, true) },
-            audio.availableCommunicationDevices.map { read(it, false) },
         )
     }
 
@@ -233,34 +214,26 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private fun open(): AudioLine? {
         val wanted: Output
         val wantedType: Int
-        val asCall: Boolean
         val current: Trial?
         val routesThen: Int
-        val endedThen: Int
         synchronized(lock) {
             current = trial
             routesThen = routes
-            endedThen = ended
             val on = route as? Route.On
             // Silent, the only voice that still comes here is the replay asked on the badge.
             val output = current?.output ?: on?.output ?: found.value.firstOrNull { it.kind == Kind.PHONE }
             wanted = output?.takeIf { it.id != banned } ?: return null
-            asCall = if (current != null) wanted.kind == Kind.CALL_ONLY else on?.asCall == true
-            wantedType = if (asCall) {
-                AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-            } else {
-                devices.firstOrNull { it.id == wanted.id }?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
-            }
+            wantedType = devices.firstOrNull { it.id == wanted.id }?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
         }
         // This request only: asking for a new one takes the focus from our own previous one.
         val interrupted = AtomicBoolean()
-        fun stale() = interrupted.get() || routes != routesThen || (asCall && ended != endedThen)
+        fun stale() = interrupted.get() || routes != routesThen
         fun report(result: Heard) {
             if (current != null) main.post { finish(current, result) }
         }
 
         val attributes = AudioAttributes.Builder()
-            .setUsage(if (asCall) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT)
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
         lateinit var focus: AudioFocusRequest
@@ -276,59 +249,28 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
         var opened: TrackLine? = null
         try {
             val granted = audio.requestAudioFocus(focus)
-            val mode = synchronized(lock) {
-                audio.mode.takeUnless { holdsCall && it == AudioManager.MODE_IN_COMMUNICATION }
-                    ?: AudioManager.MODE_NORMAL
-            }
-            if (!mayOpen(mode, granted)) {
+            if (!mayOpen(audio.mode, granted)) {
                 report(Heard.REFUSED)
                 return null
             }
-            val list = if (asCall) {
-                audio.availableCommunicationDevices
-            } else {
-                audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
-            }
+            val list = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val target = list.firstOrNull { it.id == wanted.id }
                 ?: list.firstOrNull {
                     sameDevice(it.type, it.address, it.label(), wantedType, wanted.address, wanted.name)
                 }
             if (target == null) {
-                report(if (asCall) Heard.NOT_FOR_CALLS else Heard.FAILED)
+                report(Heard.FAILED)
                 return null
-            }
-            if (asCall) {
-                val taken = takeCallDevice(target, ::stale)
-                if (taken != CallDevice.ACTIVE) {
-                    if (taken != CallDevice.STALE && !stale()) {
-                        synchronized(lock) {
-                            if (!stale()) {
-                                // So that each voice does not wait again.
-                                if (taken == CallDevice.NOT_REACHED) banned = wanted.id
-                                giveCallBack()
-                            }
-                        }
-                        report(if (taken == CallDevice.REFUSED) Heard.DEVICE_REFUSED else Heard.NOT_REACHED)
-                    }
-                    return null
-                }
-            } else {
-                synchronized(lock) { giveCallBack() }
             }
             val made = TrackLine(track(attributes), target, focus, current, wanted.id, routesThen)
             opened = made
-            if (!asCall && !made.track.setPreferredDevice(target)) {
+            if (!made.track.setPreferredDevice(target)) {
                 report(Heard.DEVICE_REFUSED)
                 return null
             }
             if (!made.start(::stale)) {
                 if (!stale()) {
-                    synchronized(lock) {
-                        if (!stale()) {
-                            banned = wanted.id
-                            giveCallBack()
-                        }
-                    }
+                    synchronized(lock) { if (!stale()) banned = wanted.id }
                     report(if (made.routeKnown) Heard.ELSEWHERE else Heard.NOT_CONFIRMED)
                 }
                 return null
@@ -341,14 +283,10 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             opened = null
             return made
         } catch (_: RuntimeException) {
-            synchronized(lock) { giveCallBack() }
             report(Heard.FAILED)
             return null
         } finally {
-            if (interrupted.get()) {
-                synchronized(lock) { giveCallBack() }
-                report(Heard.REFUSED)
-            }
+            if (interrupted.get()) report(Heard.REFUSED)
             // Whatever was not handed over is given back.
             val made = opened
             if (made != null) made.close() else if (line?.focus !== focus) audio.abandonAudioFocusRequest(focus)
@@ -360,39 +298,12 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
     private fun AudioDeviceInfo.isSame(other: AudioDeviceInfo) =
         sameDevice(type, address, label(), other.type, other.address, other.label())
 
-    /** The device is taken only when a sound is about to play, and is active a while after it was asked for. */
-    private fun takeCallDevice(device: AudioDeviceInfo, stale: () -> Boolean): CallDevice {
-        synchronized(lock) {
-            if (stale()) return CallDevice.STALE
-            holdsCall = true
-            audio.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (!audio.setCommunicationDevice(device)) return CallDevice.REFUSED
-        }
-        val end = SystemClock.elapsedRealtime() + CALL_DEVICE_WAIT
-        while (!stale()) {
-            val active = audio.communicationDevice
-            if (active != null && active.isSame(device)) return CallDevice.ACTIVE
-            if (SystemClock.elapsedRealtime() >= end) return CallDevice.NOT_REACHED
-            SystemClock.sleep(50)
-        }
-        return CallDevice.STALE
-    }
-
-    /** Under [lock]. */
-    private fun giveCallBack() {
-        if (!holdsCall) return
-        holdsCall = false
-        runCatching { audio.clearCommunicationDevice() }
-        audio.mode = AudioManager.MODE_NORMAL
-    }
-
     /** A phone call, or another app, takes the sound: we do not talk over it. */
     private fun focusLost(focus: AudioFocusRequest) {
         synchronized(lock) {
             val playing = line?.takeIf { it.focus === focus } ?: return
             playing.report(Heard.REFUSED)
             playing.kill()
-            giveCallBack()
         }
     }
 
@@ -520,10 +431,7 @@ class Sound(context: Context, private val settings: Settings) : AutoCloseable {
             // At once, before the speaker opens a line again, and without the lock of the sound: this may
             // run inside the speaker.
             if (routes == openedAt) banned = outputId
-            main.post {
-                synchronized(lock) { if (line === this && routes == openedAt) giveCallBack() }
-                report(Heard.ELSEWHERE)
-            }
+            report(Heard.ELSEWHERE)
         }
 
         fun report(result: Heard) {

@@ -71,10 +71,8 @@ class SoundTrialActivity : Activity() {
             status.text = "${output.name} : " + when (heard) {
                 Heard.PLAYING -> "lecture en cours…"
                 Heard.PLAYED -> "son joué."
-                Heard.NOT_REACHED -> "appareil non joint après 5 s."
                 Heard.REFUSED -> "refusé, un appel ou une autre application occupe le son."
                 Heard.DEVICE_REFUSED -> "Android a refusé cet appareil."
-                Heard.NOT_FOR_CALLS -> "cet appareil n'est pas proposé pour les appels."
                 Heard.ROUTE_CHANGED -> "la liste des sorties a changé pendant l'essai."
                 Heard.ELSEWHERE -> "arrêté, Android envoyait le son ailleurs."
                 Heard.NOT_CONFIRMED -> "Android n'a pas confirmé la sortie."
@@ -84,12 +82,7 @@ class SoundTrialActivity : Activity() {
     }
 
     private fun detail(device: Device): String {
-        val lists = when {
-            device.media && device.call -> "média et appel"
-            device.media -> "média"
-            else -> "appel"
-        }
-        val kind = "${typeName(device.type)} · $lists" + if (device.watch) " · montre" else ""
+        val kind = typeName(device.type) + if (device.watch) " · montre" else ""
         return if (isBluetooth(device.type)) "$kind\n${className(device.bluetoothClass)}" else kind
     }
 

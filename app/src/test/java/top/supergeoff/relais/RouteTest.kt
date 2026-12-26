@@ -12,10 +12,9 @@ class RouteTest {
     private val phone = Output(1, Kind.PHONE, "", "Phone")
     private val buds = Output(2, Kind.EARPHONES, "AA", "Buds")
     private val watch = Output(3, Kind.WATCH, "BB", "Watch")
-    private val callWatch = Output(4, Kind.CALL_ONLY, "CC", "Call watch")
 
     private fun chosen(output: Output) = Chosen(output.address, output.name)
-    private fun media(output: Output) = Route.On(output, asCall = false)
+    private fun media(output: Output) = Route.On(output)
 
     @Test
     fun discreetUsesEarphones() =
@@ -52,13 +51,7 @@ class RouteTest {
 
     @Test
     fun aWatchNeverCountsAsEarphones() =
-        assertEquals(Route.Silent, route(Mode.DISCREET, null, listOf(phone, watch, callWatch)))
-
-    @Test
-    fun aCallOnlyDeviceIsReachedAsACall() = assertEquals(
-        Route.On(callWatch, asCall = true),
-        route(Mode.LOUD, chosen(callWatch), listOf(phone, callWatch)),
-    )
+        assertEquals(Route.Silent, route(Mode.DISCREET, null, listOf(phone, watch)))
 
     @Test
     fun theChosenDeviceIsFoundByNameWhenItsAddressIsHidden() {
@@ -69,7 +62,7 @@ class RouteTest {
     }
 
     private fun device(id: Int, type: Int, address: String = "", watch: Boolean = false, name: String = "d$id") =
-        Device(id, type, address, name, media = true, call = false, watch = watch)
+        Device(id, type, address, name, watch = watch)
 
     @Test
     fun devicesBecomeOutputsOfTheRightKind() {
@@ -94,37 +87,16 @@ class RouteTest {
     }
 
     @Test
-    fun aCallOutputWithoutMusicOutputIsCallOnly() {
+    fun aCallOutputIsLeftAsideAndNeverCountsAsEarphones() {
         val found = outputs(
             listOf(
-                device(1, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "AA"),
+                device(1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
                 device(2, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, "AA"),
                 device(3, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, "BB", watch = true),
             ),
         )
-        assertEquals(listOf(1 to Kind.EARPHONES, 3 to Kind.CALL_ONLY), found.map { it.id to it.kind })
-    }
-
-    @Test
-    fun aCallOutputIsPairedByNameWhenAddressesAreHidden() {
-        val found = outputs(
-            listOf(
-                device(1, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, name = "Buds"),
-                device(2, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, name = "Buds"),
-            ),
-        )
         assertEquals(listOf(1), found.map { it.id })
-    }
-
-    @Test
-    fun theTwoListsAreMerged() {
-        val speaker = device(2, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
-        val sco = device(5, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, "BB")
-        val merged = merge(listOf(speaker), listOf(speaker.copy(id = 7), sco))
-        assertEquals(
-            listOf(speaker.copy(call = true), sco.copy(media = false, call = true)),
-            merged,
-        )
+        assertEquals(Route.Silent, route(Mode.DISCREET, null, found))
     }
 
     @Test

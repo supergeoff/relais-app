@@ -6,25 +6,22 @@ import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
 
-/** [CALL_ONLY] has no music output: it is reached as in a phone call. */
-enum class Kind { PHONE, EARPHONES, WATCH, CALL_ONLY }
+enum class Kind { PHONE, EARPHONES, WATCH }
 
 data class Output(val id: Int, val kind: Kind, val address: String, val name: String)
 
 /** Where the answer goes. */
 sealed interface Route {
     data object Silent : Route
-    data class On(val output: Output, val asCall: Boolean) : Route
+    data class On(val output: Output) : Route
 }
 
-/** An audio device as Android lists it, in the music list, the call list or both. */
+/** An audio output as Android lists it. */
 data class Device(
     val id: Int,
     val type: Int,
     val address: String,
     val name: String,
-    val media: Boolean,
-    val call: Boolean,
     /** Its Bluetooth class says it is a wrist watch. */
     val watch: Boolean,
     /** Its Bluetooth device class, or null when it is not known. */
@@ -58,42 +55,22 @@ fun route(mode: Mode, chosen: Chosen?, outputs: List<Output>): Route {
                 }
         }
     } ?: return Route.Silent
-    return Route.On(output, asCall = output.kind == Kind.CALL_ONLY)
+    return Route.On(output)
 }
 
 /** Sorted by id, so that a device plugged later never takes the place of an earlier one. */
 fun outputs(devices: List<Device>): List<Output> {
-    val music = devices.filter { it.type in EARPHONE_TYPES }
-    fun twins(a: Device, b: Device) =
-        if (a.address.isEmpty() || b.address.isEmpty()) a.name == b.name else a.address == b.address
     return devices.mapNotNull { device ->
         val kind = when {
             device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> Kind.PHONE
             device.type in EARPHONE_TYPES -> if (device.watch) Kind.WATCH else Kind.EARPHONES
-            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && music.none { twins(it, device) } -> Kind.CALL_ONLY
             else -> return@mapNotNull null
         }
         Output(device.id, kind, device.address, device.name)
     }.sortedBy { it.id }
 }
 
-/** One entry for each device, with the lists it comes from. */
-fun merge(media: List<Device>, call: List<Device>): List<Device> {
-    val merged = media.toMutableList()
-    for (device in call) {
-        val index = merged.indexOfFirst {
-            it.id == device.id || (it.type == device.type && it.address == device.address && it.name == device.name)
-        }
-        if (index < 0) {
-            merged += device.copy(media = false, call = true)
-        } else {
-            merged[index] = merged[index].copy(call = true)
-        }
-    }
-    return merged
-}
-
-/** Across the two lists and the routing of a track. A hidden address leaves the name to tell. */
+/** Across two listings or the routing of a track. A hidden address leaves the name to tell. */
 fun sameDevice(type: Int, address: String, name: String, otherType: Int, otherAddress: String, otherName: String) =
     type == otherType &&
         if (address.isEmpty() || otherAddress.isEmpty()) name == otherName else address == otherAddress
@@ -117,7 +94,6 @@ fun routing(confirmed: Boolean, onTarget: Boolean?, elapsed: Long) = when {
 /** Samples of the voice heard, when [lead] samples of silence were written before it. */
 fun heard(head: Long, lead: Long) = (head - lead).coerceAtLeast(0)
 
-/** [audioMode] is the one set by others: our own call mode is not to be given here. */
 fun mayOpen(audioMode: Int, focus: Int) =
     audioMode == AudioManager.MODE_NORMAL && focus == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
 
