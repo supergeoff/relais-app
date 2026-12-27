@@ -11,6 +11,7 @@ import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 
 /** Messages from the badge to the phone, plus those only the simulator sends. */
 sealed interface ToPhone {
@@ -39,6 +40,21 @@ sealed interface ToPhone {
 
     /** Charge of the badge, which the simulator does not have. */
     data class Battery(val percent: Int) : ToPhone
+
+    data class AlertReceived(val id: String) : ToPhone
+
+    data class OpenAlert(val id: String) : ToPhone
+
+    /** [question] and [choice] count from 0. */
+    data class Choose(val id: String, val question: Int, val choice: Int) : ToPhone
+
+    data class Decide(val id: String, val allow: Boolean) : ToPhone
+
+    /** A [Start] whose sentence answers the question. */
+    data class Dictate(val turn: UInt, val id: String, val question: Int) : ToPhone
+
+    /** The badge leaves or returns to rest. */
+    data class Awake(val on: Boolean) : ToPhone
 }
 
 /** Messages from the phone to the badge. */
@@ -73,6 +89,66 @@ sealed interface FromPhone {
     data class PairingCode(val code: UInt?) : FromPhone
 
     data class Settings(val beep: Boolean) : FromPhone
+
+    /** The same [id] again replaces what is shown, without a beep. */
+    data class Alert(val id: String, val title: String, val sound: Boolean, val ask: AlertAsk) : FromPhone {
+        override fun toString() = "Alert(id=$id, sound=$sound, ask=$ask)"
+    }
+
+    data class AlertGone(val id: String) : FromPhone
+
+    /** Newest first with the blocking ones ahead, ten at most. [count] is the total. */
+    data class Waiting(val items: List<WaitingItem>, val count: Int) : FromPhone
+
+    data class AlertResult(val id: String, val outcome: Outcome) : FromPhone
+}
+
+sealed interface AlertAsk {
+    /** Twelve choices at most. [other] accepts a free answer. */
+    data class Question(
+        val index: Int,
+        val count: Int,
+        val text: String,
+        val choices: List<AlertChoice>,
+        val other: Boolean,
+    ) : AlertAsk {
+        override fun toString() = "Question(index=$index, count=$count, other=$other)"
+    }
+
+    /** [text] has one "name : value" line per argument. */
+    data class Permission(val tool: String, val text: String, val cut: Boolean) : AlertAsk {
+        override fun toString() = "Permission(cut=$cut)"
+    }
+
+    data class Message(val chat: String, val text: String) : AlertAsk {
+        override fun toString() = "Message(chat=$chat)"
+    }
+}
+
+data class AlertChoice(val label: String, val detail: String) {
+    override fun toString() = "AlertChoice"
+}
+
+data class WaitingItem(val id: String, val kind: AlertKind, val title: String, val text: String) {
+    override fun toString() = "WaitingItem(id=$id, kind=$kind)"
+}
+
+enum class AlertKind(val wireName: String) {
+    Question("question"),
+    Permission("permission"),
+    Message("message"),
+}
+
+enum class Outcome(val wireName: String) {
+    Sent("sent"),
+    Allowed("allowed"),
+    Refused("refused"),
+    AlreadyHandled("already_handled"),
+    Choose("choose"),
+    NotUnderstood("not_understood"),
+    NoNetwork("no_network"),
+    SessionExpired("session_expired"),
+    Failed("failed"),
 }
 
 data class Conversation(val id: String, val title: String, val `when`: String)
@@ -123,6 +199,26 @@ fun decode(text: String): ToPhone? {
             val speaker = json.boolean("speaker")
             if (ear == null || speaker == null) null else ToPhone.Output(ear, speaker)
         }
+        "alert_received" -> json.string("id")?.let(ToPhone::AlertReceived)
+        "open_alert" -> json.string("id")?.let(ToPhone::OpenAlert)
+        "choose" -> {
+            val id = json.string("id")
+            val question = json.index("question")
+            val choice = json.index("choice")
+            if (id == null || question == null || choice == null) null else ToPhone.Choose(id, question, choice)
+        }
+        "decide" -> {
+            val id = json.string("id")
+            val allow = json.boolean("allow")
+            if (id == null || allow == null) null else ToPhone.Decide(id, allow)
+        }
+        "dictate" -> {
+            val turn = json.turn()
+            val id = json.string("id")
+            val question = json.index("question")
+            if (turn == null || id == null || question == null) null else ToPhone.Dictate(turn, id, question)
+        }
+        "awake" -> json.boolean("on")?.let(ToPhone::Awake)
         else -> null
     }
 }
@@ -224,8 +320,69 @@ fun encode(message: FromPhone): String = buildJsonObject {
             type("settings")
             put("beep", message.beep)
         }
+        is FromPhone.Alert -> {
+            type("alert")
+            put("id", message.id)
+            put("title", message.title)
+            put("sound", message.sound)
+            putJsonObject("ask") { ask(message.ask) }
+        }
+        is FromPhone.AlertGone -> {
+            type("alert_gone")
+            put("id", message.id)
+        }
+        is FromPhone.Waiting -> {
+            type("waiting")
+            putJsonArray("items") {
+                message.items.forEach {
+                    addJsonObject {
+                        put("id", it.id)
+                        put("kind", it.kind.wireName)
+                        put("title", it.title)
+                        put("text", it.text)
+                    }
+                }
+            }
+            put("count", message.count)
+        }
+        is FromPhone.AlertResult -> {
+            type("alert_result")
+            put("id", message.id)
+            put("outcome", message.outcome.wireName)
+        }
     }
 }.toString()
+
+private fun JsonObjectBuilder.ask(ask: AlertAsk) {
+    when (ask) {
+        is AlertAsk.Question -> {
+            put("kind", AlertKind.Question.wireName)
+            put("index", ask.index)
+            put("count", ask.count)
+            put("text", ask.text)
+            putJsonArray("choices") {
+                ask.choices.forEach {
+                    addJsonObject {
+                        put("label", it.label)
+                        put("detail", it.detail)
+                    }
+                }
+            }
+            put("other", ask.other)
+        }
+        is AlertAsk.Permission -> {
+            put("kind", AlertKind.Permission.wireName)
+            put("tool", ask.tool)
+            put("text", ask.text)
+            put("cut", ask.cut)
+        }
+        is AlertAsk.Message -> {
+            put("kind", AlertKind.Message.wireName)
+            put("chat", ask.chat)
+            put("text", ask.text)
+        }
+    }
+}
 
 private fun JsonObjectBuilder.type(name: String) {
     put("type", name)
@@ -243,5 +400,7 @@ private fun JsonObject.string(key: String) = primitive(key)?.takeIf { it.isStrin
 private fun JsonObject.number(key: String) = primitive(key)?.takeIf { !it.isString && it !is JsonNull }?.content
 
 private fun JsonObject.turn() = number("turn")?.toUIntOrNull()
+
+private fun JsonObject.index(key: String) = number(key)?.toIntOrNull()?.takeIf { it >= 0 }
 
 private fun JsonObject.boolean(key: String) = number(key)?.toBooleanStrictOrNull()

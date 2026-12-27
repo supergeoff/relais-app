@@ -2,6 +2,7 @@ package relay.link
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 
 class MessagesTest {
@@ -125,5 +126,99 @@ class MessagesTest {
             ),
             Failure.entries.map { it.wireName },
         )
+    }
+
+    private val alertLines = javaClass.getResource("/alert-messages.txt")!!.readText().lines()
+        .filter { it.isNotBlank() && !it.startsWith("#") }
+
+    private val toBadge = listOf(
+        FromPhone.Alert(
+            "a1",
+            "Voyage à Lyon",
+            sound = true,
+            AlertAsk.Question(
+                index = 0,
+                count = 2,
+                "Quel jour ?",
+                listOf(AlertChoice("Lundi", "Départ à 8 h"), AlertChoice("Mardi", "")),
+                other = true,
+            ),
+        ),
+        FromPhone.Alert(
+            "a2",
+            "Serveur",
+            sound = false,
+            AlertAsk.Permission("run_command", "command : echo **essai**\ndelay : 5", cut = false),
+        ),
+        FromPhone.Alert("a3", "Recette", sound = true, AlertAsk.Message("c-3", "Voici la recette.")),
+        FromPhone.AlertGone("a1"),
+        FromPhone.Waiting(
+            listOf(
+                WaitingItem("a1", AlertKind.Question, "Voyage à Lyon", "Quel jour ?"),
+                WaitingItem("a2", AlertKind.Permission, "Serveur", "run_command"),
+                WaitingItem("a3", AlertKind.Message, "Recette", "Voici la recette."),
+            ),
+            count = 12,
+        ),
+        FromPhone.Waiting(emptyList(), count = 0),
+        FromPhone.AlertResult("a1", Outcome.Sent),
+        FromPhone.AlertResult("a2", Outcome.Allowed),
+        FromPhone.AlertResult("a2", Outcome.Refused),
+        FromPhone.AlertResult("a2", Outcome.AlreadyHandled),
+        FromPhone.AlertResult("a1", Outcome.Choose),
+        FromPhone.AlertResult("a1", Outcome.NotUnderstood),
+        FromPhone.AlertResult("a1", Outcome.NoNetwork),
+        FromPhone.AlertResult("a1", Outcome.SessionExpired),
+        FromPhone.AlertResult("a1", Outcome.Failed),
+    )
+
+    private val toPhone = listOf(
+        ToPhone.AlertReceived("a1"),
+        ToPhone.OpenAlert("a1"),
+        ToPhone.Choose("a1", question = 1, choice = 2),
+        ToPhone.Decide("a2", allow = true),
+        ToPhone.Decide("a2", allow = false),
+        ToPhone.Dictate(7u, "a1", question = 0),
+        ToPhone.Awake(true),
+        ToPhone.Awake(false),
+    )
+
+    @Test
+    fun everyAlertMessageRoundTrips() {
+        assertEquals(toBadge.size + toPhone.size, alertLines.size)
+        toBadge.zip(alertLines).forEach { (message, line) -> assertEquals(line, encode(message)) }
+        toPhone.zip(alertLines.drop(toBadge.size)).forEach { (message, line) -> assertEquals(message, decode(line), line) }
+    }
+
+    @Test
+    fun alertTextsStayOutOfLogs() {
+        val shown = toBadge.joinToString()
+        listOf(
+            "Voyage", "Serveur", "Recette", "Quel jour", "Lundi", "Mardi", "Départ",
+            "run_command", "echo", "Voici",
+        ).forEach { assertFalse(it in shown, it) }
+    }
+
+    @Test
+    fun anIncompleteAlertIsIgnored() {
+        listOf(
+            """{"type":"alert_received"}""",
+            """{"type":"open_alert"}""",
+            """{"type":"choose","question":0,"choice":0}""",
+            """{"type":"choose","id":"a","choice":0}""",
+            """{"type":"choose","id":"a","question":0}""",
+            """{"type":"choose","id":"a","question":-1,"choice":0}""",
+            """{"type":"choose","id":"a","question":0,"choice":-1}""",
+            """{"type":"decide","allow":true}""",
+            """{"type":"decide","id":"a"}""",
+            """{"type":"decide","id":"a","allow":"true"}""",
+            """{"type":"dictate","id":"a","question":0}""",
+            """{"type":"dictate","turn":1,"question":0}""",
+            """{"type":"dictate","turn":1,"id":"a"}""",
+            """{"type":"dictate","turn":1,"id":"a","question":-1}""",
+            """{"type":"awake"}""",
+            // An alert only goes to the badge, whatever its kind.
+            """{"type":"alert","id":"a","title":"T","sound":true,"ask":{"kind":"dance"}}""",
+        ).forEach { assertNull(decode(it), it) }
     }
 }

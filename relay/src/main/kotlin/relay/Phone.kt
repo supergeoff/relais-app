@@ -379,6 +379,10 @@ class Phone(
                 is ToPhone.Hello -> Unit
                 // The Bluetooth layer keeps it.
                 is ToPhone.Battery -> Unit
+                // The alerts are not routed yet.
+                is ToPhone.AlertReceived, is ToPhone.OpenAlert, is ToPhone.Choose,
+                is ToPhone.Decide, is ToPhone.Dictate, is ToPhone.Awake,
+                -> Unit
             }
         }
     }
