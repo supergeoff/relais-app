@@ -20,7 +20,7 @@ import relay.call.Speaker
 import relay.webui.WebUi
 
 /** The most recent Open WebUI that the hosts were tried with. */
-const val SUPPORTED_VERSION = "0.14.2"
+const val SUPPORTED_VERSION = "0.14.3"
 
 fun isNewer(version: String): Boolean {
     fun parts(text: String) = text.split('.').map { part -> part.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }

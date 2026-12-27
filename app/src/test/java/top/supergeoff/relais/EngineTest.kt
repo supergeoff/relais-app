@@ -100,7 +100,7 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
     val redirects = CopyOnWriteArrayList<String>()
     @Volatile var states = CopyOnWriteArrayList<String>()
     @Volatile var refreshStatus = 200
-    @Volatile var version = "0.14.2"
+    @Volatile var version = "0.14.3"
     @Volatile var delegates = false
     /** A question is then heard, and never answered. */
     @Volatile var silent = false
@@ -244,7 +244,7 @@ class EngineTest {
         browse("${fake.redirects.single()}?code=c&state=${fake.states.single()}")
         assertEquals(Account.In("Ann", address), engine.await { it is Account.In })
         assertEquals("Ann", settings.account)
-        assertEquals("0.14.2", withTimeout(PATIENCE) { engine.version.first { it != null } })
+        assertEquals("0.14.3", withTimeout(PATIENCE) { engine.version.first { it != null } })
     }
 
     @Test

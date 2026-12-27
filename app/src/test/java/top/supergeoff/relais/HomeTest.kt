@@ -47,7 +47,7 @@ class HomeTest {
     private fun home(
         account: Account = this.account,
         status: LinkStatus = LinkStatus.WAITING,
-        version: String? = "0.14.2",
+        version: String? = "0.14.3",
         health: Health = good,
     ) = home(account, status, settings, version, health, now)
 
@@ -157,13 +157,13 @@ class HomeTest {
     fun aNewerServer() {
         associated()
         assertEquals("Plus récente que RELAIS", versionDetail("0.15.0", settings))
-        assertEquals("Vérifiée avec RELAIS", versionDetail("0.14.2", settings))
+        assertEquals("Vérifiée avec RELAIS", versionDetail("0.14.3", settings))
         assertNull(versionDetail("0.14.1", settings))
         assertNull(versionDetail(null, settings))
         val home = home(version = "0.15.0")
         assertEquals(
             NoticeText(
-                "Ton serveur est en version 0.15.0. RELAIS a été vérifiée avec la 0.14.2. " +
+                "Ton serveur est en version 0.15.0. RELAIS a été vérifiée avec la 0.14.3. " +
                     "Ce message disparaîtra après un appel réussi.",
                 Tone.WARNING,
                 Fix.TRY_CALL,

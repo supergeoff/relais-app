@@ -209,9 +209,9 @@ class MainTest {
 
     @Test
     fun newerVersionsAreRecognized() {
-        assertTrue(isNewer("0.14.3"))
+        assertTrue(isNewer("0.14.4"))
         assertTrue(isNewer("1.0.0"))
-        assertFalse(isNewer("0.14.2"))
+        assertFalse(isNewer("0.14.3"))
         assertFalse(isNewer("0.9.9"))
     }
 
