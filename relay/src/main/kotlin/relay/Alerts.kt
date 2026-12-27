@@ -3,6 +3,7 @@ package relay
 import java.text.Normalizer
 import java.time.Clock
 import java.util.Locale
+import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -70,6 +71,9 @@ private const val DETAIL_LIMIT = 160
 private val ACCENTS = Regex("\\p{M}+")
 private val SEPARATORS = Regex("[^\\p{L}\\p{N}]+")
 
+/** Sets the ids of an [Alerts] apart from those the badge may still hold from another one. */
+internal fun newRun() = "%08x-".format(Random.nextInt())
+
 /** When finished answers were last looked at, in seconds. */
 interface Seen {
     var at: Long?
@@ -94,10 +98,10 @@ class Alerts(
     private val unreached: (chatId: String, on: Boolean) -> Unit = { _, _ -> },
     private val onAlert: () -> Unit = {},
     private val seen: Seen,
+    private val run: String = newRun(),
 ) {
     /** What waits in a chat, as the badge knows it. */
-    private sealed class Entry(val number: Int, val chatId: String, var title: String, val updatedAt: Long) {
-        val id = "a$number"
+    private sealed class Entry(val id: String, val number: Int, val chatId: String, var title: String, val updatedAt: Long) {
         var received = false
         /** Its rank among the alerts sent, 0 when it was only listed. */
         var alerted = 0
@@ -106,8 +110,8 @@ class Alerts(
     }
 
     /** A request that blocks the chat. */
-    private class Blocked(number: Int, val request: WaitingRequest, title: String, updatedAt: Long) :
-        Entry(number, request.chatId, title, updatedAt) {
+    private class Blocked(id: String, number: Int, val request: WaitingRequest, title: String, updatedAt: Long) :
+        Entry(id, number, request.chatId, title, updatedAt) {
         /** To the first questions, in order. */
         val answers = mutableListOf<Answer>()
         var reported = false
@@ -116,13 +120,14 @@ class Alerts(
 
     /** A finished answer. */
     private class Finished(
+        id: String,
         number: Int,
         chatId: String,
         val messageId: String,
         val text: String,
         title: String,
         updatedAt: Long,
-    ) : Entry(number, chatId, title, updatedAt)
+    ) : Entry(id, number, chatId, title, updatedAt)
 
     private val own = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
     private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
@@ -379,7 +384,8 @@ class Alerts(
         remember(messageId)
         val failed = answerState(message) == AnswerState.Failed
         val text = plain(visibleText(message)).ifEmpty { if (failed) MODEL_FAILED else "" }
-        add(Finished(++numbers, chatId, messageId, shorten(text, BEGINNING).first, titled(chat.string("title")), updatedAt))
+        ++numbers
+        add(Finished("$run$numbers", numbers, chatId, messageId, shorten(text, BEGINNING).first, titled(chat.string("title")), updatedAt))
     }
 
     private fun remember(messageId: String) {
@@ -497,7 +503,10 @@ class Alerts(
             remove(known)
             tell(FromPhone.AlertGone(known.id))
         }
-        if (found != null) add(Blocked(++numbers, found, title, chat.long("updated_at") ?: 0))
+        if (found != null) {
+            ++numbers
+            add(Blocked("$run$numbers", numbers, found, title, chat.long("updated_at") ?: 0))
+        }
         if (known != null) tellWaiting()
     }
 
@@ -645,7 +654,8 @@ class Alerts(
         val entry = byId(message.id) ?: return result(message.id, Outcome.AlreadyHandled)
         if (entry !is Blocked) return
         val ask = entry.request.ask as? Ask.Questions ?: return
-        if (message.question != entry.answers.size) return
+        // The badge missed the next question: it is shown again.
+        if (message.question != entry.answers.size) return tell(alert(entry, false))
         val option = ask.list[message.question].options.take(CHOICES).getOrNull(message.choice) ?: return
         received(entry)
         answer(entry, ask, Answer.Choice(message.choice, option)) { outcome -> outcome?.let { result(message.id, it) } }

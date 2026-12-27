@@ -180,7 +180,7 @@ class PhoneTest {
             ticks = { onTicks(); test.testScheduler.currentTime + slept },
             alerts = { tell, talking, onAlert ->
                 Alerts(
-                    test.backgroundScope, web, clock, tell, talking, onAlert = onAlert,
+                    test.backgroundScope, web, clock, tell, talking, onAlert = onAlert, run = "a",
                     seen = object : Seen {
                         override var at: Long? = null
                     },

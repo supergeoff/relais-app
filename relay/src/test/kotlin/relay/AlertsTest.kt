@@ -76,7 +76,7 @@ class AlertsTest {
     @AfterTest
     fun stop() = server.close()
 
-    private inner class Rig(val test: TestScope) {
+    private inner class Rig(val test: TestScope, run: String = "a") {
         var offline = false
         var audible = true
         var broken = false
@@ -113,6 +113,7 @@ class AlertsTest {
             unreached = { chat, on -> unreached += chat to on },
             onAlert = { beeps++ },
             seen = seen,
+            run = run,
         )
 
         init {
@@ -322,7 +323,8 @@ class AlertsTest {
         send(ToPhone.Choose("a1", 1, 2))
         send(ToPhone.Choose("a1", 1, 0))
         assertEquals(0, posts)
-        assertEquals(listOf(true, false, false), shown.map { it.sound })
+        // The choice for the question already answered brought the current question again.
+        assertEquals(listOf(true, false, false, false), shown.map { it.sound })
         assertEquals(emptyList(), results)
         send(ToPhone.Choose("a1", 2, 0))
         assertEquals(listOf("a1" to Outcome.Sent), results)
@@ -679,6 +681,40 @@ class AlertsTest {
         send(ToPhone.Decide("a1", true))
         blocked()
         assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun an_id_of_another_run_resolves_nothing() = runTest {
+        val before = Rig(this, newRun())
+        web.block("c1", permission())
+        web.block("c2", THREE)
+        before.blocked("c1")
+        before.blocked("c2")
+        before.job.cancel()
+        val (first, second) = before.shown.map { it.id }
+        val after = Rig(this, newRun())
+        web.block("c3", permission())
+        web.block("c4", THREE)
+        after.blocked("c3")
+        after.blocked("c4")
+        after.send(ToPhone.Decide(first, true))
+        after.send(ToPhone.Choose(second, 0, 0))
+        assertEquals(listOf(first to Outcome.AlreadyHandled, second to Outcome.AlreadyHandled), after.results)
+        assertEquals(Outcome.AlreadyHandled, after.dictate(second, 0, "car"))
+        assertEquals(0, after.posts)
+        assertTrue(after.shown.none { it.id == first || it.id == second })
+    }
+
+    @Test
+    fun a_choice_for_another_question_shows_the_current_one_again() = test {
+        web.block("c1", THREE)
+        blocked()
+        send(ToPhone.Choose("a1", 0, 0))
+        heard.clear()
+        send(ToPhone.Choose("a1", 0, 1))
+        assertEquals(listOf("a1" to 1), shown.map { it.id to (it.ask as AlertAsk.Question).index })
+        assertEquals(false, shown.single().sound)
+        assertEquals(emptyList(), results)
     }
 
     @Test
