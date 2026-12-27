@@ -31,6 +31,7 @@ import relay.webui.Answer
 import relay.webui.AnswerState
 import relay.webui.Ask
 import relay.webui.Change
+import relay.webui.ChatSummary
 import relay.webui.LiveEvent
 import relay.webui.NEW_TITLE
 import relay.webui.Question
@@ -41,7 +42,9 @@ import relay.webui.answerState
 import relay.webui.branch
 import relay.webui.chatMessages
 import relay.webui.currentId
+import relay.webui.field
 import relay.webui.flag
+import relay.webui.items
 import relay.webui.pendingRequest
 import relay.webui.visibleText
 
@@ -140,6 +143,13 @@ class Alerts(
     private val announced = LinkedHashSet<String>()
     private var catching = false
     private var catchAgain = false
+    /** Chats whose finished answer is being read. */
+    private val answering = mutableSetOf<String>()
+    /** Chats read elsewhere while they were being fetched. */
+    private val readMeanwhile = mutableSetOf<String>()
+    /** An answer was not looked at: only a complete catch-up moves [seen] again. */
+    private var behind = false
+    private var failures = 0
     private var numbers = 0
     private var alerts = 0
 
@@ -192,8 +202,8 @@ class Alerts(
     }
 
     /**
-     * What was dictated for this question; null when nothing was understood. Returns null when another
-     * question follows: its `alert` is the reply.
+     * Answers this question with what was dictated; [text] is null when nothing was understood. Returns null
+     * when another question follows: its `alert` is the reply.
      */
     suspend fun dictated(id: String, question: Int, text: String?): Outcome? {
         val outcome = CompletableDeferred<Outcome?>()
@@ -230,7 +240,10 @@ class Alerts(
                     reread(event.chatId)
                     settle(event.chatId)
                 }
-                Change.READ -> (entries[event.chatId] as? Finished)?.let(::drop)
+                Change.READ -> {
+                    if (catching || event.chatId in answering) readMeanwhile += event.chatId
+                    (entries[event.chatId] as? Finished)?.let(::drop)
+                }
             }
         }
     }
@@ -255,7 +268,7 @@ class Alerts(
     }
 
     /** The unread answers that ended since the last time they were looked at. */
-    private fun catchUp() {
+    private fun catchUp(retry: Boolean = true) {
         if (!linked) return
         val since = seen.at ?: run {
             seen.at = clock.instant().epochSecond
@@ -266,12 +279,14 @@ class Alerts(
             return
         }
         catching = true
+        readMeanwhile.retainAll(answering)
+        val failedBefore = failures
         own.launch {
             var complete = true
             val recent = attempt { web.recent(LISTED) }
             val chats = recent.orEmpty().filter { it.updatedAt > since && it.lastReadAt < it.updatedAt }.mapNotNull {
                 try {
-                    it.id to web.chat(it.id)
+                    it to web.chat(it.id)
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (error: Exception) {
@@ -282,8 +297,15 @@ class Alerts(
             post {
                 catching = false
                 if (linked) {
-                    chats.forEach { (chatId, chat) -> look(chatId, chat, missed = true) }
-                    if (recent != null && complete) saw(clock.instant().epochSecond)
+                    chats.forEach { (summary, chat) ->
+                        look(chat, summary, read = summary.id in readMeanwhile, missed = true)
+                    }
+                }
+                if (recent == null || !complete) {
+                    lost(retry)
+                } else if (linked && failures == failedBefore) {
+                    behind = false
+                    recent.maxOfOrNull { it.updatedAt }?.let { advance(recent, it) }
                 }
                 if (catchAgain) {
                     catchAgain = false
@@ -293,30 +315,54 @@ class Alerts(
         }
     }
 
-    private fun saw(time: Long) {
-        seen.at = maxOf(seen.at ?: time, time)
+    /** Something could not be read: it is caught up once, shortly after. */
+    private fun lost(retry: Boolean) {
+        behind = true
+        failures++
+        if (!retry) return
+        own.launch {
+            delay(RETRY)
+            post { catchUp(retry = false) }
+        }
+    }
+
+    /** Moves [seen] to [time], by the server's clock, but never past a chat whose answer is still to be read. */
+    private fun advance(list: List<ChatSummary>, time: Long) {
+        val pending = settling.keys + due + answering
+        val held = list.filter { it.id in pending }.minOfOrNull { it.updatedAt - 1 }
+        val to = minOf(time, held ?: time)
+        seen.at = maxOf(seen.at ?: to, to)
+    }
+
+    /** The answer the chat ends on, once it is written. */
+    private fun finished(chat: JsonObject): JsonObject? {
+        val message = chatMessages(chat)[currentId(chat) ?: return null] as? JsonObject ?: return null
+        return message.takeIf { it.string("role") == "assistant" && it["done"].flag() == true }
     }
 
     /** Announces the answer the chat ends on. A [missed] one that was read is left alone, however long. */
-    private fun look(chatId: String, chat: JsonObject, missed: Boolean) {
-        val message = chatMessages(chat)[currentId(chat) ?: return] as? JsonObject ?: return
-        if (message.string("role") != "assistant" || message["done"].flag() != true) return
+    private fun look(chat: JsonObject, summary: ChatSummary, read: Boolean, missed: Boolean) {
+        val chatId = summary.id
+        val message = finished(chat) ?: return
         val messageId = message.string("id") ?: return
-        val updatedAt = chat.long("updated_at") ?: 0
-        // A catch-up moves the date itself, once all of it was read.
-        if (!missed) saw(updatedAt)
         val known = entries[chatId] as? Finished
         if (known?.messageId == messageId) return
         known?.let(::drop)
         if (entries[chatId] is Blocked || pendingRequest(chatId, chat) != null) return
-        if (talking(chatId) || messageId in announced) return
-        val read = (chat.long("last_read_at") ?: 0) >= updatedAt
-        if (read && (missed || !long(chat, updatedAt))) return
-        announced += messageId
-        if (announced.size > ALERTED) announced.remove(announced.first())
+        // Heard on the badge: what the exchange writes to the chat must not make it new again.
+        if (talking(chatId)) return remember(messageId)
+        if (messageId in announced || message["meta"].field("voice").field("speech").items().isNotEmpty()) return
+        val updatedAt = summary.updatedAt
+        if ((read || summary.lastReadAt >= updatedAt) && (missed || !long(chat, updatedAt))) return
+        remember(messageId)
         val failed = answerState(message) == AnswerState.Failed
         val text = plain(visibleText(message)).ifEmpty { if (failed) MODEL_FAILED else "" }
         add(Finished(++numbers, chatId, messageId, shorten(text, BEGINNING).first, titled(chat.string("title")), updatedAt))
+    }
+
+    private fun remember(messageId: String) {
+        announced += messageId
+        if (announced.size > ALERTED) announced.remove(announced.first())
     }
 
     /** Whether the answer took long enough for the user to have left. */
@@ -357,6 +403,10 @@ class Alerts(
         }
         val retry = retried.remove(chatId)
         val answered = due.remove(chatId)
+        if (answered) {
+            answering += chatId
+            readMeanwhile -= chatId
+        }
         own.launch {
             var gone = false
             val chat = attempt {
@@ -367,12 +417,25 @@ class Alerts(
                     throw error
                 }
             }
+            // Only the list says when a chat was read.
+            val list = if (answered && chat != null) attempt { web.recent(LISTED) } else null
             post {
                 reading -= chatId
+                var readNow = false
+                if (answered) {
+                    answering -= chatId
+                    readNow = chatId in readMeanwhile
+                    if (!gone && (chat == null || list == null)) lost(retry = true)
+                }
                 if (again.remove(chatId)) read(chatId)
                 if (chat != null) {
                     apply(chatId, chat)
-                    if (answered && linked) look(chatId, chat, missed = false)
+                    val summary = list?.firstOrNull { it.id == chatId }
+                    if (summary != null && linked) {
+                        look(chat, summary, readNow, missed = false)
+                        // Unless the answer is still being written.
+                        if (!behind && !catching && finished(chat) != null) advance(list, summary.updatedAt)
+                    }
                     return@post
                 }
                 (entries[chatId] as? Blocked)?.let { if (gone) forgetIfDeleted(it) }

@@ -36,6 +36,10 @@ class FakeWebUi : Dispatcher() {
     /** The bodies of the `resolve` requests. */
     val resolved = mutableListOf<JsonObject>()
     var resolveStatus = 200
+    /** The list of chats answers 500, the chats themselves do not. */
+    var listFails = false
+    /** Chats the list leaves out. */
+    val unlisted = mutableSetOf<String>()
 
     fun messages(chat: String = "chat1") = chats.getValue(chat).messages.values.toList()
     fun message(id: String) = chats.values.firstNotNullOf { it.messages[id] }
@@ -72,6 +76,7 @@ class FakeWebUi : Dispatcher() {
         done: Boolean = true,
         error: Boolean = false,
         title: String = "Seeded",
+        spoken: Boolean = false,
     ) {
         val target = chats.getOrPut(chat) { Chat(title) }
         target.updatedAt = updatedAt
@@ -79,9 +84,10 @@ class FakeWebUi : Dispatcher() {
         target.messages["u-$message"] =
             parse("""{"id":"u-$message","parentId":null,"role":"user","content":"Q","timestamp":$askedAt}""")
         val failure = if (error) ""","error":{"content":"x"}""" else ""
+        val speech = if (spoken) ""","meta":{"voice":{"speech":[{"item_id":"i","transcript":"Done"}]}}""" else ""
         target.messages[message] = parse(
             """{"id":"$message","parentId":"u-$message","role":"assistant","done":$done,
-            "content":${JsonPrimitive(text)}$failure}""",
+            "content":${JsonPrimitive(text)}$failure$speech}""",
         )
         target.current = message
     }
@@ -147,9 +153,10 @@ class FakeWebUi : Dispatcher() {
             path == "/api/v1/auths/" -> reply("""{"name":"Ann","role":"user"}""")
             path == "/api/v1/system_model/title/completions" ->
                 reply("""{"choices":[{"message":{"content":"{\"title\":\"Sky\"}"}}]}""")
+            path == "/api/v1/chats/" && listFails -> reply("{}", 500)
             path == "/api/v1/chats/" -> reply(
                 JsonArray(
-                    chats.entries.sortedBy { it.key }.map { (id, chat) ->
+                    chats.entries.filter { it.key !in unlisted }.sortedBy { it.key }.map { (id, chat) ->
                         val updated = chat.updatedAt.takeIf { it > 0 } ?: 1_700_000_000
                         parse(
                             """{"id":"$id","title":${JsonPrimitive(chat.title)},"updated_at":$updated,
@@ -201,8 +208,7 @@ class FakeWebUi : Dispatcher() {
                 val history = """{"currentId":${JsonPrimitive(chat.current)},"messages":${JsonObject(chat.messages)}}"""
                 val runs = JsonArray(chat.runs.map { JsonPrimitive(it) })
                 reply(
-                    """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"updated_at":${chat.updatedAt},
-                    "last_read_at":${chat.lastReadAt},"run_ids":$runs,
+                    """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"updated_at":${chat.updatedAt},"run_ids":$runs,
                     "chat":{"models":$models,"history":$history}}""",
                 )
             }

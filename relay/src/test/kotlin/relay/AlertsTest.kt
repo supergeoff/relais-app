@@ -838,7 +838,8 @@ class AlertsTest {
         assertEquals(listOf("c2"), shown.map { (it.ask as AlertAsk.Message).chat })
         assertEquals(2, waiting.count)
         assertEquals(listOf(0, 0), listOf(gets("c3"), gets("c4")))
-        assertEquals(NOW + 100, seen.at)
+        // The server's clock, not the phone's.
+        assertEquals(NOW + 30, seen.at)
         away()
         val before = web.requests.size
         back()
@@ -868,7 +869,7 @@ class AlertsTest {
         away()
         back()
         assertEquals(2, waiting.count)
-        assertEquals(NOW + 100, seen.at)
+        assertEquals(NOW + 20, seen.at)
     }
 
     @Test
@@ -915,5 +916,132 @@ class AlertsTest {
         finished()
         assertEquals(listOf("a1"), gone)
         assertEquals(listOf("a2"), waiting.items.map { it.id })
+    }
+
+    @Test
+    fun a_chat_missing_from_the_list_does_not_alert() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        web.unlisted += "c1"
+        finished()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun a_failed_list_is_not_unread() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10, lastReadAt = NOW + 10)
+        web.answered("c2", "Done", NOW + 20)
+        web.listFails = true
+        finished("c1")
+        finished("c2")
+        assertEquals(emptyList(), shown)
+        assertEquals(NOW, seen.at)
+        web.listFails = false
+        finished("c1")
+        pass(5_000)
+        pass()
+        assertEquals(listOf("c2"), shown.map { (it.ask as AlertAsk.Message).chat })
+    }
+
+    @Test
+    fun a_spoken_answer_is_not_announced() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10, spoken = true)
+        finished()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun an_answer_heard_in_its_exchange_stays_quiet() = test {
+        back()
+        talking += "c1"
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        talking.clear()
+        away()
+        // The voice is written to the chat, without any signal.
+        web.answered("c1", "Done", NOW + 40)
+        back()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun a_missed_answer_is_not_passed() = test {
+        back()
+        away()
+        web.answered("c1", "Missed", NOW + 10)
+        web.failing += "/api/v1/chats/c1"
+        back()
+        web.answered("c2", "Seen", NOW + 20, lastReadAt = NOW + 20)
+        finished("c2")
+        assertEquals(NOW, seen.at)
+        web.failing.clear()
+        away()
+        back()
+        assertEquals(listOf("c1"), shown.map { (it.ask as AlertAsk.Message).chat })
+        assertEquals(NOW + 20, seen.at)
+    }
+
+    @Test
+    fun a_failed_catch_up_is_tried_once_more() = test {
+        back()
+        away()
+        web.answered("c1", "Done", NOW + 10)
+        web.listFails = true
+        back()
+        pass(5_000)
+        pass(60_000)
+        assertEquals(2, lists)
+        web.listFails = false
+        away()
+        back()
+        web.listFails = true
+        away()
+        back()
+        web.listFails = false
+        pass(5_000)
+        assertEquals(5, lists)
+    }
+
+    @Test
+    fun a_failed_answer_reading_is_caught_up() = test {
+        back()
+        web.answered("c1", "Done", NOW + 10)
+        web.failing += "/api/v1/chats/c1"
+        finished()
+        web.failing.clear()
+        pass(5_000)
+        pass()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun a_chat_still_settling_is_not_passed() = test {
+        back()
+        web.answered("c1", "Done", NOW + 10)
+        web.answered("c2", "Done", NOW + 20)
+        signal("c2", Change.FINISHED)
+        pass(5_000)
+        signal("c1", Change.FINISHED)
+        pass(5_000)
+        assertEquals(NOW + 9, seen.at)
+        pass(5_000)
+        assertEquals(NOW + 10, seen.at)
+    }
+
+    @Test
+    fun an_answer_read_while_it_is_fetched_does_not_alert() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        signal("c1", Change.FINISHED)
+        holding = true
+        pass(10_000)
+        signal("c1", Change.READ)
+        test.runCurrent()
+        release()
+        pass()
+        assertEquals(1, gets("c1"))
+        assertEquals(emptyList(), shown)
     }
 }
