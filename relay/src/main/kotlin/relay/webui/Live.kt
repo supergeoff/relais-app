@@ -35,7 +35,7 @@ import relay.account.forCredentials
 import relay.account.string
 
 /** What happened to a conversation. */
-enum class Change { BLOCKED, FINISHED, FAILED, OUTPUT }
+enum class Change { BLOCKED, FINISHED, FAILED, OUTPUT, READ }
 
 sealed interface LiveEvent {
     /** The account is joined: what happened before is to be read again. */
@@ -54,12 +54,36 @@ private val OPENING = 45.seconds
 
 private val REJOIN = 60.seconds
 
+/** A WebSocket and when it was last heard, in [Live]'s ticks. */
+private class Link(val socket: WebSocket, private val frames: Channel<String>) {
+    @Volatile
+    var silence = OPENING
+
+    fun drop() {
+        socket.cancel()
+        frames.close()
+    }
+}
+
 /**
  * The part of socket.io that the server's signals need, over one WebSocket. It never sends `heartbeat`,
- * which would mark the account as active.
+ * which would mark the account as active. [ticks] is a monotonic time in milliseconds, which goes on while
+ * the device sleeps: the delays of the coroutines do not.
  */
-class Live(private val session: Session, http: OkHttpClient) {
+class Live(private val session: Session, http: OkHttpClient, private val ticks: () -> Long) {
     private val http = http.forCredentials().newBuilder().callTimeout(java.time.Duration.ZERO).build()
+
+    @Volatile
+    private var link: Link? = null
+
+    @Volatile
+    private var heardAt = 0L
+
+    /** Closes a connection that was silent too long, for a device that wakes up. From any thread. */
+    fun check() {
+        val link = link ?: return
+        if (ticks() - heardAt >= link.silence.inWholeMilliseconds) link.drop()
+    }
 
     /** Cold. Reconnects until it is cancelled ; throws SessionExpired. */
     fun events(): Flow<LiveEvent> = flow {
@@ -83,20 +107,36 @@ class Live(private val session: Session, http: OkHttpClient) {
     private suspend fun connection(held: () -> Unit, deliver: suspend (LiveEvent) -> Unit): Unit = coroutineScope {
         val frames = Channel<String>(Channel.UNLIMITED)
         val request = Request.Builder().url("${session.server()}/ws/socket.io/?EIO=4&transport=websocket").build()
+        heardAt = ticks()
         val socket = http.newWebSocket(request, listener(frames))
+        val current = Link(socket, frames)
+        link = current
         var joiner: Job? = null
-        var silence = OPENING
+        // The joins are sent apart: a renewal of the token does not delay the pings.
+        val due = Channel<Unit>(Channel.CONFLATED)
+        var askedAt = 0L
+        fun join() {
+            askedAt = ticks()
+            due.trySend(Unit)
+        }
         var joined = false
         try {
             while (true) {
-                val frame = withTimeoutOrNull(silence) { frames.receiveCatching().getOrNull() } ?: break
+                val frame = withTimeoutOrNull(current.silence) { frames.receiveCatching().getOrNull() } ?: break
                 when {
-                    frame == "2" -> socket.send("3")
+                    // The server's pings wake a sleeping device: the session is renewed on them.
+                    frame == "2" -> {
+                        socket.send("3")
+                        if (joiner != null && ticks() - askedAt >= REJOIN.inWholeMilliseconds) join()
+                    }
                     frame.startsWith("0") -> {
-                        silence = silenceAllowed(frame) ?: break
+                        current.silence = silenceAllowed(frame) ?: break
                         socket.send("40" + buildJsonObject { put("token", token()) })
                     }
-                    frame.startsWith("40") -> if (joiner == null) joiner = launch { keepJoined(socket) }
+                    frame.startsWith("40") -> if (joiner == null) {
+                        joiner = launch { sendJoins(socket, due) }
+                        join()
+                    }
                     frame.startsWith("41") || frame.startsWith("44") -> break
                     frame.startsWith("43") -> when (accepted(frame)) {
                         false -> break
@@ -113,6 +153,7 @@ class Live(private val session: Session, http: OkHttpClient) {
                 }
             }
         } finally {
+            link = null
             joiner?.cancel()
             socket.cancel()
         }
@@ -121,21 +162,21 @@ class Live(private val session: Session, http: OkHttpClient) {
     private suspend fun token() = session.token(2.minutes)
 
     /** The server forgets a connection that does not join again. */
-    private suspend fun keepJoined(socket: WebSocket): Nothing {
+    private suspend fun sendJoins(socket: WebSocket, due: Channel<Unit>) {
         var id = 0
-        while (true) {
+        for (unused in due) {
             val message = buildJsonArray {
                 add("user-join")
                 val token = token()
                 addJsonObject { putJsonObject("auth") { put("token", token) } }
             }
             socket.send("42${id++}$message")
-            delay(REJOIN)
         }
     }
 
     private fun listener(frames: Channel<String>) = object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
+            heardAt = ticks()
             frames.trySend(text)
         }
 
@@ -192,7 +233,7 @@ private fun changed(frame: String): LiveEvent.Changed? {
             else -> null
         }
         // The server says the same when a page only opens the chat.
-        "chat:list" -> Change.FINISHED.takeUnless { inner != null && "last_read_at" in inner }
+        "chat:list" -> if (inner != null && "last_read_at" in inner) Change.READ else Change.FINISHED
         "chat:message:error" -> Change.FAILED
         else -> null
     } ?: return null

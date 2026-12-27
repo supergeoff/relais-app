@@ -134,7 +134,7 @@ class AlertsTest {
     private fun answer(action: String) = runBlocking { reply(web, action, { lines.add(it) }) }
 
     private fun listening(action: String? = null, block: suspend Listening.() -> Unit) = runBlocking {
-        val job = launch(Dispatchers.IO) { alerts(Live(session, http), web, clock, { lines.add(it) }, action) }
+        val job = launch(Dispatchers.IO) { alerts(Live(session, http) { System.nanoTime() / 1_000_000 }, web, clock, { lines.add(it) }, action) }
         try {
             withTimeout(20_000) { Listening().block() }
         } finally {
@@ -444,7 +444,7 @@ class AlertsTest {
     fun anExpiredSessionEndsTheListening() {
         FileStore(directory).save(Stored(server.url("/").toString().trimEnd('/'), "s", "secret-token", 1, "secret-refresh"))
         assertFailsWith<SessionExpired> {
-            runBlocking { withTimeout(10_000) { alerts(Live(session, http), web, clock, { lines.add(it) }) } }
+            runBlocking { withTimeout(10_000) { alerts(Live(session, http) { System.nanoTime() / 1_000_000 }, web, clock, { lines.add(it) }) } }
         }
     }
 

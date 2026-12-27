@@ -146,6 +146,8 @@ internal suspend fun alerts(live: Live, web: WebUi, clock: Clock, out: (String) 
                     Change.OUTPUT -> "sortie"
                     Change.FINISHED -> "terminé"
                     Change.FAILED -> "erreur"
+                    // A chat that was only read says nothing new.
+                    Change.READ -> return@collect
                 }
                 say("$kind ${short(event.chatId)}")
                 // A read after the end would mark the account as active.
@@ -153,6 +155,7 @@ internal suspend fun alerts(live: Live, web: WebUi, clock: Clock, out: (String) 
                     Change.BLOCKED -> read(event.chatId, unreadable)
                     Change.OUTPUT -> if (event.chatId in waiting) read(event.chatId, "plus rien en attente")
                     Change.FINISHED, Change.FAILED -> waiting.remove(event.chatId)
+                    Change.READ -> {}
                 }
             }
         }

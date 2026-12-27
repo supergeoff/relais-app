@@ -213,7 +213,14 @@ class WebUiTest {
     fun recentChatsIncludeThePinnedAndTheFiledOnes() = test { web ->
         val path = "GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true"
         on(path, """[{"id":"c1","title":"One","updated_at":5,"created_at":1},{"id":"c2","title":"Two","updated_at":4}]""")
-        assertEquals(listOf(ChatSummary("c1", "One", 5), ChatSummary("c2", "Two", 4)), web.recent())
+        assertEquals(listOf(ChatSummary("c1", "One", 5, 0), ChatSummary("c2", "Two", 4, 0)), web.recent())
+    }
+
+    @Test
+    fun recentTellsWhenAChatWasRead() = test { web ->
+        val path = "GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true"
+        on(path, """[{"id":"c1","title":"One","updated_at":5,"last_read_at":3},{"id":"c2","title":"Two","updated_at":4,"last_read_at":null}]""")
+        assertEquals(listOf(3L, 0L), web.recent().map { it.lastReadAt })
     }
 
     private fun message(id: String, parent: String?, role: String, content: String, children: String = "[]", more: String = "") =

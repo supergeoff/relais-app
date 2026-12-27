@@ -78,13 +78,18 @@ private class Rig(val server: MockWebServer) {
     val store = MemoryStore()
     val events = mutableListOf<LiveEvent>()
     var failure: Throwable? = null
+
+    /** The phone's own time: it goes on while the delays of the coroutines are stopped. */
+    @Volatile
+    var now = 0L
+    lateinit var live: Live
     private val time = TestCoroutineScheduler()
     val scope = CoroutineScope(StandardTestDispatcher(time) + Job())
 
     /** [collector] runs after the event is noted. */
     fun listen(expiresAt: Long = 9_999_999, collector: suspend (LiveEvent) -> Unit = {}) {
         store.value = Stored(server.url("/").toString().trimEnd('/'), "s", "token-1", expiresAt, "refresh-1")
-        val live = Live(Session(store, OkHttpClient(), FakeClock()), OkHttpClient())
+        live = Live(Session(store, OkHttpClient(), FakeClock()), OkHttpClient()) { now }
         scope.launch {
             try {
                 live.events().collect {
@@ -134,9 +139,8 @@ private class Rig(val server: MockWebServer) {
     /** The link lasts until the second join is acknowledged. */
     fun holds(side: ServerSide) {
         settle(side)
-        advance(30_000)
+        now += 60_000
         settle(side)
-        advance(30_000)
         assertEquals("""421["user-join",{"auth":{"token":"token-1"}}]""", side.received())
         side.send("431$ACCOUNT")
         settle(side)
@@ -178,22 +182,63 @@ class LiveTest {
     }
 
     @Test
-    fun keeps_the_session_without_heartbeat() {
+    fun a_ping_renews_the_session() {
         val side = ServerSide()
         live(side.response()) {
             listen()
             join(side)
-            advance(30_000)
+            // No timer of its own, which a sleeping phone would stop.
+            repeat(2) {
+                advance(30_000)
+                settle(side)
+            }
+            now = 59_999
             settle(side)
             store.value = store.value!!.copy(accessToken = "token-2")
-            advance(29_999)
+            // Had the last ping asked for a join, it would be read here instead of the answer.
             settle(side)
-            advance(1)
+            now = 60_000
+            settle(side)
             val frame = side.received()
             assertEquals("""421["user-join",{"auth":{"token":"token-2"}}]""", frame)
             assertFalse("heartbeat" in frame)
             settle(side)
             assertEquals(0, lost())
+        }
+    }
+
+    @Test
+    fun check_leaves_a_dead_link() {
+        val first = ServerSide()
+        val second = ServerSide()
+        live(first.response(), second.response()) {
+            listen()
+            live.check()
+            join(first)
+            settle(first)
+            now += 30_000
+            live.check()
+            settle(first)
+            assertEquals(0, lost())
+            now += 46_000
+            live.check()
+            await("lost") { lost() == 1 }
+            live.check()
+            advance(1_000)
+            join(second)
+            assertEquals(1, lost())
+        }
+    }
+
+    @Test
+    fun a_read_chat_is_told() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            side.send("""42["events",{"data":{"type":"chat:list","data":{"chat_id":"c","last_read_at":1700000000}}}]""")
+            settle(side)
+            assertEquals(listOf(LiveEvent.Joined, LiveEvent.Changed("c", null, Change.READ)), events)
         }
     }
 
@@ -222,8 +267,6 @@ class LiveTest {
             side.send(event("chat:completion", """{"output":[]}"""))
             side.send("""42["events",{"data":{"type":"chat:list","data":{"chat_id":"other"}}}]""")
             side.send(event("chat:list", "{}"))
-            // Opened in the page: a read, not an end.
-            side.send(event("chat:list", """{"chat_id":"c","last_read_at":1700000000}"""))
             side.send(event("chat:message:error", "{}"))
             side.send("427" + event("chat:message:error", "{}").removePrefix("42"))
             side.send(event("chat:active", """{"active":true}"""))

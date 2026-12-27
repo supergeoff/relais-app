@@ -164,7 +164,7 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                         if (name == "repondre") {
                             reply(web, args[1], out)
                         } else {
-                            alerts(Live(session, http), web, clock, out, args.getOrNull(2))
+                            alerts(Live(session, http) { System.nanoTime() / 1_000_000 }, web, clock, out, args.getOrNull(2))
                         }
                     }
                     "modeles", "essai" -> {

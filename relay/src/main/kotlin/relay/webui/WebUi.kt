@@ -48,7 +48,8 @@ class Models(
     val discarded: List<Pair<String, String>>,
 )
 
-data class ChatSummary(val id: String, val title: String, val updatedAt: Long) {
+/** [lastReadAt] is 0 for a chat never read. */
+data class ChatSummary(val id: String, val title: String, val updatedAt: Long, val lastReadAt: Long) {
     override fun toString() = "ChatSummary(updatedAt=$updatedAt)"
 }
 
@@ -217,7 +218,8 @@ class WebUi(
     /** The last chats, with the pinned ones and those in a folder. */
     suspend fun recent(limit: Int = 10): List<ChatSummary> =
         exchange("/api/v1/chats/?page=1&limit=$limit&include_pinned=true&include_folders=true").objects().mapNotNull {
-            ChatSummary(it.string("id") ?: return@mapNotNull null, it.string("title").orEmpty(), it.long("updated_at") ?: 0)
+            val id = it.string("id") ?: return@mapNotNull null
+            ChatSummary(id, it.string("title").orEmpty(), it.long("updated_at") ?: 0, it.long("last_read_at") ?: 0)
         }
 
     /** The chat as the server returns it, for [branch] and [answerState]. */
