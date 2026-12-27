@@ -2,6 +2,7 @@ package relay.webui
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import relay.account.string
 
@@ -37,31 +38,51 @@ sealed interface Answer {
 // A queued or an approved call waits for nobody.
 private val ASKING = setOf("pending", "requires_approval")
 
-/** The request that waits in the chat, or null. */
+/**
+ * The request that waits in the chat, or null. The current branch is searched first, newest first,
+ * then the other messages, last first.
+ */
 fun pendingRequest(chatId: String, chat: JsonObject): WaitingRequest? {
-    for ((messageId, value) in chatMessages(chat)) {
-        val message = value as? JsonObject ?: continue
+    val messages = chatMessages(chat)
+    val current = branch(chat).asReversed().mapNotNull { it.string("id") }
+    val owner = chat.string("user_id")
+    for (messageId in (current + messages.keys.reversed()).distinct()) {
+        val message = messages[messageId] as? JsonObject ?: continue
         if (message.string("role") != "assistant" || message["done"].flag() == true) continue
-        val output = message["output"].objects()
-        val results = output.filter { it.string("type") == "function_call_output" }.mapNotNull { it.string("call_id") }.toSet()
-        for (call in output) {
-            if (call.string("type") != "function_call" || call.string("status") !in ASKING) continue
-            if (call["approved"].flag() == true) continue
-            val callId = call.string("call_id") ?: call.string("id") ?: continue
-            if (callId in results) continue
-            return ask(call)?.let { WaitingRequest(chatId, messageId, callId, it) }
-        }
+        // In a shared chat, the server refuses an answer to another user's message.
+        val author = message.string("user_id")
+        if (author != null && owner != null && author != owner) continue
+        waitingIn(chatId, messageId, message)?.let { return it }
+    }
+    return null
+}
+
+private fun waitingIn(chatId: String, messageId: String, message: JsonObject): WaitingRequest? {
+    val output = message["output"].objects()
+    val results = output.filter { it.string("type") == "function_call_output" }.mapNotNull { it.string("call_id") }.toSet()
+    for (call in output) {
+        if (call.string("type") != "function_call" || call.string("status") !in ASKING) continue
+        if (call["approved"].flag() == true) continue
+        val callId = call.string("call_id")?.takeIf { it.isNotEmpty() } ?: call.string("id") ?: continue
+        if (callId in results) continue
+        // An unreadable question cannot be answered here: the search goes on.
+        return WaitingRequest(chatId, messageId, callId, ask(call) ?: continue)
     }
     return null
 }
 
 private fun ask(call: JsonObject): Ask? {
-    val name = call.string("name").orEmpty()
-    // As the server, which reads no arguments as none.
-    val raw = call.string("arguments")?.takeIf { it.isNotBlank() } ?: "{}"
-    val arguments = runCatching { Json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+    val name = call.string("name")?.takeIf { it.isNotEmpty() } ?: "?"
+    val sent = call["arguments"]?.takeUnless { it is JsonNull || it.text()?.isBlank() == true }
+    val text = sent.text()
+    // No arguments only when there are none: what cannot be read is shown as it is.
+    val arguments = when {
+        sent == null -> JsonObject(emptyMap())
+        text != null -> runCatching { Json.parseToJsonElement(text) }.getOrNull() as? JsonObject
+        else -> sent as? JsonObject
+    }
     if (name == "ask_user") return questions(arguments ?: return null)
-    val values = arguments?.map { (key, value) -> key to shown(value) } ?: listOf("arguments" to raw)
+    val values = arguments?.map { (key, value) -> key to shown(value) } ?: listOf("arguments" to (text ?: sent.toString()))
     return Ask.Permission(name, values)
 }
 
