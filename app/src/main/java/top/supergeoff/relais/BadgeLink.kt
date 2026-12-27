@@ -85,6 +85,8 @@ class BadgeSession(
     private val writeVoice: (ByteArray) -> Unit = {},
     private val output: BadgeOutput = BadgeOutput(),
     private val log: (String) -> Unit = {},
+    /** Keeps the processor for this long from now, which replaces what was left. */
+    private val stay: (Long) -> Unit = {},
 ) : Badge, VoiceSink {
     val test: StateFlow<LinkTest> = result
 
@@ -101,6 +103,11 @@ class BadgeSession(
     private val pending = ArrayDeque<ByteArray>()
     private var writing = false
     private var toldBeep = false
+
+    /** The badge said that it rests: what passes then holds the processor shortly. */
+    private var resting = false
+
+    private fun stayAwake() = stay(if (resting) REST_MS else AWAKE_MS)
 
     /** Whether the badge has the characteristic of the voice. */
     private var hasSpeaker = false
@@ -134,9 +141,14 @@ class BadgeSession(
 
     @Synchronized
     fun message(fragment: ByteArray) {
+        stayAwake()
         val message = reassembly.add(fragment)?.let(::decode) ?: return
         if (message is ToPhone.Hello) return hello(message)
         val of = link ?: return
+        if (message is ToPhone.Awake) {
+            resting = !message.on
+            stayAwake()
+        }
         when (message) {
             is ToPhone.Battery -> settings.battery = message.percent
             ToPhone.ForgetPhone -> {
@@ -152,6 +164,7 @@ class BadgeSession(
 
     @Synchronized
     fun voice(frame: ByteArray) {
+        stayAwake()
         val of = link ?: return
         val parsed = VoiceFrame.parse(frame) ?: return
         engine.audio(of, parsed.turn, decoder.decode(parsed))
@@ -231,6 +244,7 @@ class BadgeSession(
         link?.let(engine::leave)
         link = null
         peer = null
+        resting = false
         pending.clear()
         writing = false
         testWrites = 0
@@ -285,6 +299,7 @@ class BadgeSession(
     }
 
     private fun hello(message: ToPhone.Hello) {
+        resting = false
         enqueue(FromPhone.Hello(Wire.VERSION))
         settings.badgeVersion = message.version.takeIf { it != Wire.VERSION }
         if (message.version != Wire.VERSION) {
@@ -326,12 +341,14 @@ class BadgeSession(
         val message = pending.firstOrNull()
         if (message != null && (passing == 0 || voices.isEmpty())) {
             writing = true
+            stayAwake()
             return write(message)
         }
         val frame = voices.removeFirstOrNull() ?: return
         if (passing > 0) passing--
         speaking = frame
         if (frame.size > STOP_BYTES) sent++
+        stayAwake()
         writeVoice(frame)
     }
 }
@@ -346,8 +363,10 @@ private val AUTH_STATUSES = setOf(0x05, 0x06, 0x0f, 0x3d, 0x89)
 
 private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-/** Only a safety net: the lock is held while the badge is linked, and renewed by what it says. */
+/** Only a safety net: the lock is held while the badge is awake, and renewed by what passes. */
 private const val AWAKE_MS = 10 * 60_000L
+/** What is held after a message of a badge that rests, or one written to it. */
+private const val REST_MS = 10_000L
 
 fun bluetoothAllowed(context: Context) =
     context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
@@ -383,6 +402,9 @@ class BadgeLink(
 ) {
     private val settings = context.settings
     private val adapter: BluetoothAdapter? get() = context.getSystemService(BluetoothManager::class.java).adapter
+    private val power = context.getSystemService(PowerManager::class.java)
+    private val sessionLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relais:session")
+        .apply { setReferenceCounted(false) }
     private val session = BadgeSession(
         engine, settings, ::write, System::currentTimeMillis,
         changed = status,
@@ -391,6 +413,7 @@ class BadgeLink(
         writeVoice = ::writeVoice,
         output = context.badgeOutput,
         log = { Log.d("RELAIS", it) },
+        stay = { sessionLock.acquire(it) },
     )
     private val queue = GattQueue(handler) { code ->
         when {
@@ -399,9 +422,6 @@ class BadgeLink(
             else -> restartLater()
         }
     }
-    private val power = context.getSystemService(PowerManager::class.java)
-    private val sessionLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relais:session")
-        .apply { setReferenceCounted(false) }
     private val retryLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "relais:retry")
         .apply { setReferenceCounted(false) }
 
@@ -735,7 +755,6 @@ class BadgeLink(
 
     private fun received(g: BluetoothGatt, from: UUID, value: ByteArray) {
         if (g !== gatt) return
-        sessionLock.acquire(AWAKE_MS)
         when (from) {
             Wire.VOICE -> session.voice(value)
             Wire.TO_PHONE -> session.message(value)
@@ -820,7 +839,6 @@ class BadgeLink(
             if (g !== gatt) return@post
             val c = g.getService(Wire.SERVICE)?.getCharacteristic(Wire.SPEAKER)
                 ?: return@post session.voiceWritten(false)
-            sessionLock.acquire(AWAKE_MS)
             val refused = { handler.postDelayed({ if (g === gatt) session.voiceWritten(false) }, REFUSED_MS); Unit }
             queue.add({
                 val type = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
@@ -842,7 +860,6 @@ class BadgeLink(
         handler.post {
             if (g !== gatt) return@post
             val c = g.getService(Wire.SERVICE)?.getCharacteristic(Wire.TO_BADGE) ?: return@post restartLater()
-            sessionLock.acquire(AWAKE_MS)
             queue.add({
                 val type = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 if (Build.VERSION.SDK_INT >= 33) {

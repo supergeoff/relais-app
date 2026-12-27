@@ -1,6 +1,7 @@
 package top.supergeoff.relais
 
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
 import android.os.Handler
@@ -28,8 +29,11 @@ class App : Application() {
     /** First used from the main thread, as [Sound] wants. */
     val sound by lazy { Sound(this, settings, badgeOutput) }
 
+    /** What wakes the phone for the signals of the server. */
+    val watch: Watch by lazy { Watch(this) }
+
     /** First used from the main thread, as [Sound] wants. */
-    val engine by lazy {
+    val engine: Engine by lazy {
         val main = Handler(Looper.getMainLooper())
         val sound = sound
         val failed = CoroutineExceptionHandler { _, failure ->
@@ -49,6 +53,11 @@ class App : Application() {
             onCue = sound::chime,
             ticks = SystemClock::elapsedRealtime,
             phoneName = Build.MODEL,
+            audible = {
+                getSystemService(NotificationManager::class.java).currentInterruptionFilter ==
+                    NotificationManager.INTERRUPTION_FILTER_ALL
+            },
+            onLive = watch::event,
         ).also { follow(it, main) }
     }
 
@@ -79,9 +88,11 @@ class App : Application() {
             engine.events.collect {
                 when (it) {
                     is Notice.Approve -> notices.approve(it.url)
+                    is Notice.Approved -> notices.approved(it.url)
                 }
             }
         }
+        watch.follow(engine, watching)
         // The state of the account, unlike an event, is still there after a restart of the app.
         watching.launch {
             engine.account.collect {

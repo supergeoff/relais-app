@@ -25,8 +25,12 @@ import mockwebserver3.RecordedRequest
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -43,6 +47,7 @@ import relay.link.Failure
 import relay.link.FromPhone
 import relay.link.ToPhone
 import relay.webui.FakeWebUi
+import relay.webui.LiveEvent
 
 private const val SESSION = "0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90"
 private const val PATIENCE = 15_000L
@@ -98,6 +103,8 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
     val models = CopyOnWriteArrayList<String>()
     val sockets = CopyOnWriteArrayList<FakeSocket>()
     val redirects = CopyOnWriteArrayList<String>()
+    /** The connections of [relay.webui.Live]. */
+    val lives = CopyOnWriteArrayList<LiveSide>()
     @Volatile var states = CopyOnWriteArrayList<String>()
     @Volatile var refreshStatus = 200
     @Volatile var version = "0.14.3"
@@ -132,6 +139,7 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
             path == "/api/version" -> reply("""{"version":"$version"}""")
             path == "/api/models" -> reply("""{"data":[{"id":"m"},{"id":"n"}]}""")
             path == "/api/v1/audio/realtime" -> socket().response()
+            path == "/ws/socket.io/" -> LiveSide().also { lives += it }.response()
             path == "/api/v1/chats/new" -> {
                 // The fake answers "m" for the model of any chat: the one a new chat is made with is kept here.
                 models += Regex(""""models":\["([^"]*)"]""").find(request.body!!.utf8())!!.groupValues[1]
@@ -158,6 +166,43 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
             }
         }
     }.also { sockets += it }
+}
+
+/** The signals of the server: it accepts every join. */
+internal class LiveSide : WebSocketListener() {
+    @Volatile var socket: WebSocket? = null
+    @Volatile var ended = false
+    @Volatile var joined = false
+
+    fun response() = MockResponse.Builder().webSocketUpgrade(this).build()
+
+    fun blocked(chat: String) {
+        socket!!.send(
+            """42["events",{"chat_id":"$chat","data":{"type":"chat:active","data":{"pending_approval":true}}}]""",
+        )
+    }
+
+    override fun onOpen(webSocket: WebSocket, response: Response) {
+        socket = webSocket
+        webSocket.send("""0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}""")
+    }
+
+    override fun onMessage(webSocket: WebSocket, text: String) {
+        if (text.startsWith("40")) webSocket.send("""40{"sid":"s"}""")
+        if (text.startsWith("42")) {
+            webSocket.send("43" + text.drop(2).takeWhile(Char::isDigit) + """[{"id":"u"}]""")
+            joined = true
+        }
+    }
+
+    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        webSocket.close(1000, null)
+        ended = true
+    }
+
+    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        ended = true
+    }
 }
 
 class EngineTest {
@@ -199,12 +244,125 @@ class EngineTest {
                 ended.incrementAndGet()
             },
             onCue = { cues += it },
+            audible = { audible },
+            onLive = { heard += it },
         )
         scope.launch(start = CoroutineStart.UNDISPATCHED) { engine.events.collect { notices += it } }
         return engine
     }
 
     private var discreet = false
+    private var audible = true
+    private val heard = CopyOnWriteArrayList<LiveEvent>()
+
+    private suspend fun live(connection: Int): LiveSide {
+        until { fake.lives.size > connection && fake.lives[connection].joined }
+        return fake.lives[connection]
+    }
+
+    private fun pending(chat: String) =
+        web.block(chat, """{"type":"function_call","call_id":"t","name":"x","arguments":"{}","status":"pending"}""")
+
+    @Test
+    fun live_runs_only_with_an_account_and_a_badge() = runBlocking<Unit> {
+        val nobody = engine()
+        nobody.watch(true)
+        delay(300)
+        assertTrue(fake.lives.isEmpty())
+        signedIn()
+        val engine = engine()
+        delay(300)
+        assertTrue(fake.lives.isEmpty())
+        engine.watch(true)
+        val side = live(0)
+        until { LiveEvent.Joined in heard }
+        assertTrue(engine.live.value)
+        engine.watch(false)
+        until { side.ended }
+        assertFalse(engine.live.value)
+        delay(200)
+        assertEquals(1, fake.lives.size)
+    }
+
+    @Test
+    fun another_account_stops_the_old_connection() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.watch(true)
+        val first = live(0)
+        engine.signInNow()
+        until { first.ended }
+        val second = live(1)
+        engine.signOut()
+        until { second.ended }
+        delay(200)
+        assertEquals(2, fake.lives.size)
+        assertFalse(engine.live.value)
+    }
+
+    @Test
+    fun the_network_back_starts_again() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.networkBack()
+        engine.watch(true)
+        val first = live(0)
+        engine.networkBack()
+        until { first.ended }
+        live(1)
+        delay(200)
+        assertEquals(2, fake.lives.size)
+        assertTrue(engine.live.value)
+    }
+
+    @Test
+    fun an_unreached_request_notifies_then_goes() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.watch(true)
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        val side = live(0)
+        pending("waits")
+        side.blocked("waits")
+        val alert = badge.next<FromPhone.Alert>()
+        assertTrue(notices.isEmpty())
+        withTimeout(45_000) { while (notices.isEmpty()) delay(50) }
+        assertEquals(listOf<Notice>(Notice.Approve("$address/c/waits")), notices.toList())
+        engine.receive(link, ToPhone.AlertReceived(alert.id))
+        until { notices.size == 2 }
+        assertEquals(Notice.Approved("$address/c/waits"), notices[1])
+    }
+
+    @Test
+    fun no_alert_sound_when_not_disturbed() = runBlocking<Unit> {
+        signedIn()
+        audible = false
+        val engine = engine()
+        engine.watch(true)
+        val badge = Recorder()
+        engine.take(badge, "s1")
+        val side = live(0)
+        pending("waits")
+        side.blocked("waits")
+        assertFalse(badge.next<FromPhone.Alert>().sound)
+        delay(200)
+        assertFalse(Cue.ALERT in cues)
+    }
+
+    @Test
+    fun the_last_look_is_kept() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.take(Recorder(), "s1")
+        until { settings.alertsSeen != null }
+        val first = settings.alertsSeen
+        engine().take(Recorder(), "s2")
+        delay(300)
+        assertEquals(first, settings.alertsSeen)
+        engine.signOut()
+        until { settings.alertsSeen == null }
+    }
 
     private fun signedIn(expiresAt: Long = 4_102_444_800) {
         store.value = Stored(address, "old-session", "access", expiresAt, "refresh")

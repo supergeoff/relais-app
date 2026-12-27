@@ -90,13 +90,18 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
         }
     }
 
-    /** Cold. Reconnects until it is cancelled ; throws SessionExpired. */
-    fun events(): Flow<LiveEvent> = flow {
+    /**
+     * Cold. Reconnects until it is cancelled ; throws SessionExpired.
+     *
+     * [heard] is told each change and each loss on the thread that reads the socket, before the event goes on,
+     * so that a device can be kept awake for it. It may be told the same loss twice.
+     */
+    fun events(heard: (LiveEvent) -> Unit = {}): Flow<LiveEvent> = flow {
         var attempt = 0
         while (true) {
             try {
                 // A server that cuts right after each join is waited for longer each time.
-                connection(held = { attempt = 0 }) { emit(it) }
+                connection(heard, held = { attempt = 0 }) { emit(it) }
             } catch (_: ServerError) {
                 // A renewal that fails now may pass later.
             } catch (_: ServerUnreachable) {
@@ -105,6 +110,7 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
             val next = Retry(ticks() + wait.inWholeMilliseconds)
             retry.set(next)
             try {
+                heard(LiveEvent.Lost)
                 emit(LiveEvent.Lost)
                 withTimeoutOrNull(wait) { next.hurry.receive() }
             } finally {
@@ -116,11 +122,15 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
     }.buffer(Channel.UNLIMITED)
 
     /** One connection, until it is lost, silent or refused. */
-    private suspend fun connection(held: () -> Unit, deliver: suspend (LiveEvent) -> Unit): Unit = coroutineScope {
+    private suspend fun connection(
+        heard: (LiveEvent) -> Unit,
+        held: () -> Unit,
+        deliver: suspend (LiveEvent) -> Unit,
+    ): Unit = coroutineScope {
         val frames = Channel<String>(Channel.UNLIMITED)
         val request = Request.Builder().url("${session.server()}/ws/socket.io/?EIO=4&transport=websocket").build()
         val current = Link(frames, ticks())
-        val socket = http.newWebSocket(request, listener(current))
+        val socket = http.newWebSocket(request, listener(current, heard))
         link.set(current)
         var joiner: Job? = null
         // The joins are sent apart: a renewal of the token does not delay the pings.
@@ -153,6 +163,7 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
                         false -> break
                         true -> if (!joined) {
                             joined = true
+                            heard(LiveEvent.Joined)
                             deliver(LiveEvent.Joined)
                         } else {
                             // The link lasted until the next join.
@@ -185,18 +196,25 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
         }
     }
 
-    private fun listener(link: Link) = object : WebSocketListener() {
+    private fun listener(link: Link, heard: (LiveEvent) -> Unit) = object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
             link.heardAt = ticks()
+            if (current() && text.startsWith("42")) changed(text)?.let(heard)
             link.frames.trySend(text)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(1000, null)
-            link.frames.close()
+            lost()
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost()
+
+        /** A socket that was given up says nothing more. */
+        private fun current() = this@Live.link.get() === link
+
+        private fun lost() {
+            if (current()) heard(LiveEvent.Lost)
             link.frames.close()
         }
     }

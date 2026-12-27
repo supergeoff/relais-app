@@ -5,6 +5,9 @@ import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +27,7 @@ import okhttp3.OkHttpClient
 import relay.Cue
 import relay.Host
 import relay.Phone
+import relay.Seen
 import relay.account.ServerError
 import relay.account.ServerUnreachable
 import relay.account.Session
@@ -38,6 +42,8 @@ import relay.call.Speaker
 import relay.host
 import relay.link.FromPhone
 import relay.link.ToPhone
+import relay.webui.Live
+import relay.webui.LiveEvent
 import relay.webui.WebUi
 import relay.Link as PhoneLink
 
@@ -69,6 +75,9 @@ sealed interface Account {
 /** What the user is to be told, even with the app closed. */
 sealed interface Notice {
     data class Approve(val url: String) : Notice
+
+    /** The notice of [url] is not needed any more. */
+    data class Approved(val url: String) : Notice
 }
 
 /** The account has no model that a call can use. */
@@ -80,7 +89,8 @@ private class NoModel : Exception("no model")
  * one thing at a time, as the phone and the call were tested.
  *
  * [attach] receives each new phone before it serves, and [callEnded] is told the end of each call: both are
- * called on the thread of the engine, as [onCue], which is that of [Phone].
+ * called on the thread of the engine, as [onCue], which is that of [Phone]. [onLive] is that of [Live],
+ * called from any thread. [audible] is false when the phone must not be disturbed.
  */
 class Engine(
     private val scope: CoroutineScope,
@@ -95,6 +105,8 @@ class Engine(
     /** Monotonic milliseconds, for the delays of the phone. */
     private val ticks: () -> Long = { System.nanoTime() / 1_000_000 },
     private val phoneName: String = "Téléphone",
+    private val audible: () -> Boolean = { true },
+    private val onLive: (LiveEvent) -> Unit = {},
 ) {
     /** Guards [generation], [attempt], [real] and the writes of [store], which also come from other threads. */
     private val lock = Any()
@@ -143,7 +155,11 @@ class Engine(
             { settings.idleSeconds.seconds },
             ticks,
             onCue = onCue,
-            onApproval = { chat -> post { approve(of, chat) } },
+            seen = seen(of),
+            audible = audible,
+            unreached = { chat, on -> post { notice(of, chat, on) } },
+            // While the signals are followed, the alerts tell what waits.
+            onApproval = { chat -> post { if (running == null) notice(of, chat, true) } },
             onCall = ::onCall,
         )
 
@@ -157,6 +173,20 @@ class Engine(
             post(callEnded)
             if (event.cause is SessionExpired) post { expired(of) }
         }
+    }
+
+    private fun seen(of: Int) = object : Seen {
+        override var at: Long?
+            get() = settings.alertsSeen
+            set(value) = synchronized(lock) {
+                if (of == generation && value != settings.alertsSeen) settings.alertsSeen = value
+            }
+    }
+
+    /** One following of the signals of the server. */
+    private class Running(val of: Current) {
+        lateinit var signals: Live
+        lateinit var job: Job
     }
 
     private class Served(val link: Link, val badge: Badge, val sessionId: String, val trial: Boolean) {
@@ -189,6 +219,25 @@ class Engine(
     private var signingIn: Job? = null
     private var served: Served? = null
     private lateinit var current: Current
+
+    /** Whether the user wants a badge to be told. */
+    private var watching = false
+    @Volatile private var running: Running? = null
+    /** The following that was stopped last: the next one waits for its end. */
+    private var stopped: Job? = null
+    private val followed = MutableStateFlow(false)
+    private val pendingDelays = MutableStateFlow(0)
+    private var delaysJob: Job? = null
+
+    /** Whether the signals of the server are followed. */
+    val live: StateFlow<Boolean> = followed
+
+    /** The delays running in the alerts, as [relay.Alerts.delays]. */
+    val delays: StateFlow<Int> = pendingDelays
+
+    /** Whether the account is joined on the server. */
+    @Volatile var joined = false
+        private set
 
     init {
         build()
@@ -242,7 +291,78 @@ class Engine(
             it.linked = false
             it.phone = next.host.phone.connected(it.sessionId, it.trial)
         }
+        delaysJob?.cancel()
+        pendingDelays.value = 0
+        delaysJob = next.scope.launch { next.host.alerts.delays.collect { pendingDelays.value = it } }
+        tune()
         old?.let(::close)
+    }
+
+    /** Follows the signals of the server while there is an account and a badge to tell. */
+    private fun tune() {
+        val wanted = watching && base is Account.In
+        if (running?.let { !wanted || it.of !== current } == true) stopFollowing()
+        if (wanted && running == null) follow()
+        followed.value = running != null
+    }
+
+    private fun stopFollowing() {
+        val old = running ?: return
+        running = null
+        joined = false
+        old.job.cancel()
+        stopped = old.job
+    }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun follow() {
+        val of = current
+        val run = Running(of)
+        val before = stopped
+        run.signals = Live(of.session, http, ticks)
+        running = run
+        // Atomic: cancelled before it began, it still waits, so that the next one waits for both.
+        run.job = of.scope.launch(Dispatchers.IO, CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) { before?.join() }
+            ensureActive()
+            try {
+                of.host.alerts.follow(run.signals.events { heard(run, it) })
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: SessionExpired) {
+                post { expired(of.of) }
+            } catch (_: Exception) {
+                // Started again by [checkLive].
+            }
+        }
+    }
+
+    private fun heard(run: Running, event: LiveEvent) {
+        if (running !== run) return
+        joined = event != LiveEvent.Lost
+        onLive(event)
+    }
+
+    private fun restart() {
+        stopFollowing()
+        follow()
+    }
+
+    /** Whether a badge is wanted: the signals of the server are then followed for it. */
+    fun watch(on: Boolean) = post {
+        watching = on
+        tune()
+    }
+
+    /** The network came back, or changed: the connection is made again. */
+    fun networkBack() = post { if (running != null) restart() }
+
+    /** For a device that wakes up: see [Live.check]. */
+    fun checkLive() = post { check() }
+
+    private fun check() {
+        val run = running ?: return
+        if (run.job.isCompleted) restart() else run.signals.check()
     }
 
     private fun close(old: Current) {
@@ -288,11 +408,12 @@ class Engine(
     }
 
     /** The chats of an account that was left are not notified. */
-    private fun approve(of: Int, chat: String) {
+    private fun notice(of: Int, chat: String, on: Boolean) {
         val server = synchronized(lock) {
             if (of == generation) runCatching { store.load()?.server }.getOrNull() else null
         } ?: return
-        notices.tryEmit(Notice.Approve("$server/c/$chat"))
+        val url = "$server/c/$chat"
+        notices.tryEmit(if (on) Notice.Approve(url) else Notice.Approved(url))
     }
 
     /** Told once: afterwards the account is no longer [Account.In]. */
@@ -300,6 +421,7 @@ class Engine(
         if (of != synchronized(lock) { generation } || base !is Account.In) return
         base = Account.Expired
         publish()
+        tune()
     }
 
     /** Opens a sign-in: [account] is [Account.Waiting] until it is approved, cancelled or refused. */
@@ -354,7 +476,10 @@ class Engine(
         // The models of one server mean nothing on another.
         val before = previous?.server ?: settings.server
         val moved = before != null && before != new.server
-        if (moved) settings.model = null
+        if (moved) {
+            settings.model = null
+            settings.alertsSeen = null
+        }
         settings.server = new.server
         // The name of before stays until the server tells the new one, which is compared with it.
         if (moved || settings.account == null) settings.account = ""
@@ -421,6 +546,7 @@ class Engine(
         }
         settings.account = null
         settings.model = null
+        settings.alertsSeen = null
         base = Account.None
         publish()
         build()
@@ -460,6 +586,7 @@ class Engine(
         val taken = Served(link, badge, sessionId, trial)
         served = taken
         taken.phone = current.host.phone.connected(sessionId, trial)
+        if (!trial) check()
     }
 
     private fun serving(link: Link) = served?.takeIf { it.link === link }

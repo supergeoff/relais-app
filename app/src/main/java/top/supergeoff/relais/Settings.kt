@@ -59,6 +59,15 @@ class Settings(private val prefs: SharedPreferences) {
         get() = prefs.getString("calledVersion", null)
         set(v) = put("calledVersion", v)
 
+    /** When finished answers were last looked at, in seconds by the server's clock. */
+    var alertsSeen: Long?
+        get() = if (prefs.contains("alertsSeen")) prefs.getLong("alertsSeen", 0) else null
+        set(v) {
+            val edit = prefs.edit()
+            if (v == null) edit.remove("alertsSeen") else edit.putLong("alertsSeen", v)
+            edit.apply()
+        }
+
     /** Bluetooth address of the associated badge. */
     var badge: String?
         get() = prefs.getString("badge", null)

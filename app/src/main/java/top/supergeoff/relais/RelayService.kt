@@ -172,6 +172,8 @@ class RelayService : Service() {
 
     override fun onDestroy() {
         if (running === this) running = null
+        // Unless another instance has taken over.
+        if (running == null) engine.watch(false)
         handler.post {
             link.destroy()
             worker.quitSafely()
@@ -190,6 +192,7 @@ class RelayService : Service() {
 
     private fun evaluate() {
         if (running !== this) return
+        engine.watch(wantsLink(settings))
         if (wanted(this, link.associating)) {
             getSystemService(NotificationManager::class.java).notify(ID, notification())
         } else {

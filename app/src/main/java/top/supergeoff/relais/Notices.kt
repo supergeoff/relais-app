@@ -35,6 +35,8 @@ class Notices(private val context: Context) {
         manager.notify(chatOf(url), APPROVAL, notification("À valider dans Open WebUI", "Ouvrir la conversation", open))
     }
 
+    fun approved(url: String) = manager.cancel(chatOf(url), APPROVAL)
+
     fun account(account: Account) {
         // The notice stays while a new sign-in waits.
         if (account is Account.Waiting) return

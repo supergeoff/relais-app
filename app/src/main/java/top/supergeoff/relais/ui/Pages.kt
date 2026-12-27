@@ -416,6 +416,14 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
         }
         return listOf(
             ui.section(
+                "Alertes",
+                line(
+                    "Sur le badge",
+                    "Il annonce les questions, les demandes d'autorisation et les réponses d'Open WebUI, " +
+                        "même au repos.",
+                ),
+            ),
+            ui.section(
                 "Vérifié par RELAIS",
                 checked("Autorisation Bluetooth", shown.health.bluetooth, Fix.BLUETOOTH),
                 checked("Notifications", shown.health.notifications, Fix.NOTIFICATIONS),

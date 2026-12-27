@@ -77,6 +77,7 @@ private class ServerSide(private val open: String? = OPEN) : WebSocketListener()
 private class Rig(val server: MockWebServer) {
     val store = MemoryStore()
     val events = mutableListOf<LiveEvent>()
+    val heard = java.util.concurrent.CopyOnWriteArrayList<LiveEvent>()
     var failure: Throwable? = null
 
     /** The phone's own time: it goes on while the delays of the coroutines are stopped. */
@@ -92,7 +93,7 @@ private class Rig(val server: MockWebServer) {
         live = Live(Session(store, OkHttpClient(), FakeClock()), OkHttpClient()) { now }
         scope.launch {
             try {
-                live.events().collect {
+                live.events(heard::add).collect {
                     events.add(it)
                     collector(it)
                 }
@@ -165,6 +166,27 @@ class LiveTest {
                 rig.scope.cancel()
                 rig.advance(0)
             }
+        }
+    }
+
+    @Test
+    fun a_change_and_a_loss_are_heard_before_they_go_on() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            assertEquals(listOf<LiveEvent>(LiveEvent.Joined), heard.toList())
+            // The coroutines are stopped from here: only the thread that reads the socket runs.
+            side.send("""42["events",{"chat_id":"c","data":{"type":"chat:active","data":{"pending_approval":true}}}]""")
+            fun until(size: Int) {
+                val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                while (heard.size < size) check(System.nanoTime() < end) { "heard $heard" }
+            }
+            until(2)
+            assertEquals(listOf<LiveEvent>(LiveEvent.Joined), events)
+            side.socket!!.close(1000, null)
+            until(3)
+            assertEquals(LiveEvent.Lost, heard[2])
         }
     }
 

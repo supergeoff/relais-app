@@ -48,6 +48,16 @@ internal class MemoryPreferences : SharedPreferences {
 }
 
 class SettingsTest {
+    @Test
+    fun theDateOfTheLastLookIsKept() {
+        val preferences = MemoryPreferences()
+        assertNull(Settings(preferences).alertsSeen)
+        Settings(preferences).alertsSeen = 1_700_000_000
+        assertEquals(1_700_000_000L, Settings(preferences).alertsSeen)
+        Settings(preferences).alertsSeen = null
+        assertTrue(preferences.all.isEmpty())
+    }
+
     private val prefs = MemoryPreferences()
     private val settings = Settings(prefs)
 

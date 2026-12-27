@@ -45,6 +45,7 @@ class SessionTest {
     private val voices = CopyOnWriteArrayList<ByteArray>()
     private val output = BadgeOutput()
     private val logs = CopyOnWriteArrayList<String>()
+    private val stays = CopyOnWriteArrayList<Long>()
     private val received = Reassembly()
     private val messages = CopyOnWriteArrayList<String>()
     private lateinit var session: BadgeSession
@@ -62,6 +63,7 @@ class SessionTest {
             engine, settings, { written += it }, { now },
             changed = { states += it }, forgotten = { forgotten++ },
             writeVoice = { voices += it }, output = output, log = { logs += it },
+            stay = { stays += it },
         )
         session.mtu(247)
     }
@@ -97,6 +99,37 @@ class SessionTest {
 
     private fun frame(turn: Int, seq: Int) =
         byteArrayOf(turn.toByte(), 0, 0, 0, seq.toByte(), 0, 0, 0, 0) + ByteArray(Adpcm.BLOCK_BYTES) { 0x17 }
+
+    @Test
+    fun a_resting_badge_lets_the_phone_sleep() = runBlocking<Unit> {
+        hello()
+        until { told("messages") }
+        badge("""{"type":"awake","on":false}""")
+        assertEquals(10_000L, stays.last())
+        stays.clear()
+        badge("""{"type":"battery","percent":50}""")
+        session.send(FromPhone.AlertGone("a1"))
+        drain()
+        assertTrue(stays.size >= 2)
+        assertTrue(stays.all { it == 10_000L })
+        badge("""{"type":"awake","on":true}""")
+        assertEquals(600_000L, stays.last())
+        badge("""{"type":"awake","on":false}""")
+        session.closed()
+        stays.clear()
+        hello()
+        assertTrue(stays.all { it == 600_000L })
+    }
+
+    @Test
+    fun an_old_badge_keeps_the_lock() = runBlocking<Unit> {
+        hello()
+        until { told("messages") }
+        badge("""{"type":"battery","percent":50}""")
+        session.voice(frame(1, 0))
+        assertTrue(stays.isNotEmpty())
+        assertTrue(stays.all { it == 600_000L })
+    }
 
     @Test
     fun nothingPassesBeforeHello() = runBlocking<Unit> {
