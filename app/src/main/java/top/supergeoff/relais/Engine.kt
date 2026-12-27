@@ -78,6 +78,9 @@ sealed interface Notice {
 
     /** The notice of [url] is not needed any more. */
     data class Approved(val url: String) : Notice
+
+    /** No approval notice of before is needed any more: their account was left. */
+    data object Cleared : Notice
 }
 
 /** The account has no model that a call can use. */
@@ -158,8 +161,8 @@ class Engine(
             seen = seen(of),
             audible = audible,
             unreached = { chat, on -> post { notice(of, chat, on) } },
-            // While the signals are followed, the alerts tell what waits.
-            onApproval = { chat -> post { if (running == null) notice(of, chat, true) } },
+            // Once joined, the alerts tell what waits.
+            onApproval = { chat -> post { if (!joined) notice(of, chat, true) } },
             onCall = ::onCall,
         )
 
@@ -168,6 +171,10 @@ class Engine(
             ?: throw NoModel()
 
         private fun onCall(event: CallEvent) {
+            // An earlier account may still close its call.
+            if (this === current && (event is CallEvent.Opened || event is CallEvent.Closed)) {
+                open.value = event is CallEvent.Opened
+            }
             if (event !is CallEvent.Closed) return
             // After the conversation has silenced the voice of this call.
             post(callEnded)
@@ -226,8 +233,12 @@ class Engine(
     /** The following that was stopped last: the next one waits for its end. */
     private var stopped: Job? = null
     private val followed = MutableStateFlow(false)
+    private val open = MutableStateFlow(false)
     private val pendingDelays = MutableStateFlow(0)
     private var delaysJob: Job? = null
+
+    /** Whether a voice call is open. */
+    val calling: StateFlow<Boolean> = open
 
     /** Whether the signals of the server are followed. */
     val live: StateFlow<Boolean> = followed
@@ -280,6 +291,7 @@ class Engine(
         val old = if (::current.isInitialized) current else null
         val next = Current(synchronized(lock) { generation })
         current = next
+        open.value = false
         serverVersion.value = null
         // A replay of the earlier phone would go on.
         if (old != null) speaker.stop()
@@ -471,6 +483,7 @@ class Engine(
 
     private fun signedIn(mine: Int, saved: Int, new: Stored, previous: Stored?) {
         previous?.let(::revokeLater)
+        notices.tryEmit(Notice.Cleared)
         // Signed out since it was saved.
         if (synchronized(lock) { generation } != saved) return
         // The models of one server mean nothing on another.
@@ -548,6 +561,7 @@ class Engine(
         settings.model = null
         settings.alertsSeen = null
         base = Account.None
+        notices.tryEmit(Notice.Cleared)
         publish()
         build()
         previous?.let(::revokeLater)

@@ -7,6 +7,7 @@ import relay.webui.LiveEvent
 class WatchTest {
     private val log = mutableListOf<String>()
     private var joined = false
+    private var now = 0L
 
     private fun lock(name: String) = object : Hold {
         override fun hold(millis: Long) {
@@ -25,6 +26,7 @@ class WatchTest {
         listen = { log += "listen $it" },
         checkLive = { log += "look" },
         networkBack = { log += "back" },
+        now = { now },
     )
 
     private fun said(action: () -> Unit): List<String> {
@@ -44,6 +46,27 @@ class WatchTest {
         assertEquals(emptyList<String>(), said { vigil.event(LiveEvent.Lost) })
         assertEquals(listOf("event 45"), said { vigil.event(LiveEvent.Joined) })
         assertEquals(listOf("event 45"), said { vigil.event(LiveEvent.Lost) })
+    }
+
+    private fun heard(kind: relay.webui.Change) = said { vigil.event(LiveEvent.Changed("c", null, kind)) }
+
+    @Test
+    fun whatIsOnlyFollowedHoldsShortlyAndNeverCutsALongerHold() {
+        vigil.live(true)
+        for (kind in listOf(relay.webui.Change.OUTPUT, relay.webui.Change.READ)) {
+            now += 100_000
+            assertEquals(listOf("event 5"), heard(kind))
+        }
+        for (kind in listOf(relay.webui.Change.BLOCKED, relay.webui.Change.FINISHED, relay.webui.Change.FAILED)) {
+            assertEquals(listOf("event 45"), heard(kind))
+        }
+        now += 39_000
+        assertEquals(emptyList<String>(), heard(relay.webui.Change.OUTPUT))
+        now += 1_000
+        assertEquals(listOf("event 5"), heard(relay.webui.Change.READ))
+        vigil.live(false)
+        vigil.live(true)
+        assertEquals(listOf("event 5"), heard(relay.webui.Change.OUTPUT))
     }
 
     @Test

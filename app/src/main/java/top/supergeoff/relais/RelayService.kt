@@ -48,13 +48,13 @@ const val BLUETOOTH_TEXT = "Active le Bluetooth."
 private const val REFUSED_TEXT = "Android a refusé de démarrer la liaison."
 
 /** What the permanent notification says. */
-fun noticeText(status: LinkStatus, account: Account, trying: Boolean = false) = when {
+fun noticeText(status: LinkStatus, account: Account, trying: Boolean = false, calling: Boolean = false) = when {
     trying -> "Essai d'appel en cours"
     status == LinkStatus.PAIRING -> PAIRING_TEXT
     account is Account.Waiting -> "Connexion au compte"
     account == Account.None -> "Aucun compte relié"
     else -> when (status) {
-        LinkStatus.LINKED -> "Badge relié, appel en cours"
+        LinkStatus.LINKED -> if (calling) "Badge relié, appel en cours" else "Badge relié"
         LinkStatus.WAITING -> "En attente du badge"
         LinkStatus.OFF -> "Liaison arrêtée"
         LinkStatus.NO_BADGE -> "Aucun badge associé"
@@ -210,7 +210,13 @@ class RelayService : Service() {
         )
         val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(noticeText(state.value, account, micTrial.state.value.running() || micTrial.voicing.value))
+            .setContentTitle(
+                noticeText(
+                    state.value, account,
+                    trying = micTrial.state.value.running() || micTrial.voicing.value,
+                    calling = engine.calling.value,
+                ),
+            )
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

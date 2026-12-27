@@ -89,10 +89,13 @@ class App : Application() {
                 when (it) {
                     is Notice.Approve -> notices.approve(it.url)
                     is Notice.Approved -> notices.approved(it.url)
+                    Notice.Cleared -> notices.clear()
                 }
             }
         }
         watch.follow(engine, watching)
+        // The permanent notification tells whether a call is open.
+        watching.launch { engine.calling.collect { main.post { RelayService.refresh(this@App) } } }
         // The state of the account, unlike an event, is still there after a restart of the app.
         watching.launch {
             engine.account.collect {

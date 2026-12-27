@@ -14,10 +14,13 @@ import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import relay.webui.Change
 import relay.webui.LiveEvent
 
 /** Long enough for the 10 s before an answer is read, and the 30 s before the phone notifies. */
 private const val EVENT_MS = 45_000L
+/** For what is only followed: an answer being written, or a chat read elsewhere. */
+private const val FOLLOWED_MS = 5_000L
 /** Renewed while delays run; a count that never comes back to 0 cannot drain the battery. */
 private const val DELAY_MS = 60_000L
 /** The count of the delays is 0 between two of them, and while what follows one is read. */
@@ -45,7 +48,12 @@ internal class Vigil(
     private val listen: (Boolean) -> Unit,
     private val checkLive: () -> Unit,
     private val networkBack: () -> Unit,
+    /** Monotonic milliseconds, which go on while the device sleeps. */
+    private val now: () -> Long,
 ) {
+    /** When the hold of the events ends. */
+    private var heldUntil = 0L
+
     private var running = false
     /** A loss already held for: the attempts that fail after it do not keep the phone awake. */
     private var lost = false
@@ -59,6 +67,7 @@ internal class Vigil(
         lost = false
         delayed = false
         firstNetwork = true
+        heldUntil = 0
         listen(on)
         alarm(on)
         if (on) return
@@ -73,7 +82,14 @@ internal class Vigil(
         val loss = happened == LiveEvent.Lost
         if (loss && lost) return
         lost = loss
-        event.hold(EVENT_MS)
+        val followed = happened is LiveEvent.Changed &&
+            (happened.change == Change.OUTPUT || happened.change == Change.READ)
+        val millis = if (followed) FOLLOWED_MS else EVENT_MS
+        // A hold replaces the one before: a shorter one must not cut a longer one short.
+        if (now() + millis >= heldUntil) {
+            heldUntil = now() + millis
+            event.hold(millis)
+        }
         if (delayed) delay.hold(DELAY_MS)
     }
 
@@ -127,6 +143,7 @@ class Watch(context: Context) {
         listen = ::listen,
         checkLive = { this.context.engine.checkLive() },
         networkBack = { this.context.engine.networkBack() },
+        now = SystemClock::elapsedRealtime,
     )
 
     private val screen = object : BroadcastReceiver() {

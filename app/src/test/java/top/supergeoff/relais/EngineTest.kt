@@ -105,6 +105,8 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
     val redirects = CopyOnWriteArrayList<String>()
     /** The connections of [relay.webui.Live]. */
     val lives = CopyOnWriteArrayList<LiveSide>()
+    /** The connections then never join the account. */
+    @Volatile var refusesJoins = false
     @Volatile var states = CopyOnWriteArrayList<String>()
     @Volatile var refreshStatus = 200
     @Volatile var version = "0.14.3"
@@ -139,7 +141,11 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
             path == "/api/version" -> reply("""{"version":"$version"}""")
             path == "/api/models" -> reply("""{"data":[{"id":"m"},{"id":"n"}]}""")
             path == "/api/v1/audio/realtime" -> socket().response()
-            path == "/ws/socket.io/" -> LiveSide().also { lives += it }.response()
+            path == "/ws/socket.io/" -> {
+                val side = LiveSide(refusesJoins, lives.lastOrNull()?.ended)
+                lives += side
+                side.response()
+            }
             path == "/api/v1/chats/new" -> {
                 // The fake answers "m" for the model of any chat: the one a new chat is made with is kept here.
                 models += Regex(""""models":\["([^"]*)"]""").find(request.body!!.utf8())!!.groupValues[1]
@@ -169,7 +175,7 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
 }
 
 /** The signals of the server: it accepts every join. */
-internal class LiveSide : WebSocketListener() {
+internal class LiveSide(private val silent: Boolean, val previousEnded: Boolean?) : WebSocketListener() {
     @Volatile var socket: WebSocket? = null
     @Volatile var ended = false
     @Volatile var joined = false
@@ -189,6 +195,7 @@ internal class LiveSide : WebSocketListener() {
 
     override fun onMessage(webSocket: WebSocket, text: String) {
         if (text.startsWith("40")) webSocket.send("""40{"sid":"s"}""")
+        if (silent) return
         if (text.startsWith("42")) {
             webSocket.send("43" + text.drop(2).takeWhile(Char::isDigit) + """[{"id":"u"}]""")
             joined = true
@@ -252,6 +259,7 @@ class EngineTest {
     }
 
     private var discreet = false
+    private fun told() = notices.filter { it != Notice.Cleared }
     private var audible = true
     private val heard = CopyOnWriteArrayList<LiveEvent>()
 
@@ -309,10 +317,67 @@ class EngineTest {
         val first = live(0)
         engine.networkBack()
         until { first.ended }
-        live(1)
+        assertEquals(true, live(1).previousEnded)
         delay(200)
         assertEquals(2, fake.lives.size)
         assertTrue(engine.live.value)
+    }
+
+    private suspend fun Engine.askUntilAnApprovalWaits(badge: Recorder) {
+        fake.delegates = true
+        ask(take(badge, "s1"), 1)
+        until { web.asked.isNotEmpty() }
+        web.tool(web.messages().last().getValue("id").toString().trim('"'), "pending")
+        badge.next<FromPhone.Approval>()
+    }
+
+    @Test
+    fun the_call_tells_no_approval_while_the_signals_are_joined() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.watch(true)
+        live(0)
+        until { LiveEvent.Joined in heard }
+        engine.askUntilAnApprovalWaits(Recorder())
+        delay(500)
+        assertTrue(notices.isEmpty())
+    }
+
+    @Test
+    fun the_call_tells_an_approval_while_the_signals_are_not_joined() = runBlocking<Unit> {
+        signedIn()
+        fake.refusesJoins = true
+        val engine = engine()
+        engine.watch(true)
+        until { fake.lives.isNotEmpty() }
+        engine.askUntilAnApprovalWaits(Recorder())
+        until { notices.isNotEmpty() }
+        assertEquals(listOf<Notice>(Notice.Approve("$address/c/chat1")), notices.toList())
+    }
+
+    @Test
+    fun a_call_is_told_while_it_is_open() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        assertFalse(engine.calling.value)
+        engine.ask(link, 1)
+        badge.next<FromPhone.Answer>()
+        assertTrue(engine.calling.value)
+        engine.receive(link, ToPhone.NewConversation)
+        until { !engine.calling.value }
+    }
+
+    @Test
+    fun leaving_an_account_clears_the_approval_notices() = runBlocking<Unit> {
+        signedIn()
+        val engine = engine()
+        engine.signInNow()
+        until { Notice.Cleared in notices }
+        notices.clear()
+        engine.signOut()
+        until { Notice.Cleared in notices }
     }
 
     @Test
@@ -356,10 +421,11 @@ class EngineTest {
         val engine = engine()
         engine.take(Recorder(), "s1")
         until { settings.alertsSeen != null }
-        val first = settings.alertsSeen
+        // A value that no look of today would write, even within the same second.
+        settings.alertsSeen = 123
         engine().take(Recorder(), "s2")
         delay(300)
-        assertEquals(first, settings.alertsSeen)
+        assertEquals(123L, settings.alertsSeen)
         engine.signOut()
         until { settings.alertsSeen == null }
     }
@@ -461,7 +527,7 @@ class EngineTest {
         until { fake.revoked.isNotEmpty() }
         assertEquals(listOf("session-1"), fake.revoked)
         assertEquals("session-2", store.value!!.sessionId)
-        assertTrue(notices.isEmpty())
+        assertTrue(told().isEmpty())
     }
 
     @Test
@@ -499,7 +565,7 @@ class EngineTest {
         assertNull(settings.account)
         assertNull(settings.model)
         assertEquals(address, settings.server)
-        assertTrue(notices.isEmpty())
+        assertTrue(told().isEmpty())
     }
 
     @Test
@@ -704,7 +770,7 @@ class EngineTest {
         assertEquals(setOf("old-session", "session-1"), fake.revoked.toSet())
         assertEquals(Account.None, engine.account.value)
         assertNull(store.value)
-        assertTrue(notices.isEmpty())
+        assertTrue(told().isEmpty())
     }
 
     @Test

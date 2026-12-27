@@ -84,12 +84,22 @@ class StatusTest {
     @Test
     fun theWordsOfThePermanentNotification() {
         assertEquals("En attente du badge", noticeText(LinkStatus.WAITING, account))
-        assertEquals("Badge relié, appel en cours", noticeText(LinkStatus.LINKED, account))
+        assertEquals("Badge relié", noticeText(LinkStatus.LINKED, account))
+        assertEquals("Badge relié, appel en cours", noticeText(LinkStatus.LINKED, account, calling = true))
+        assertEquals("En attente du badge", noticeText(LinkStatus.WAITING, account, calling = true))
         assertEquals("Aucun compte relié", noticeText(LinkStatus.WAITING, Account.None))
         assertEquals("En attente du badge", noticeText(LinkStatus.WAITING, Account.Expired))
         assertEquals("Connexion au compte", noticeText(LinkStatus.NO_BADGE, Account.Waiting("u")))
         assertEquals("Liaison arrêtée", noticeText(LinkStatus.OFF, account))
         assertEquals("Tape le code à six chiffres affiché sur le badge.", noticeText(LinkStatus.PAIRING, account))
+    }
+
+    @Test
+    fun theServiceRestartsAtBootAndAfterAnUpdate() {
+        assertTrue(restarts("android.intent.action.BOOT_COMPLETED"))
+        assertTrue(restarts("android.intent.action.MY_PACKAGE_REPLACED"))
+        assertFalse(restarts("android.intent.action.PACKAGE_REPLACED"))
+        assertFalse(restarts(null))
     }
 
     @Test

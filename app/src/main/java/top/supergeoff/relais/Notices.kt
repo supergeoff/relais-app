@@ -37,6 +37,10 @@ class Notices(private val context: Context) {
 
     fun approved(url: String) = manager.cancel(chatOf(url), APPROVAL)
 
+    /** Also those posted by an earlier run of the app. */
+    fun clear() = manager.activeNotifications.filter { it.id == APPROVAL }
+        .forEach { manager.cancel(it.tag, APPROVAL) }
+
     fun account(account: Account) {
         // The notice stays while a new sign-in waits.
         if (account is Account.Waiting) return
