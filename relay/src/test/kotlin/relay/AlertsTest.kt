@@ -3,14 +3,21 @@
 package relay
 
 import java.io.IOException
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -68,6 +75,17 @@ class AlertsTest {
     private inner class Rig(val test: TestScope) {
         var offline = false
         var audible = true
+        var broken = false
+        /** Holds what is sent to the network meanwhile, until [release]. */
+        var holding = false
+        private val held = mutableListOf<Runnable>()
+        private val network = StandardTestDispatcher(test.testScheduler)
+        private val io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holding) held += block else network.dispatch(context, block)
+            }
+        }
+        val job = Job(test.backgroundScope.coroutineContext.job)
         val heard = mutableListOf<FromPhone>()
         val unreached = mutableListOf<Pair<String, Boolean>>()
         var beeps = 0
@@ -78,10 +96,10 @@ class AlertsTest {
         private val clock = FakeClock()
         private val events = MutableSharedFlow<LiveEvent>(extraBufferCapacity = 64)
         val alerts = Alerts(
-            test.backgroundScope,
-            WebUi(Session(store, http, clock), http, clock, { "id" }, StandardTestDispatcher(test.testScheduler)),
+            CoroutineScope(test.backgroundScope.coroutineContext + job),
+            WebUi(Session(store, http, clock), http, clock, { "id" }, io),
             clock,
-            tell = { heard += it },
+            tell = { if (broken) error("broken") else heard += it },
             talking = { false },
             audible = { audible },
             unreached = { chat, on -> unreached += chat to on },
@@ -93,6 +111,18 @@ class AlertsTest {
 
         init {
             test.backgroundScope.launch { alerts.follow(events) }
+            test.runCurrent()
+        }
+
+        fun release() {
+            holding = false
+            held.forEach { network.dispatch(EmptyCoroutineContext, it) }
+            held.clear()
+            test.runCurrent()
+        }
+
+        fun link() {
+            alerts.linked(true)
             test.runCurrent()
         }
 
@@ -120,11 +150,16 @@ class AlertsTest {
             test.runCurrent()
         }
 
-        fun dictate(id: String, question: Int, text: String?): Outcome {
+        fun dictate(id: String, question: Int, text: String?): Outcome? {
             var outcome: Outcome? = null
-            test.backgroundScope.launch { outcome = alerts.dictated(id, question, text) }
+            var done = false
+            test.backgroundScope.launch {
+                outcome = alerts.dictated(id, question, text)
+                done = true
+            }
             test.runCurrent()
-            return outcome!!
+            assertTrue(done)
+            return outcome
         }
 
         inline fun <reified T : FromPhone> all() = heard.filterIsInstance<T>()
@@ -375,7 +410,7 @@ class AlertsTest {
 
     @Test
     fun a_spoken_choice() = test {
-        fun spoken(other: Boolean, text: String?): Pair<Outcome, String> {
+        fun spoken(other: Boolean, text: String?): Pair<Outcome?, String> {
             val chat = "s${web.resolved.size}-${shown.size}"
             web.block(chat, questions(question("q1", "How?", other, "Train de nuit", "Vélo", "Car")))
             blocked(chat)
@@ -400,7 +435,9 @@ class AlertsTest {
         assertEquals(Outcome.AlreadyHandled, dictate("a1", 1, "Today"))
         assertEquals(Outcome.Failed, dictate("a2", 0, "oui"))
         assertEquals(Outcome.AlreadyHandled, dictate("a9", 0, "oui"))
-        assertEquals(Outcome.Sent, dictate("a1", 0, "car"))
+        // Not the last question: the next one is the reply.
+        assertNull(dictate("a1", 0, "car"))
+        assertEquals(emptyList(), results)
         assertEquals(1, asked.index)
         assertEquals(0, posts)
     }
@@ -462,6 +499,163 @@ class AlertsTest {
         alerts.linked(true)
         pass(0)
         assertEquals(1, heard.size)
+    }
+
+    @Test
+    fun a_deleted_chat_goes_away_on_reading() = test {
+        web.block("c1", permission())
+        blocked()
+        web.delete("c1")
+        blocked()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(0, waiting.count)
+    }
+
+    @Test
+    fun a_deleted_chat_goes_away_on_answering() = test {
+        web.block("c1", permission())
+        blocked()
+        web.delete("c1")
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.Failed), results)
+        assertEquals(listOf("a1"), gone)
+        assertEquals(0, waiting.count)
+    }
+
+    @Test
+    fun a_deleted_chat_stays_while_the_list_cannot_be_read() = test {
+        web.block("c1", permission())
+        blocked()
+        web.delete("c1")
+        web.failing += "/api/v1/activity/waiting"
+        blocked()
+        assertEquals(emptyList(), gone)
+    }
+
+    @Test
+    fun one_receipt_covers_all_that_blocked_while_away() = test {
+        web.block("c1", permission(), updatedAt = 1)
+        blocked("c1")
+        web.block("c2", permission(), updatedAt = 2)
+        blocked("c2")
+        pass(30_000)
+        heard.clear()
+        link()
+        assertEquals(listOf("a2"), shown.map { it.id })
+        send(ToPhone.AlertReceived("a2"))
+        assertEquals(setOf("c1" to false, "c2" to false), unreached.takeLast(2).toSet())
+        heard.clear()
+        link()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun what_was_listed_with_a_handled_alert_is_resent() = test {
+        web.block("c1", permission(), updatedAt = 1)
+        web.block("c2", permission(), updatedAt = 2)
+        web.block("c3", permission(), updatedAt = 3)
+        join()
+        val announced = shown.single().id
+        web.block("c3")
+        signal("c3", Change.OUTPUT)
+        pass()
+        assertEquals(listOf(announced), gone)
+        heard.clear()
+        link()
+        val resent = shown.single().id
+        send(ToPhone.AlertReceived(resent))
+        pass(60_000)
+        assertEquals(emptyList(), unreached)
+        heard.clear()
+        link()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun a_shortened_tool_name_cuts_the_permission() = test {
+        web.block("c1", call("c", "tool ".repeat(30), "{}"))
+        blocked()
+        assertTrue((shown.single().ask as AlertAsk.Permission).cut)
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.Failed), results)
+        assertEquals(0, posts)
+    }
+
+    @Test
+    fun a_failed_list_at_joining_is_read_once_more() = test {
+        web.block("c1", permission())
+        web.failing += "/api/v1/activity/waiting"
+        join()
+        web.failing.clear()
+        pass(5_000)
+        pass()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun a_failed_first_reading_is_tried_once_more() = test {
+        web.block("c1", permission())
+        web.failing += "/api/v1/chats/c1"
+        blocked()
+        web.failing.clear()
+        pass(5_000)
+        pass()
+        assertEquals(1, shown.size)
+        web.block("c2", permission())
+        web.failing += "/api/v1/chats/c2"
+        blocked("c2")
+        pass(60_000)
+        assertEquals(2, gets("c2"))
+    }
+
+    @Test
+    fun a_dictation_that_breaks_completes() = test {
+        web.block("c1", THREE)
+        blocked()
+        broken = true
+        assertEquals(Outcome.Failed, dictate("a1", 0, "car"))
+    }
+
+    @Test
+    fun a_dictation_completes_when_the_scope_is_cancelled() = test {
+        web.block("c1", questions(question("q1", "How?", false, "Car")))
+        blocked()
+        holding = true
+        var outcome: Outcome? = null
+        this.test.backgroundScope.launch { outcome = alerts.dictated("a1", 0, "car") }
+        this.test.runCurrent()
+        assertNull(outcome)
+        job.cancel()
+        release()
+        assertEquals(Outcome.Failed, outcome)
+    }
+
+    @Test
+    fun a_reading_that_ends_before_the_resolve_says_gone_once() = test {
+        web.block("c1", permission())
+        blocked()
+        holding = true
+        send(ToPhone.Decide("a1", true))
+        holding = false
+        web.block("c1")
+        blocked()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(emptyList(), results)
+        web.resolveStatus = 409
+        release()
+        assertEquals(listOf("a1" to Outcome.AlreadyHandled), results)
+        assertEquals(listOf("a1"), gone)
+        assertEquals(1, posts)
+    }
+
+    @Test
+    fun a_signal_after_a_failed_resolve_does_not_alert_again() = test {
+        web.block("c1", permission())
+        blocked()
+        web.resolveStatus = 500
+        send(ToPhone.Decide("a1", true))
+        blocked()
+        assertEquals(1, shown.size)
     }
 
     @Test

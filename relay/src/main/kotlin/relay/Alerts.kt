@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import relay.account.ServerError
 import relay.account.ServerUnreachable
 import relay.account.SessionExpired
 import relay.account.long
@@ -40,6 +41,7 @@ import relay.webui.pendingRequest
 /** The novelties of this long are announced by one alert. */
 private val GROUP = 1.seconds
 private val UNREACHED = 30.seconds
+private val RETRY = 5.seconds
 private const val CHOICES = 12
 private const val LABEL_LIMIT = 80
 private const val DETAIL_LIMIT = 160
@@ -97,6 +99,8 @@ class Alerts(
     private val resolving = mutableSetOf<String>()
     private val reading = mutableSetOf<String>()
     private val again = mutableSetOf<String>()
+    /** Blocked chats whose next reading is tried once more if it fails. */
+    private val retried = mutableSetOf<String>()
     private val fresh = mutableListOf<Entry>()
     private var grouping = false
     private var numbers = 0
@@ -128,8 +132,13 @@ class Alerts(
     fun linked(on: Boolean) = post {
         if (!on) return@post
         tellWaiting()
-        entries.values.filter { it.alerted > 0 && !it.received }.maxByOrNull { it.alerted }
-            ?.let { tell(alert(it, audible())) }
+        // Those still being grouped are about to be announced.
+        val missed = entries.values.filter { !it.received && it !in fresh }
+        val latest = missed.maxWithOrNull(compareBy<Entry>({ it.alerted }, { it.updatedAt }, { it.number }))
+            ?: return@post
+        latest.group = missed
+        latest.alerted = ++alerts
+        tell(alert(latest, audible()))
     }
 
     fun receive(message: ToPhone) = post {
@@ -142,26 +151,52 @@ class Alerts(
         }
     }
 
-    /** What was dictated for this question; null when nothing was understood. */
-    suspend fun dictated(id: String, question: Int, text: String?): Outcome {
-        val outcome = CompletableDeferred<Outcome>()
-        post { dictate(id, question, text) { outcome.complete(it) } }
-        return outcome.await()
+    /**
+     * What was dictated for this question; null when nothing was understood. Returns null when another
+     * question follows: its `alert` is the reply.
+     */
+    suspend fun dictated(id: String, question: Int, text: String?): Outcome? {
+        val outcome = CompletableDeferred<Outcome?>()
+        val cancelled = own.coroutineContext.job.invokeOnCompletion { outcome.complete(Outcome.Failed) }
+        post {
+            try {
+                dictate(id, question, text) { outcome.complete(it) }
+            } catch (error: Exception) {
+                outcome.complete(Outcome.Failed)
+                throw error
+            }
+        }
+        return try {
+            outcome.await()
+        } finally {
+            cancelled.dispose()
+        }
     }
 
     private fun happened(event: LiveEvent) {
         when (event) {
-            LiveEvent.Joined -> own.launch {
-                val waiting = attempt { web.waiting() }.orEmpty()
-                // Those known may have been handled meanwhile.
-                post { (waiting + entries.keys).distinct().forEach(::read) }
-            }
+            LiveEvent.Joined -> join(retry = true)
             LiveEvent.Lost -> Unit
             is LiveEvent.Changed -> when (event.change) {
-                Change.BLOCKED -> read(event.chatId)
+                Change.BLOCKED -> {
+                    retried += event.chatId
+                    read(event.chatId)
+                }
                 Change.OUTPUT, Change.FINISHED, Change.FAILED ->
                     if (event.chatId in entries || event.chatId in reading) read(event.chatId)
                 Change.READ -> Unit
+            }
+        }
+    }
+
+    private fun join(retry: Boolean) {
+        own.launch {
+            val waiting = attempt { web.waiting() }
+            // Those known may have been handled meanwhile.
+            post { (waiting.orEmpty() + entries.keys).distinct().forEach(::read) }
+            if (waiting == null && retry) {
+                delay(RETRY)
+                post { join(retry = false) }
             }
         }
     }
@@ -172,12 +207,48 @@ class Alerts(
             again += chatId
             return
         }
+        val retry = retried.remove(chatId)
         own.launch {
-            val chat = attempt { web.chat(chatId) }
+            var gone = false
+            val chat = attempt {
+                try {
+                    web.chat(chatId)
+                } catch (error: ServerError) {
+                    gone = error.meansNoChat()
+                    throw error
+                }
+            }
             post {
                 reading -= chatId
                 if (again.remove(chatId)) read(chatId)
-                chat?.let { apply(chatId, it) }
+                if (chat != null) {
+                    apply(chatId, chat)
+                    return@post
+                }
+                entries[chatId]?.let { if (gone) forgetIfDeleted(it) }
+                if (retry) {
+                    own.launch {
+                        delay(RETRY)
+                        post { read(chatId) }
+                    }
+                }
+            }
+        }
+    }
+
+    /** What a chat that was deleted answers, and also some refusals. */
+    private fun ServerError.meansNoChat() = status == 401 || status == 404
+
+    /** Removes the request once the server's list confirms that nothing waits in its chat. */
+    private fun forgetIfDeleted(entry: Entry) {
+        own.launch {
+            val waiting = attempt { web.waiting() } ?: return@launch
+            post {
+                if (entry.chatId !in waiting && current(entry)) {
+                    remove(entry)
+                    tell(FromPhone.AlertGone(entry.id))
+                    tellWaiting()
+                }
             }
         }
     }
@@ -267,7 +338,8 @@ class Alerts(
                 // Exactly what would be allowed: no Markdown is taken out.
                 val lines = ask.arguments.joinToString("\n") { (name, value) -> "$name : $value" }
                 val (text, cut) = shorten(lines, TEXT_LIMIT)
-                AlertAsk.Permission(shorten(ask.tool, LABEL_LIMIT).first, text, cut)
+                val (tool, toolCut) = shorten(ask.tool, LABEL_LIMIT)
+                AlertAsk.Permission(tool, text, cut || toolCut)
             }
             is Ask.Questions -> {
                 val question = asked(entry, ask)
@@ -329,7 +401,7 @@ class Alerts(
         if (message.question != entry.answers.size) return
         val option = ask.list[message.question].options.take(CHOICES).getOrNull(message.choice) ?: return
         received(entry)
-        answer(entry, ask, Answer.Choice(message.choice, option), intermediate = {}) { result(message.id, it) }
+        answer(entry, ask, Answer.Choice(message.choice, option)) { outcome -> outcome?.let { result(message.id, it) } }
     }
 
     private fun decide(id: String, allow: Boolean) {
@@ -343,7 +415,7 @@ class Alerts(
         resolve(entry, reply, if (allow) Outcome.Allowed else Outcome.Refused) { result(id, it) }
     }
 
-    private fun dictate(id: String, question: Int, text: String?, done: (Outcome) -> Unit) {
+    private fun dictate(id: String, question: Int, text: String?, done: (Outcome?) -> Unit) {
         val entry = byId(id)
         if (entry == null || id in resolving) return done(Outcome.AlreadyHandled)
         val ask = entry.request.ask as? Ask.Questions ?: return done(Outcome.Failed)
@@ -351,7 +423,7 @@ class Alerts(
         received(entry)
         if (text.isNullOrBlank()) return done(Outcome.NotUnderstood)
         val answer = heard(ask.list[question], text) ?: return done(Outcome.Choose)
-        answer(entry, ask, answer, intermediate = { done(Outcome.Sent) }, done)
+        answer(entry, ask, answer, done)
     }
 
     /** The choice that was said, else the sentence itself when the question takes it, else the only choice named in it. */
@@ -370,18 +442,12 @@ class Alerts(
         .replace(ACCENTS, "").lowercase(Locale.ROOT).replace(SEPARATORS, " ").trim()
 
     /** Keeps the answer; the request is resolved once every question has one. */
-    private fun answer(
-        entry: Entry,
-        ask: Ask.Questions,
-        answer: Answer,
-        intermediate: () -> Unit,
-        done: (Outcome) -> Unit,
-    ) {
+    private fun answer(entry: Entry, ask: Ask.Questions, answer: Answer, done: (Outcome?) -> Unit) {
         entry.answers += answer
         if (entry.answers.size < ask.list.size) {
             tell(alert(entry, false))
             tellWaiting()
-            intermediate()
+            done(null)
             return
         }
         val values = ask.list.indices.associate { ask.list[it].id to entry.answers[it] }
@@ -392,6 +458,7 @@ class Alerts(
     private fun resolve(entry: Entry, reply: Reply, success: Outcome, done: (Outcome) -> Unit) {
         resolving += entry.id
         own.launch {
+            var gone = false
             val outcome = try {
                 if (web.resolve(entry.request, reply)) success else Outcome.AlreadyHandled
             } catch (cancellation: CancellationException) {
@@ -400,10 +467,14 @@ class Alerts(
                 Outcome.NoNetwork
             } catch (_: SessionExpired) {
                 Outcome.SessionExpired
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                gone = error is ServerError && error.meansNoChat()
                 Outcome.Failed
             }
-            post { resolved(entry, outcome, success, done) }
+            post {
+                resolved(entry, outcome, success, done)
+                if (gone && current(entry)) forgetIfDeleted(entry)
+            }
         }
     }
 

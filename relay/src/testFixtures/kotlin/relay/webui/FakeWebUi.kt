@@ -60,6 +60,10 @@ class FakeWebUi : Dispatcher() {
         target.current = message
     }
 
+    fun delete(chat: String) {
+        chats.remove(chat)
+    }
+
     private fun waits(chat: Chat) = chat.messages.values.any { message ->
         val output = message["output"]?.toString().orEmpty()
         "\"pending\"" in output || "\"requires_approval\"" in output
