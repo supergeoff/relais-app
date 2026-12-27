@@ -223,6 +223,50 @@ class WebUi(
     /** The chat as the server returns it, for [branch] and [answerState]. */
     suspend fun chat(id: String): JsonObject = exchange("/api/v1/chats/${segment(id)}").obj()
 
+    /** The chats that wait for a permission or an answer, newest first. */
+    suspend fun waiting(): List<String> =
+        exchange("/api/v1/activity/waiting?limit=50").field("items").objects().mapNotNull { it.string("id") }
+
+    /**
+     * Answers what a chat waits for. False when it was already handled. Sent once: a decision whose
+     * reply is lost is never sent again by itself.
+     */
+    suspend fun resolve(request: WaitingRequest, reply: Reply): Boolean {
+        val body = buildJsonObject {
+            put("call_id", request.callId)
+            when (reply) {
+                Reply.Approve -> put("action", "approve")
+                Reply.Reject -> put("action", "reject")
+                is Reply.Answers -> {
+                    put("action", "answer")
+                    putJsonObject("answers") { reply.values.forEach { (id, answer) -> put(id, json(answer)) } }
+                }
+            }
+        }
+        return try {
+            exchange("/api/v1/chats/${segment(request.chatId)}/messages/${segment(request.messageId)}/resolve", body)
+            true
+        } catch (failure: ServerError) {
+            if (failure.status != 409) throw failure
+            false
+        }
+    }
+
+    private fun json(answer: Answer) = buildJsonObject {
+        when (answer) {
+            is Answer.Choice -> {
+                put("type", "option")
+                put("option_index", answer.index)
+                put("label", answer.option.label)
+                put("description", answer.option.description)
+            }
+            is Answer.Other -> {
+                put("type", "other")
+                put("text", answer.text)
+            }
+        }
+    }
+
     private fun message(
         id: String,
         parentId: String?,

@@ -641,4 +641,52 @@ class WebUiTest {
         val files = sent(web, """"models":["m"],"files":[{"type":"collection","name":"c"}],""", question).getValue("files")
         assertEquals(json("""{"f":[{"type":"collection","name":"c"},$svg]}""").getValue("f"), files)
     }
+
+    private val resolveKey = "POST /api/v1/chats/c1/messages/m1/resolve"
+
+    private fun waitingQuestion() =
+        WaitingRequest("c1", "m1", "c", Ask.Questions(emptyList()))
+
+    @Test
+    fun resolves_a_question() = test { web ->
+        on(resolveKey, "{}")
+        val train = Option("Train", "Départ 10 h 46")
+        val answers = Reply.Answers(mapOf("q1" to Answer.Choice(0, train), "q2" to Answer.Other("Plutôt samedi")))
+        assertTrue(web.resolve(waitingQuestion(), answers))
+        val expected = """{"call_id":"c","action":"answer","answers":{
+            "q1":{"type":"option","option_index":0,"label":"Train","description":"Départ 10 h 46"},
+            "q2":{"type":"other","text":"Plutôt samedi"}}}"""
+        assertEquals(json(expected), body(resolveKey))
+    }
+
+    @Test
+    fun resolves_a_permission() = test { web ->
+        on(resolveKey, "{}")
+        val request = WaitingRequest("c1", "m1", "c", Ask.Permission("echo", emptyList()))
+        assertTrue(web.resolve(request, Reply.Approve))
+        assertEquals(json("""{"call_id":"c","action":"approve"}"""), body(resolveKey))
+        assertTrue(web.resolve(request, Reply.Reject))
+        assertEquals(json("""{"call_id":"c","action":"reject"}"""), body(resolveKey))
+    }
+
+    @Test
+    fun an_already_handled_request_is_not_an_error() = test { web ->
+        replies[resolveKey] = ArrayDeque(listOf(reply("""{"detail":"resolved"}""", 409)))
+        assertFalse(web.resolve(waitingQuestion(), Reply.Approve))
+        replies[resolveKey] = ArrayDeque(listOf(reply("{}", 500)))
+        assertEquals(500, assertFailsWith<ServerError> { web.resolve(waitingQuestion(), Reply.Approve) }.status)
+    }
+
+    @Test
+    fun a_lost_reply_is_not_sent_twice() = test { web ->
+        replies[resolveKey] = ArrayDeque(listOf(lost(), reply("{}")))
+        assertFailsWith<ServerUnreachable> { web.resolve(waitingQuestion(), Reply.Approve) }
+        assertEquals(listOf(resolveKey), asked)
+    }
+
+    @Test
+    fun lists_the_waiting_chats() = test { web ->
+        on("GET /api/v1/activity/waiting?limit=50", """{"items":[{"id":"c2","title":"Two"},{"id":"c1"}],"more":false}""")
+        assertEquals(listOf("c2", "c1"), web.waiting())
+    }
 }
