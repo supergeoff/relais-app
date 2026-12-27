@@ -28,6 +28,7 @@ import relay.link.Outcome
 import relay.link.ToPhone
 import relay.link.WaitingItem
 import relay.webui.Answer
+import relay.webui.AnswerState
 import relay.webui.Ask
 import relay.webui.Change
 import relay.webui.LiveEvent
@@ -36,12 +37,25 @@ import relay.webui.Question
 import relay.webui.Reply
 import relay.webui.WaitingRequest
 import relay.webui.WebUi
+import relay.webui.answerState
+import relay.webui.branch
+import relay.webui.chatMessages
+import relay.webui.currentId
+import relay.webui.flag
 import relay.webui.pendingRequest
+import relay.webui.visibleText
 
 /** The novelties of this long are announced by one alert. */
 private val GROUP = 1.seconds
 private val UNREACHED = 30.seconds
 private val RETRY = 5.seconds
+/** How long a chat stays quiet before its answer is taken as finished. */
+private val SETTLE = 10.seconds
+/** In seconds: a longer answer is announced even when it was read. */
+private const val LONG_ANSWER = 60
+private const val ALERTED = 50
+private const val BEGINNING = 300
+private const val MODEL_FAILED = "Le modèle a échoué"
 private const val CHOICES = 12
 private const val LABEL_LIMIT = 80
 private const val DETAIL_LIMIT = 160
@@ -74,25 +88,39 @@ class Alerts(
     private val onAlert: () -> Unit = {},
     private val seen: Seen,
 ) {
-    /** A request that waits, as the badge knows it. */
-    private class Entry(val number: Int, val request: WaitingRequest, var title: String, val updatedAt: Long) {
+    /** What waits in a chat, as the badge knows it. */
+    private sealed class Entry(val number: Int, val chatId: String, var title: String, val updatedAt: Long) {
         val id = "a$number"
-        val chatId get() = request.chatId
-        /** To the first questions, in order. */
-        val answers = mutableListOf<Answer>()
         var received = false
-        var reported = false
-        var timer: Job? = null
         /** Its rank among the alerts sent, 0 when it was only listed. */
         var alerted = 0
         /** What was listed to the badge with its alert. */
         var group = emptyList<Entry>()
     }
 
+    /** A request that blocks the chat. */
+    private class Blocked(number: Int, val request: WaitingRequest, title: String, updatedAt: Long) :
+        Entry(number, request.chatId, title, updatedAt) {
+        /** To the first questions, in order. */
+        val answers = mutableListOf<Answer>()
+        var reported = false
+        var timer: Job? = null
+    }
+
+    /** A finished answer. */
+    private class Finished(
+        number: Int,
+        chatId: String,
+        val messageId: String,
+        val text: String,
+        title: String,
+        updatedAt: Long,
+    ) : Entry(number, chatId, title, updatedAt)
+
     private val own = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext.job))
     private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
 
-    /** By chat: a chat waits for one request at a time. */
+    /** By chat: a request, or else its last finished answer. */
     private val entries = LinkedHashMap<String, Entry>()
     /** Answered: what is read late must not alert again. */
     private val settled = mutableSetOf<Triple<String, String, String>>()
@@ -103,6 +131,15 @@ class Alerts(
     private val retried = mutableSetOf<String>()
     private val fresh = mutableListOf<Entry>()
     private var grouping = false
+    private var linked = false
+    /** The quiet time after the last end of answer of each chat. */
+    private val settling = mutableMapOf<String, Job>()
+    /** Chats whose next reading looks for a finished answer. */
+    private val due = mutableSetOf<String>()
+    /** Messages already announced, oldest first. */
+    private val announced = LinkedHashSet<String>()
+    private var catching = false
+    private var catchAgain = false
     private var numbers = 0
     private var alerts = 0
 
@@ -130,15 +167,17 @@ class Alerts(
     }
 
     fun linked(on: Boolean) = post {
+        linked = on
         if (!on) return@post
         tellWaiting()
         // Those still being grouped are about to be announced.
         val missed = entries.values.filter { !it.received && it !in fresh }
-        val latest = missed.maxWithOrNull(compareBy<Entry>({ it.alerted }, { it.updatedAt }, { it.number }))
-            ?: return@post
-        latest.group = missed
-        latest.alerted = ++alerts
-        tell(alert(latest, audible()))
+        missed.maxWithOrNull(compareBy<Entry>({ it is Blocked }, { it.alerted }, { it.updatedAt }, { it.number }))?.let {
+            it.group = missed
+            it.alerted = ++alerts
+            tell(alert(it, audible()))
+        }
+        catchUp()
     }
 
     fun receive(message: ToPhone) = post {
@@ -147,6 +186,7 @@ class Alerts(
             is ToPhone.OpenAlert -> open(message.id)
             is ToPhone.Choose -> choose(message)
             is ToPhone.Decide -> decide(message.id, message.allow)
+            is ToPhone.Select -> (entries[message.id] as? Finished)?.let(::drop)
             else -> Unit
         }
     }
@@ -175,25 +215,133 @@ class Alerts(
 
     private fun happened(event: LiveEvent) {
         when (event) {
-            LiveEvent.Joined -> join(retry = true)
+            LiveEvent.Joined -> {
+                join(retry = true)
+                catchUp()
+            }
             LiveEvent.Lost -> Unit
             is LiveEvent.Changed -> when (event.change) {
                 Change.BLOCKED -> {
                     retried += event.chatId
                     read(event.chatId)
                 }
-                Change.OUTPUT, Change.FINISHED, Change.FAILED ->
-                    if (event.chatId in entries || event.chatId in reading) read(event.chatId)
-                Change.READ -> Unit
+                Change.OUTPUT -> reread(event.chatId)
+                Change.FINISHED, Change.FAILED -> {
+                    reread(event.chatId)
+                    settle(event.chatId)
+                }
+                Change.READ -> (entries[event.chatId] as? Finished)?.let(::drop)
             }
         }
+    }
+
+    private fun reread(chatId: String) {
+        if (entries[chatId] is Blocked || chatId in reading) read(chatId)
+    }
+
+    private fun settle(chatId: String) {
+        settling.remove(chatId)?.cancel()
+        settling[chatId] = own.launch {
+            delay(SETTLE)
+            post {
+                settling -= chatId
+                // What ends while the badge is away is caught up on its return.
+                if (linked) {
+                    due += chatId
+                    read(chatId)
+                }
+            }
+        }
+    }
+
+    /** The unread answers that ended since the last time they were looked at. */
+    private fun catchUp() {
+        if (!linked) return
+        val since = seen.at ?: run {
+            seen.at = clock.instant().epochSecond
+            return
+        }
+        if (catching) {
+            catchAgain = true
+            return
+        }
+        catching = true
+        own.launch {
+            var complete = true
+            val recent = attempt { web.recent(LISTED) }
+            val chats = recent.orEmpty().filter { it.updatedAt > since && it.lastReadAt < it.updatedAt }.mapNotNull {
+                try {
+                    it.id to web.chat(it.id)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (error: Exception) {
+                    if (error !is ServerError || !error.meansNoChat()) complete = false
+                    null
+                }
+            }
+            post {
+                catching = false
+                if (linked) {
+                    chats.forEach { (chatId, chat) -> look(chatId, chat, missed = true) }
+                    if (recent != null && complete) saw(clock.instant().epochSecond)
+                }
+                if (catchAgain) {
+                    catchAgain = false
+                    catchUp()
+                }
+            }
+        }
+    }
+
+    private fun saw(time: Long) {
+        seen.at = maxOf(seen.at ?: time, time)
+    }
+
+    /** Announces the answer the chat ends on. A [missed] one that was read is left alone, however long. */
+    private fun look(chatId: String, chat: JsonObject, missed: Boolean) {
+        val message = chatMessages(chat)[currentId(chat) ?: return] as? JsonObject ?: return
+        if (message.string("role") != "assistant" || message["done"].flag() != true) return
+        val messageId = message.string("id") ?: return
+        val updatedAt = chat.long("updated_at") ?: 0
+        // A catch-up moves the date itself, once all of it was read.
+        if (!missed) saw(updatedAt)
+        val known = entries[chatId] as? Finished
+        if (known?.messageId == messageId) return
+        known?.let(::drop)
+        if (entries[chatId] is Blocked || pendingRequest(chatId, chat) != null) return
+        if (talking(chatId) || messageId in announced) return
+        val read = (chat.long("last_read_at") ?: 0) >= updatedAt
+        if (read && (missed || !long(chat, updatedAt))) return
+        announced += messageId
+        if (announced.size > ALERTED) announced.remove(announced.first())
+        val failed = answerState(message) == AnswerState.Failed
+        val text = plain(visibleText(message)).ifEmpty { if (failed) MODEL_FAILED else "" }
+        add(Finished(++numbers, chatId, messageId, shorten(text, BEGINNING).first, titled(chat.string("title")), updatedAt))
+    }
+
+    /** Whether the answer took long enough for the user to have left. */
+    private fun long(chat: JsonObject, updatedAt: Long): Boolean {
+        val question = branch(chat).lastOrNull { it.string("role") == "user" } ?: return false
+        val time = question.long("timestamp") ?: return false
+        // Seconds, or milliseconds as the web page writes them.
+        val asked = if (time > 100_000_000_000) time / 1_000 else time
+        return updatedAt - asked > LONG_ANSWER
+    }
+
+    private fun drop(entry: Entry) {
+        remove(entry)
+        tell(FromPhone.AlertGone(entry.id))
+        tellWaiting()
     }
 
     private fun join(retry: Boolean) {
         own.launch {
             val waiting = attempt { web.waiting() }
             // Those known may have been handled meanwhile.
-            post { (waiting.orEmpty() + entries.keys).distinct().forEach(::read) }
+            post {
+                val blocked = entries.values.filterIsInstance<Blocked>().map { it.chatId }
+                (waiting.orEmpty() + blocked).distinct().forEach(::read)
+            }
             if (waiting == null && retry) {
                 delay(RETRY)
                 post { join(retry = false) }
@@ -208,6 +356,7 @@ class Alerts(
             return
         }
         val retry = retried.remove(chatId)
+        val answered = due.remove(chatId)
         own.launch {
             var gone = false
             val chat = attempt {
@@ -223,9 +372,10 @@ class Alerts(
                 if (again.remove(chatId)) read(chatId)
                 if (chat != null) {
                     apply(chatId, chat)
+                    if (answered && linked) look(chatId, chat, missed = false)
                     return@post
                 }
-                entries[chatId]?.let { if (gone) forgetIfDeleted(it) }
+                (entries[chatId] as? Blocked)?.let { if (gone) forgetIfDeleted(it) }
                 if (retry) {
                     own.launch {
                         delay(RETRY)
@@ -240,24 +390,21 @@ class Alerts(
     private fun ServerError.meansNoChat() = status == 401 || status == 404
 
     /** Removes the request once the server's list confirms that nothing waits in its chat. */
-    private fun forgetIfDeleted(entry: Entry) {
+    private fun forgetIfDeleted(entry: Blocked) {
         own.launch {
             val waiting = attempt { web.waiting() } ?: return@launch
             post {
-                if (entry.chatId !in waiting && current(entry)) {
-                    remove(entry)
-                    tell(FromPhone.AlertGone(entry.id))
-                    tellWaiting()
-                }
+                if (entry.chatId !in waiting && current(entry)) drop(entry)
             }
         }
     }
 
     private fun apply(chatId: String, chat: JsonObject) {
         val found = pendingRequest(chatId, chat)?.takeIf { it.key !in settled }
-        val known = entries[chatId]
+        // A finished answer stays until a request replaces it.
+        val known = entries[chatId].let { if (found == null) it as? Blocked else it }
         val title = titled(chat.string("title"))
-        if (known != null && found != null && known.request.key == found.key && content(known.request) == content(found)) {
+        if (known is Blocked && found != null && known.request.key == found.key && content(known.request) == content(found)) {
             known.title = title
             return
         }
@@ -265,7 +412,7 @@ class Alerts(
             remove(known)
             tell(FromPhone.AlertGone(known.id))
         }
-        if (found != null) add(Entry(++numbers, found, title, chat.long("updated_at") ?: 0))
+        if (found != null) add(Blocked(++numbers, found, title, chat.long("updated_at") ?: 0))
         if (known != null) tellWaiting()
     }
 
@@ -280,12 +427,15 @@ class Alerts(
     private fun add(entry: Entry) {
         entries[entry.chatId] = entry
         fresh += entry
-        entry.timer = own.launch {
-            delay(UNREACHED)
-            post {
-                if (current(entry) && !entry.received) {
-                    entry.reported = true
-                    unreached(entry.chatId, true)
+        // Only a blocked chat is worth a notification on the phone.
+        if (entry is Blocked) {
+            entry.timer = own.launch {
+                delay(UNREACHED)
+                post {
+                    if (current(entry) && !entry.received) {
+                        entry.reported = true
+                        unreached(entry.chatId, true)
+                    }
                 }
             }
         }
@@ -301,7 +451,8 @@ class Alerts(
 
     private fun byId(id: String) = entries.values.firstOrNull { it.id == id }
 
-    private fun newestFirst() = compareByDescending<Entry> { it.updatedAt }.thenByDescending { it.number }
+    private fun newestFirst() =
+        compareByDescending<Entry> { it is Blocked }.thenByDescending { it.updatedAt }.thenByDescending { it.number }
 
     private fun announce() {
         grouping = false
@@ -318,22 +469,30 @@ class Alerts(
 
     private fun tellWaiting() {
         val items = entries.values.sortedWith(newestFirst()).take(LISTED).map { entry ->
-            when (val ask = entry.request.ask) {
-                is Ask.Permission ->
-                    WaitingItem(entry.id, AlertKind.Permission, entry.title, shorten(ask.tool, DETAIL_LIMIT).first)
-                is Ask.Questions -> {
-                    val text = shorten(plain(asked(entry, ask).text), DETAIL_LIMIT).first
-                    WaitingItem(entry.id, AlertKind.Question, entry.title, text)
+            val (kind, text) = when (entry) {
+                is Finished -> AlertKind.Message to entry.text
+                is Blocked -> when (val ask = entry.request.ask) {
+                    is Ask.Permission -> AlertKind.Permission to ask.tool
+                    is Ask.Questions -> AlertKind.Question to plain(asked(entry, ask).text)
                 }
             }
+            WaitingItem(entry.id, kind, entry.title, shorten(text, DETAIL_LIMIT).first)
         }
         tell(FromPhone.Waiting(items, entries.size))
     }
 
-    private fun asked(entry: Entry, ask: Ask.Questions): Question = ask.list[entry.answers.size.coerceAtMost(ask.list.lastIndex)]
+    private fun asked(entry: Blocked, ask: Ask.Questions): Question = ask.list[entry.answers.size.coerceAtMost(ask.list.lastIndex)]
 
     private fun alert(entry: Entry, sound: Boolean): FromPhone.Alert {
-        val content = when (val ask = entry.request.ask) {
+        val content = when (entry) {
+            is Finished -> AlertAsk.Message(entry.chatId, entry.text)
+            is Blocked -> content(entry)
+        }
+        return FromPhone.Alert(entry.id, entry.title, sound, content)
+    }
+
+    private fun content(entry: Blocked): AlertAsk {
+        return when (val ask = entry.request.ask) {
             is Ask.Permission -> {
                 // Exactly what would be allowed: no Markdown is taken out.
                 val lines = ask.arguments.joinToString("\n") { (name, value) -> "$name : $value" }
@@ -357,19 +516,20 @@ class Alerts(
                 )
             }
         }
-        return FromPhone.Alert(entry.id, entry.title, sound, content)
     }
 
     /** The badge has this request, and what was listed to it with it. */
     private fun received(entry: Entry) {
         (entry.group + entry).filter(::current).forEach {
             it.received = true
-            it.timer?.cancel()
-            reached(it)
+            if (it is Blocked) {
+                it.timer?.cancel()
+                reached(it)
+            }
         }
     }
 
-    private fun reached(entry: Entry) {
+    private fun reached(entry: Blocked) {
         if (!entry.reported) return
         entry.reported = false
         unreached(entry.chatId, false)
@@ -377,6 +537,7 @@ class Alerts(
 
     private fun remove(entry: Entry) {
         entries.remove(entry.chatId)
+        if (entry !is Blocked) return
         entry.timer?.cancel()
         reached(entry)
     }
@@ -397,6 +558,7 @@ class Alerts(
     private fun choose(message: ToPhone.Choose) {
         if (message.id in resolving) return
         val entry = byId(message.id) ?: return result(message.id, Outcome.AlreadyHandled)
+        if (entry !is Blocked) return
         val ask = entry.request.ask as? Ask.Questions ?: return
         if (message.question != entry.answers.size) return
         val option = ask.list[message.question].options.take(CHOICES).getOrNull(message.choice) ?: return
@@ -407,10 +569,10 @@ class Alerts(
     private fun decide(id: String, allow: Boolean) {
         if (id in resolving) return
         val entry = byId(id) ?: return result(id, Outcome.AlreadyHandled)
-        if (entry.request.ask !is Ask.Permission) return
+        if (entry !is Blocked || entry.request.ask !is Ask.Permission) return
         received(entry)
         // What was not shown whole cannot be allowed.
-        if (allow && (alert(entry, false).ask as AlertAsk.Permission).cut) return result(id, Outcome.Failed)
+        if (allow && (content(entry) as AlertAsk.Permission).cut) return result(id, Outcome.Failed)
         val reply = if (allow) Reply.Approve else Reply.Reject
         resolve(entry, reply, if (allow) Outcome.Allowed else Outcome.Refused) { result(id, it) }
     }
@@ -418,7 +580,7 @@ class Alerts(
     private fun dictate(id: String, question: Int, text: String?, done: (Outcome?) -> Unit) {
         val entry = byId(id)
         if (entry == null || id in resolving) return done(Outcome.AlreadyHandled)
-        val ask = entry.request.ask as? Ask.Questions ?: return done(Outcome.Failed)
+        val ask = (entry as? Blocked)?.request?.ask as? Ask.Questions ?: return done(Outcome.Failed)
         if (question != entry.answers.size) return done(Outcome.AlreadyHandled)
         received(entry)
         if (text.isNullOrBlank()) return done(Outcome.NotUnderstood)
@@ -442,7 +604,7 @@ class Alerts(
         .replace(ACCENTS, "").lowercase(Locale.ROOT).replace(SEPARATORS, " ").trim()
 
     /** Keeps the answer; the request is resolved once every question has one. */
-    private fun answer(entry: Entry, ask: Ask.Questions, answer: Answer, done: (Outcome?) -> Unit) {
+    private fun answer(entry: Blocked, ask: Ask.Questions, answer: Answer, done: (Outcome?) -> Unit) {
         entry.answers += answer
         if (entry.answers.size < ask.list.size) {
             tell(alert(entry, false))
@@ -455,7 +617,7 @@ class Alerts(
     }
 
     /** Sent once. When it fails the request goes on waiting, and nothing sends it again by itself. */
-    private fun resolve(entry: Entry, reply: Reply, success: Outcome, done: (Outcome) -> Unit) {
+    private fun resolve(entry: Blocked, reply: Reply, success: Outcome, done: (Outcome) -> Unit) {
         resolving += entry.id
         own.launch {
             var gone = false
@@ -478,7 +640,7 @@ class Alerts(
         }
     }
 
-    private fun resolved(entry: Entry, outcome: Outcome, success: Outcome, done: (Outcome) -> Unit) {
+    private fun resolved(entry: Blocked, outcome: Outcome, success: Outcome, done: (Outcome) -> Unit) {
         resolving -= entry.id
         done(outcome)
         if (outcome != success && outcome != Outcome.AlreadyHandled) {

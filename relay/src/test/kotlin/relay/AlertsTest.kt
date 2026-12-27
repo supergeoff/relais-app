@@ -3,6 +3,7 @@
 package relay
 
 import java.io.IOException
+import java.time.Instant
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.AfterTest
@@ -53,6 +54,9 @@ private fun question(id: String, text: String, other: Boolean, vararg labels: St
 private fun questions(vararg list: String, id: String = "q") =
     call(id, "ask_user", """{"questions":[${list.joinToString()}]}""")
 
+/** What [FakeClock] says. */
+private const val NOW = 1_000_000L
+
 private val THREE = questions(
     question("q1", "How?", false, "Train", "Car"),
     question("q2", "When?", false, "Today", "Later"),
@@ -89,24 +93,26 @@ class AlertsTest {
         val heard = mutableListOf<FromPhone>()
         val unreached = mutableListOf<Pair<String, Boolean>>()
         var beeps = 0
+        val talking = mutableSetOf<String>()
+        val seen = object : Seen {
+            override var at: Long? = null
+        }
         val store = MemoryStore(Stored(server.url("/").toString().trimEnd('/'), "s", "access", 4_102_444_800, "refresh"))
         private val http = OkHttpClient.Builder()
             .addInterceptor { if (offline) throw IOException("down") else it.proceed(it.request()) }
             .build()
-        private val clock = FakeClock()
+        val clock = FakeClock()
         private val events = MutableSharedFlow<LiveEvent>(extraBufferCapacity = 64)
         val alerts = Alerts(
             CoroutineScope(test.backgroundScope.coroutineContext + job),
             WebUi(Session(store, http, clock), http, clock, { "id" }, io),
             clock,
             tell = { if (broken) error("broken") else heard += it },
-            talking = { false },
+            talking = { it in talking },
             audible = { audible },
             unreached = { chat, on -> unreached += chat to on },
             onAlert = { beeps++ },
-            seen = object : Seen {
-                override var at: Long? = null
-            },
+            seen = seen,
         )
 
         init {
@@ -145,6 +151,22 @@ class AlertsTest {
             pass()
         }
 
+        fun finished(chat: String = "c1", change: Change = Change.FINISHED) {
+            signal(chat, change)
+            pass(10_000)
+            pass()
+        }
+
+        fun back() {
+            link()
+            pass()
+        }
+
+        fun away() {
+            alerts.linked(false)
+            test.runCurrent()
+        }
+
         fun send(message: ToPhone) {
             alerts.receive(message)
             test.runCurrent()
@@ -169,6 +191,7 @@ class AlertsTest {
         val waiting get() = all<FromPhone.Waiting>().last()
         val asked get() = shown.last().ask as AlertAsk.Question
         fun gets(chat: String) = web.requests.count { it == "GET /api/v1/chats/$chat" }
+        val lists get() = web.requests.count { it == "GET /api/v1/chats/" }
         val posts get() = web.requests.count { it.endsWith("/resolve") }
     }
 
@@ -665,5 +688,232 @@ class AlertsTest {
         blocked()
         assertEquals(false, shown.single().sound)
         assertEquals(0, beeps)
+    }
+
+    private val message get() = FromPhone.Alert("a1", "Trip", true, AlertAsk.Message("c1", "Done"))
+
+    @Test
+    fun an_unread_answer_alerts() = test {
+        link()
+        web.answered("c1", "**Done**", NOW + 10, title = "Trip")
+        finished()
+        assertEquals(listOf(message), shown)
+        assertEquals(AlertKind.Message to "Done", waiting.items.single().let { it.kind to it.text })
+        assertEquals(1, beeps)
+        assertEquals(NOW + 10, seen.at)
+        pass(60_000)
+        assertEquals(emptyList(), unreached)
+    }
+
+    @Test
+    fun a_long_text_is_cut_to_its_beginning() = test {
+        link()
+        web.answered("c1", "word ".repeat(100), NOW + 10)
+        finished()
+        val text = (shown.single().ask as AlertAsk.Message).text
+        assertTrue(text.startsWith("word word") && text.length <= 300)
+    }
+
+    @Test
+    fun a_read_short_answer_does_not() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10, lastReadAt = NOW + 10)
+        finished()
+        assertEquals(1, gets("c1"))
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun a_long_answer_alerts_even_read() = test {
+        link()
+        // Real dates: milliseconds are told from seconds by their size.
+        val end = 1_700_000_000L
+        fun read(chat: String, askedAt: Long) {
+            web.answered(chat, "Done", end, askedAt = askedAt, lastReadAt = end)
+            finished(chat)
+        }
+        read("c1", end - 61)
+        read("c2", (end - 61) * 1_000)
+        read("c3", (end - 60) * 1_000)
+        assertEquals(listOf("c1", "c2"), shown.map { (it.ask as AlertAsk.Message).chat })
+    }
+
+    @Test
+    fun the_start_of_an_answer_is_not_its_end() = test {
+        link()
+        web.answered("c1", "Do", NOW + 10, done = false)
+        finished()
+        assertEquals(emptyList(), shown)
+        web.answered("c1", "Done", NOW + 20)
+        signal("c1", Change.FINISHED)
+        pass(5_000)
+        signal("c1", Change.FINISHED)
+        pass(9_999)
+        assertEquals(1, gets("c1"))
+        pass(1)
+        pass()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun an_answer_alerts_once() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        finished()
+        send(ToPhone.Select("c1"))
+        finished()
+        assertEquals(1, shown.size)
+        assertEquals(0, waiting.count)
+    }
+
+    @Test
+    fun not_during_its_own_exchange() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        signal("c1", Change.FINISHED)
+        pass(5_000)
+        talking += "c1"
+        pass(5_000)
+        pass()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun a_failed_answer_says_so() = test {
+        link()
+        web.answered("c1", "", NOW + 10, error = true)
+        finished(change = Change.FAILED)
+        assertEquals("Le modèle a échoué", (shown.single().ask as AlertAsk.Message).text)
+    }
+
+    @Test
+    fun a_chat_with_a_request_alerts_only_for_it() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        web.block("c1", permission(), message = "next", updatedAt = NOW + 20)
+        finished()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(listOf("a1", "a2"), shown.map { it.id })
+        assertEquals(listOf(AlertKind.Permission), waiting.items.map { it.kind })
+    }
+
+    @Test
+    fun requests_come_before_messages() = test {
+        link()
+        web.block("c1", permission(), updatedAt = 1)
+        web.answered("c2", "Done", NOW + 10)
+        signal("c2", Change.FINISHED)
+        pass(10_000)
+        signal("c1")
+        pass()
+        assertEquals(listOf(AlertKind.Permission, AlertKind.Message), waiting.items.map { it.kind })
+        assertTrue(shown.single().ask is AlertAsk.Permission)
+        heard.clear()
+        link()
+        assertTrue(shown.single().ask is AlertAsk.Permission)
+    }
+
+    @Test
+    fun the_first_start_alerts_nothing() = test {
+        web.answered("c1", "Done", NOW - 10)
+        back()
+        join()
+        assertEquals(emptyList(), shown)
+        assertEquals(0, gets("c1"))
+        assertEquals(NOW, seen.at)
+    }
+
+    @Test
+    fun the_way_back_catches_up() = test {
+        back()
+        away()
+        web.answered("c1", "One", NOW + 10, askedAt = NOW - 100)
+        web.answered("c2", "Two", NOW + 20)
+        web.answered("c3", "Read", NOW + 30, askedAt = NOW - 100, lastReadAt = NOW + 30)
+        web.answered("c4", "Before", NOW - 10)
+        clock.now = Instant.ofEpochSecond(NOW + 100)
+        back()
+        assertEquals(listOf("c2"), shown.map { (it.ask as AlertAsk.Message).chat })
+        assertEquals(2, waiting.count)
+        assertEquals(listOf(0, 0), listOf(gets("c3"), gets("c4")))
+        assertEquals(NOW + 100, seen.at)
+        away()
+        val before = web.requests.size
+        back()
+        assertEquals(before + 1, web.requests.size)
+    }
+
+    @Test
+    fun joining_catches_up_too() = test {
+        back()
+        web.answered("c1", "Done", NOW + 10)
+        join()
+        pass()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun a_failed_catch_up_leaves_the_date() = test {
+        back()
+        away()
+        web.answered("c1", "Done", NOW + 10)
+        web.answered("c2", "Done", NOW + 20)
+        clock.now = Instant.ofEpochSecond(NOW + 100)
+        web.failing += "/api/v1/chats/c1"
+        back()
+        assertEquals(NOW, seen.at)
+        web.failing.clear()
+        away()
+        back()
+        assertEquals(2, waiting.count)
+        assertEquals(NOW + 100, seen.at)
+    }
+
+    @Test
+    fun nothing_is_read_while_the_badge_is_away() = test {
+        back()
+        away()
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        join()
+        assertEquals(0, gets("c1"))
+        assertEquals(NOW, seen.at)
+    }
+
+    @Test
+    fun reading_elsewhere_removes_it() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        web.block("c2", permission())
+        blocked("c2")
+        signal("c1", Change.READ)
+        signal("c2", Change.READ)
+        pass()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(listOf("a2"), waiting.items.map { it.id })
+    }
+
+    @Test
+    fun choosing_the_chat_removes_it() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        send(ToPhone.Select("c1"))
+        assertEquals(listOf("a1"), gone)
+        assertEquals(0, waiting.count)
+    }
+
+    @Test
+    fun a_newer_answer_replaces_it() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        finished()
+        web.answered("c1", "Again", NOW + 20, message = "next")
+        finished()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(listOf("a2"), waiting.items.map { it.id })
     }
 }

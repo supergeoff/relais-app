@@ -19,6 +19,7 @@ class FakeWebUi : Dispatcher() {
         val messages = LinkedHashMap<String, JsonObject>()
         var current: String? = null
         var updatedAt = 0L
+        var lastReadAt = 0L
         val runs = mutableListOf<String>()
     }
 
@@ -57,6 +58,31 @@ class FakeWebUi : Dispatcher() {
         target.updatedAt = updatedAt
         target.messages[message] =
             parse("""{"id":"$message","parentId":null,"role":"assistant","done":false,"output":[${calls.joinToString()}]}""")
+        target.current = message
+    }
+
+    /** A chat that ends on an answer to a question asked at [askedAt], in seconds or milliseconds. */
+    fun answered(
+        chat: String,
+        text: String,
+        updatedAt: Long,
+        askedAt: Long = updatedAt - 5,
+        lastReadAt: Long = 0,
+        message: String = "m-$chat",
+        done: Boolean = true,
+        error: Boolean = false,
+        title: String = "Seeded",
+    ) {
+        val target = chats.getOrPut(chat) { Chat(title) }
+        target.updatedAt = updatedAt
+        target.lastReadAt = lastReadAt
+        target.messages["u-$message"] =
+            parse("""{"id":"u-$message","parentId":null,"role":"user","content":"Q","timestamp":$askedAt}""")
+        val failure = if (error) ""","error":{"content":"x"}""" else ""
+        target.messages[message] = parse(
+            """{"id":"$message","parentId":"u-$message","role":"assistant","done":$done,
+            "content":${JsonPrimitive(text)}$failure}""",
+        )
         target.current = message
     }
 
@@ -124,7 +150,11 @@ class FakeWebUi : Dispatcher() {
             path == "/api/v1/chats/" -> reply(
                 JsonArray(
                     chats.entries.sortedBy { it.key }.map { (id, chat) ->
-                        parse("""{"id":"$id","title":${JsonPrimitive(chat.title)},"updated_at":1700000000}""")
+                        val updated = chat.updatedAt.takeIf { it > 0 } ?: 1_700_000_000
+                        parse(
+                            """{"id":"$id","title":${JsonPrimitive(chat.title)},"updated_at":$updated,
+                            "last_read_at":${chat.lastReadAt}}""",
+                        )
                     },
                 ).toString(),
             )
@@ -171,7 +201,8 @@ class FakeWebUi : Dispatcher() {
                 val history = """{"currentId":${JsonPrimitive(chat.current)},"messages":${JsonObject(chat.messages)}}"""
                 val runs = JsonArray(chat.runs.map { JsonPrimitive(it) })
                 reply(
-                    """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"updated_at":${chat.updatedAt},"run_ids":$runs,
+                    """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"updated_at":${chat.updatedAt},
+                    "last_read_at":${chat.lastReadAt},"run_ids":$runs,
                     "chat":{"models":$models,"history":$history}}""",
                 )
             }
