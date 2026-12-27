@@ -34,12 +34,16 @@ fun isNewer(version: String): Boolean {
 }
 
 /** The phone and the call behind it. */
-class Host(val phone: Phone, val talk: Talk)
+class Host(val phone: Phone, val talk: Talk) {
+    /** To follow the signals of the server with [Alerts.follow]. */
+    val alerts get() = phone.alerts
+}
 
 /**
  * Builds the phone of a host, the Mac or Android. [onApproval] is told the chat that waits for an approval,
  * even when the badge is away or elsewhere. [onCall] sees each event of the call before the phone,
  * on the coroutine of the conversation. [store] is that of [session]. [onCue] is that of [Phone].
+ * [seen], [audible] and [unreached] are those of [Alerts].
  */
 fun host(
     scope: CoroutineScope,
@@ -54,6 +58,11 @@ fun host(
     idleAfter: () -> Duration,
     ticks: () -> Long,
     onCue: (Cue) -> Unit = {},
+    seen: Seen = object : Seen {
+        override var at: Long? = null
+    },
+    audible: () -> Boolean = { true },
+    unreached: (chatId: String, on: Boolean) -> Unit = { _, _ -> },
     onApproval: (String) -> Unit = {},
     onCall: (CallEvent) -> Unit = {},
 ): Host {
@@ -94,6 +103,6 @@ fun host(
         idleAfter,
         { accessEnds },
         onCue,
-    )
+    ) { tell, talking, onAlert -> Alerts(scope, web, clock, tell, talking, audible, unreached, onAlert, seen) }
     return Host(phone, talk)
 }

@@ -953,6 +953,14 @@ class AlertsTest {
     }
 
     @Test
+    fun a_delegated_answer_with_only_its_opening_line_spoken_is_announced() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10, spoken = true, delegated = true)
+        finished()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
     fun an_answer_heard_in_its_exchange_stays_quiet() = test {
         back()
         talking += "c1"

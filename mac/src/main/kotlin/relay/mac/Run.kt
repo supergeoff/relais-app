@@ -23,6 +23,7 @@ import relay.call.AudioLine
 import relay.call.CallEvent
 import relay.call.LineSpeaker
 import relay.host
+import relay.webui.Live
 import relay.webui.WebUi
 
 internal const val PORT = 8766
@@ -131,6 +132,13 @@ internal suspend fun relay(
         server = local
         relay.onServer(local)
         scope.launch { phone.messages.collect(local::send) }
+        scope.launch {
+            try {
+                phone.alerts.follow(Live(session, http, relay.ticks).events())
+            } catch (_: SessionExpired) {
+                journal.expired()
+            }
+        }
         out("Relais prêt. Ouvrez la page du simulateur : $PAGE_ORIGIN")
         relay.stop.await()
         return if (broken) 1 else 0

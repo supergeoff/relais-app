@@ -144,7 +144,7 @@ class Engine(
             ticks,
             onCue = onCue,
             onApproval = { chat -> post { approve(of, chat) } },
-            ::onCall,
+            onCall = ::onCall,
         )
 
         private suspend fun model(): String = settings.model ?: found

@@ -34,6 +34,7 @@ import relay.call.callFailure
 import relay.link.Failure
 import relay.link.FromPhone
 import relay.link.Message
+import relay.link.Outcome
 import relay.link.ToPhone
 import relay.webui.NEW_TITLE
 import relay.webui.WebUi
@@ -54,13 +55,19 @@ private val SWITCH_WAIT = 30.seconds
 /** A turn that hears nothing for this long, outside an approval and a delegated work, has failed. */
 private val NO_NEWS = 180.seconds
 private val CONVERSATION_WAIT = 5.seconds
+/** How long after its answer an exchange still counts: the end of the answer is only looked at later. */
+private val JUST_ANSWERED = 15.seconds
 /** The cause of a lost call reaches the phone just after the take that it ended. */
 private val CAUSE_DELAY = 200.milliseconds
 /** 5 minutes of PCM 16 bit mono at 24 kHz. */
 private const val MEMORY = 5 * 60 * 48_000
 
 /** What happened to a take of the badge, for the sound that the host may make of it. */
-enum class Cue { OPEN, SENT, CANCELLED }
+enum class Cue {
+    OPEN, SENT, CANCELLED,
+    /** An alert was given to the badge, and the phone may be heard. */
+    ALERT,
+}
 
 /** One link of the badge, given by [Phone.connected]: what comes through an older one is ignored. */
 class Link internal constructor(internal val trial: Boolean = false) {
@@ -191,9 +198,11 @@ private class Sound(private val real: Speaker) : Speaker {
  * rules of the fictitious phone. One coroutine owns the state: every method goes through its queue, except
  * [output], which first switches the sound from the calling thread.
  * [open] makes the call and its conversation, with the speaker and the listener that the phone gives.
+ * [alerts] makes what tells the badge about Open WebUI, with the ways of the phone to reach it.
  * [ticks] is a monotonic time in milliseconds, for the delays; [clock] gives the dates. [accessEnds] is
  * when the access of the open call expires. [onCue] is told once each new `start` of the badge (unless its
- * take was already sent), the `send` of the take under way and its `discard`, never those of a trial link.
+ * take was already sent), the `send` of the take under way, its `discard` and each alert, never those of a
+ * trial link.
  * It runs on the queue of the phone and must return at once.
  */
 class Phone(
@@ -208,8 +217,18 @@ class Phone(
     private val idleAfter: () -> Duration = { 20.seconds },
     private val accessEnds: () -> Instant? = { null },
     private val onCue: (Cue) -> Unit = {},
+    alerts: (tell: (FromPhone) -> Unit, talking: (chatId: String) -> Boolean, onAlert: () -> Unit) -> Alerts,
 ) {
-    private class Turn(val number: UInt, val choice: Int, var newsAt: Long) {
+    /** The question that a dictated take answers. */
+    private class Dictation(val id: String, val question: Int)
+
+    private class Turn(val number: UInt, val choice: Int, var newsAt: Long, val dictation: Dictation? = null) {
+        /** The chat of the exchange, once there is one. */
+        var chat: String? = null
+        /** Its report is being collected: the voice may not have said everything. */
+        var followed = false
+        /** Its answer was given to the badge. */
+        var answered = false
         var muted = false
         /** Discarded, or of a badge that restarted: nothing of it is said any more. */
         var dropped = false
@@ -287,6 +306,17 @@ class Phone(
     private var pairingUntil: Long? = null
     private var code: UInt? = null
 
+    /** Read by [talking] from the coroutine of the alerts. */
+    @Volatile
+    private var exchanges = emptySet<String>()
+    /** Until when each chat just answered still counts, in [ticks]. */
+    @Volatile
+    private var justAnswered = emptyMap<String, Long>()
+    /** The call that heard a dictated take, as [Call.closings] then: it must not be kept. */
+    private var dictated: Int? = null
+
+    val alerts = alerts(::tell, ::talking) { post { if (linked) cue(Cue.ALERT) } }
+
     init {
         own.launch {
             for ((turn, action) in inbox) {
@@ -298,6 +328,9 @@ class Phone(
                 } catch (error: Exception) {
                     turn?.let { broken(it, error) }
                 }
+                exchanges = if (!linked) emptySet() else (turns + listOfNotNull(mic))
+                    .filter { here(it) && !it.dropped && it.dictation == null && (!it.done || (it.answered && it.followed)) }
+                    .mapNotNullTo(mutableSetOf()) { it.chat }
             }
         }
         own.launch { speaker.idle.collect { post { heardAll() } } }
@@ -312,6 +345,18 @@ class Phone(
     /** [turn] is the one that fails if the [action] does. */
     private fun post(turn: UInt? = null, action: suspend () -> Unit) {
         inbox.trySend(turn to action)
+    }
+
+    /** Sends to the badge in turn; nothing leaves without a link. */
+    fun tell(message: FromPhone) = post { send(message) }
+
+    /** The badge is in an exchange with this chat, or just was answered there. From any thread. */
+    internal fun talking(chatId: String) =
+        chatId in exchanges || justAnswered[chatId]?.let { ticks() < it } == true
+
+    private fun answeredIn(chatId: String) {
+        val now = ticks()
+        justAnswered = justAnswered.filterValues { it > now } + (chatId to now + JUST_ANSWERED.inWholeMilliseconds)
     }
 
     /**
@@ -339,6 +384,7 @@ class Phone(
             syncVoice()
             send(FromPhone.PairingCode(code))
             refresh()
+            alerts.linked(!opening.trial)
         }
         return opening
     }
@@ -348,6 +394,7 @@ class Phone(
         if (link === this.link && linked) {
             linked = false
             lostAt = ticks()
+            alerts.linked(false)
         }
     }
 
@@ -358,6 +405,7 @@ class Phone(
             is ToPhone.Send -> message.turn
             is ToPhone.Discard -> message.turn
             is ToPhone.Mute -> message.turn
+            is ToPhone.Dictate -> message.turn
             else -> null
         }
         post(turn) {
@@ -369,7 +417,10 @@ class Phone(
                 is ToPhone.Mute -> mute(message.turn)
                 // Its failure is that of the turn said again.
                 ToPhone.Replay -> answered?.let { number -> post(number) { replay(number) } }
-                is ToPhone.Select -> select(message.id)
+                is ToPhone.Select -> {
+                    alerts.receive(message)
+                    select(message.id)
+                }
                 ToPhone.NewConversation -> select(null)
                 ToPhone.AskMessages -> send(FromPhone.Messages(shown))
                 ToPhone.ForgetPhone -> forget()
@@ -379,10 +430,14 @@ class Phone(
                 is ToPhone.Hello -> Unit
                 // The Bluetooth layer keeps it.
                 is ToPhone.Battery -> Unit
-                // The alerts are not routed yet.
-                is ToPhone.AlertReceived, is ToPhone.OpenAlert, is ToPhone.Choose,
-                is ToPhone.Decide, is ToPhone.Dictate, is ToPhone.Awake,
-                -> Unit
+                is ToPhone.AlertReceived, is ToPhone.OpenAlert, is ToPhone.Choose, is ToPhone.Decide ->
+                    alerts.receive(message)
+                is ToPhone.Dictate -> start(message.turn, Dictation(message.id, message.question))
+                is ToPhone.Awake -> if (message.on) {
+                    // The timer may have been stopped meanwhile.
+                    rest()
+                    refresh()
+                }
             }
         }
     }
@@ -446,9 +501,11 @@ class Phone(
         syncVoice()
     }
 
-    private suspend fun start(number: UInt) {
+    private suspend fun start(number: UInt, dictation: Dictation? = null) {
         if (number == lastStart) return
         stopReplay()
+        // The timer may have been stopped meanwhile.
+        rest()
         lastStart = number
         // A take that is already over has no microphone to announce.
         if (link?.sent != number) cue(Cue.OPEN)
@@ -461,7 +518,8 @@ class Phone(
         sound.forget()
         syncPhone()
         turns.forEach { it.muted = true }
-        val turn = Turn(number, choice, ticks())
+        val turn = Turn(number, choice, ticks(), dictation)
+        turn.chat = currentId
         mic = turn
         // While a question ends in the conversation left, this one waits for the new one.
         if (turn.choice == applied) begin() else turn.held = ByteArrayOutputStream()
@@ -499,6 +557,7 @@ class Phone(
     }
 
     private fun transcribe(turn: Turn) {
+        if (turn.dictation != null) dictated = call.closings
         // Started at once: the call must end this take before a following `start` opens another one.
         own.launch(start = CoroutineStart.UNDISPATCHED) {
             val take = try {
@@ -516,12 +575,53 @@ class Phone(
     private suspend fun taken(turn: Turn, take: Take) {
         if (turn.dropped || turn.done) return
         turn.newsAt = ticks()
+        turn.dictation?.let { return dictation(turn, it, take) }
         when (take) {
             is Take.Understood -> understood(turn, take)
             Take.NotUnderstood -> finish(turn, FromPhone.Failed(turn.number, Failure.NotUnderstood))
             Take.Unavailable ->
                 finish(turn, FromPhone.Failed(turn.number, turn.lost ?: Failure.VoiceUnavailable))
         }
+    }
+
+    /** The sentence goes to the request alone: neither to the conversation nor to the badge. */
+    private suspend fun dictation(turn: Turn, dictation: Dictation, take: Take) {
+        turn.done = true
+        turns.remove(turn)
+        activeAt = ticks()
+        if (take == Take.Unavailable) {
+            result(dictation, outcome(turn.lost ?: Failure.VoiceUnavailable))
+        } else {
+            val text = (take as? Take.Understood)?.text
+            val badge = session
+            own.launch {
+                // Null when another question follows: its alert says so.
+                val outcome = alerts.dictated(dictation.id, dictation.question, text) ?: return@launch
+                post { if (session == badge) result(dictation, outcome) }
+            }
+        }
+        forgetDictation()
+    }
+
+    private fun result(dictation: Dictation, outcome: Outcome) = send(FromPhone.AlertResult(dictation.id, outcome))
+
+    private fun outcome(failure: Failure) = when (failure) {
+        Failure.NoNetwork -> Outcome.NoNetwork
+        Failure.SessionExpired -> Outcome.SessionExpired
+        else -> Outcome.Failed
+    }
+
+    /** Closes the call that heard a dictated sentence, once nothing else needs it. */
+    private suspend fun forgetDictation() {
+        val heard = dictated ?: return
+        val needed = mic != null || voice != null || switches.isNotEmpty() ||
+            turns.any { !it.dropped && !it.approval && (!it.done || it.followed) }
+        if (needed) return
+        dictated = null
+        // Else that call is already gone.
+        if (call.closings != heard) return
+        call.close()
+        closeCall()
     }
 
     private suspend fun understood(turn: Turn, take: Take.Understood) {
@@ -534,6 +634,7 @@ class Phone(
             ?: return finish(turn, FromPhone.Failed(turn.number, Failure.VoiceUnavailable))
         // Muted before it was understood, or already followed by another take.
         if (turn.muted || turn.number != lastStart || !here(turn)) conversation.mute()
+        turn.followed = true
         own.launch {
             events.collect { event -> post(turn.number) { happened(turn, event) } }
             post(turn.number) { reported(turn) }
@@ -547,6 +648,8 @@ class Phone(
             finish(turn, FromPhone.Failed(turn.number, Failure.ModelFailed))
         }
         turn.done = true
+        turn.followed = false
+        if (turn.answered && linked) turn.chat?.let(::answeredIn)
         turns.remove(turn)
         refresh()
     }
@@ -555,11 +658,14 @@ class Phone(
         if (turn.dropped) return
         turn.newsAt = ticks()
         when (event) {
-            is TurnEvent.Current -> if (here(turn)) {
-                currentId = event.id
-                title = titled(event.title)
-                send(FromPhone.Current(currentId, title))
-                refresh()
+            is TurnEvent.Current -> {
+                turn.chat = event.id
+                if (here(turn)) {
+                    currentId = event.id
+                    title = titled(event.title)
+                    send(FromPhone.Current(currentId, title))
+                    refresh()
+                }
             }
             is TurnEvent.Spoken -> {
                 if (event.on) {
@@ -586,6 +692,10 @@ class Phone(
                     if (turn.number == lastStart) answered = turn.number
                     val (text, cut) = shorten(plain(event.text), TEXT_LIMIT)
                     finish(turn, FromPhone.Answer(turn.number, text, cut))
+                    if (linked) {
+                        turn.answered = true
+                        turn.chat?.let(::answeredIn)
+                    }
                     syncPhone()
                 } else {
                     turn.done = true
@@ -680,8 +790,9 @@ class Phone(
         voice = null
         syncVoice()
         val asking = turns.any { !it.done && !it.dropped && !it.delegated }
-        val open = mic
-        mic = null
+        // A dictated take is not of the conversation left.
+        val open = mic?.takeIf { it.dictation == null }
+        if (open != null) mic = null
         if (open != null && open.held == null) {
             // Closing the call would lose the answer still awaited: the open take is ended and ignored.
             if (asking) own.launch(start = CoroutineStart.UNDISPATCHED) { call.endTake() } else call.discard()
@@ -743,6 +854,7 @@ class Phone(
     /** Nothing of the turns under way is said any more, and the conversation chosen is taken at once. */
     private suspend fun abandon() {
         leave()
+        mic = null
         turns.forEach { it.dropped = true }
         conversation.interrupt()
         call.close()
@@ -793,7 +905,12 @@ class Phone(
             }
         }
         turns.filter { !it.done && !it.dropped && !it.delegated && longSince(it.newsAt, NO_NEWS) }.forEach {
-            finish(it, FromPhone.Failed(it.number, Failure.VoiceUnavailable))
+            val dictation = it.dictation
+            if (dictation == null) {
+                finish(it, FromPhone.Failed(it.number, Failure.VoiceUnavailable))
+            } else {
+                result(dictation, Outcome.Failed)
+            }
             it.dropped = true
         }
         if (linked && listDay != null && listDay != today()) refresh()
@@ -804,6 +921,7 @@ class Phone(
 
     /** What is done in a pause: renewing the call, closing it, then leaving the conversation. */
     private suspend fun rest() {
+        forgetDictation()
         val busy = mic != null || voice != null || switches.isNotEmpty() ||
             turns.any { !it.done && !it.approval && !it.dropped }
         if (busy) return
@@ -863,11 +981,16 @@ class Phone(
     /** An action of turn [number] failed: that turn ends, and its call with it. */
     private suspend fun broken(number: UInt, error: Exception) {
         // A turn already answered has left the list: replaying it can still fail.
-        turn(number)?.let {
+        val broken = turn(number)?.also {
             it.dropped = true
             if (it === mic) mic = null
         }
-        send(FromPhone.Failed(number, callFailure(error)))
+        val dictation = broken?.dictation
+        if (dictation == null) {
+            send(FromPhone.Failed(number, callFailure(error)))
+        } else {
+            result(dictation, outcome(callFailure(error)))
+        }
         voice = null
         replayEnd = null
         syncVoice()

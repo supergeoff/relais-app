@@ -77,6 +77,8 @@ class FakeWebUi : Dispatcher() {
         error: Boolean = false,
         title: String = "Seeded",
         spoken: Boolean = false,
+        /** What was spoken announced a delegated work: its answer came after. */
+        delegated: Boolean = false,
     ) {
         val target = chats.getOrPut(chat) { Chat(title) }
         target.updatedAt = updatedAt
@@ -84,7 +86,8 @@ class FakeWebUi : Dispatcher() {
         target.messages["u-$message"] =
             parse("""{"id":"u-$message","parentId":null,"role":"user","content":"Q","timestamp":$askedAt}""")
         val failure = if (error) ""","error":{"content":"x"}""" else ""
-        val speech = if (spoken) ""","meta":{"voice":{"speech":[{"item_id":"i","transcript":"Done"}]}}""" else ""
+        val call = if (delegated) ""","function_call_id":"f"""" else ""
+        val speech = if (spoken) ""","meta":{"voice":{"speech":[{"item_id":"i","transcript":"Done"}]$call}}""" else ""
         target.messages[message] = parse(
             """{"id":"$message","parentId":"u-$message","role":"assistant","done":$done,
             "content":${JsonPrimitive(text)}$failure$speech}""",

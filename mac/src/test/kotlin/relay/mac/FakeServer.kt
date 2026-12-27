@@ -147,6 +147,8 @@ class FakeServer(private val clock: TestClock) : Dispatcher() {
                 """{"session_id":"s","token":"$token","expires_at":$expires,"refresh_token":"secret-refresh-${tokens.size}"}""",
             )
         }
+        // The signals are not played here: the relay tries again later.
+        if (path == "/ws/socket.io/") return reply("{}", 404)
         if (!valid(request.headers["Authorization"]?.removePrefix("Bearer "))) {
             problems += "bad token on $path"
             return reply("{}", 401)

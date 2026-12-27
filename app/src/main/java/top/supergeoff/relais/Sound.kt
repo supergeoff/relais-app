@@ -74,11 +74,12 @@ class Sound(context: Context, private val settings: Settings, private val badge:
 
     /** Chimes are played one at a time, away from the queue of the phone. */
     private val beeps = Executors.newSingleThreadExecutor()
-    private val chimes = Cue.entries.associateWith { cue ->
+    /** An alert has no chime yet. */
+    private val chimes = (Cue.entries - Cue.ALERT).associateWith { cue ->
         val file = when (cue) {
             Cue.OPEN -> R.raw.open
             Cue.SENT -> R.raw.sent
-            Cue.CANCELLED -> R.raw.cancelled
+            else -> R.raw.cancelled
         }
         chimeSamples(this.context.resources.openRawResource(file).use { it.readBytes() })
     }
@@ -125,6 +126,7 @@ class Sound(context: Context, private val settings: Settings, private val badge:
 
     /** The chime of [cue], if the beep is set on the phone. From any thread, returns at once. */
     fun chime(cue: Cue) {
+        if (cue !in chimes) return
         val since = System.nanoTime()
         val number = asked.incrementAndGet()
         // Refused once closed.

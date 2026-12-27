@@ -3,6 +3,7 @@ package relay
 import java.text.Normalizer
 import java.time.Clock
 import java.util.Locale
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -12,6 +13,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -152,6 +156,10 @@ class Alerts(
     private var failures = 0
     private var numbers = 0
     private var alerts = 0
+    private val running = MutableStateFlow(0)
+
+    /** How many delays are running: a phone that suspends its processor meanwhile would stretch them. */
+    val delays = running.asStateFlow()
 
     init {
         own.launch {
@@ -169,6 +177,15 @@ class Alerts(
 
     private fun post(action: () -> Unit) {
         inbox.trySend(action)
+    }
+
+    private suspend fun pause(time: Duration) {
+        running.update { it + 1 }
+        try {
+            delay(time)
+        } finally {
+            running.update { it - 1 }
+        }
     }
 
     /** Until cancelled. */
@@ -255,7 +272,7 @@ class Alerts(
     private fun settle(chatId: String) {
         settling.remove(chatId)?.cancel()
         settling[chatId] = own.launch {
-            delay(SETTLE)
+            pause(SETTLE)
             post {
                 settling -= chatId
                 // What ends while the badge is away is caught up on its return.
@@ -321,7 +338,7 @@ class Alerts(
         failures++
         if (!retry) return
         own.launch {
-            delay(RETRY)
+            pause(RETRY)
             post { catchUp(retry = false) }
         }
     }
@@ -351,7 +368,10 @@ class Alerts(
         if (entries[chatId] is Blocked || pendingRequest(chatId, chat) != null) return
         // Heard on the badge: what the exchange writes to the chat must not make it new again.
         if (talking(chatId)) return remember(messageId)
-        if (messageId in announced || message["meta"].field("voice").field("speech").items().isNotEmpty()) return
+        // With a delegation, what was spoken only announced the work: the answer came after.
+        val voice = message["meta"].field("voice")
+        val said = voice.field("function_call_id") == null && voice.field("speech").items().isNotEmpty()
+        if (messageId in announced || said) return
         val updatedAt = summary.updatedAt
         if ((read || summary.lastReadAt >= updatedAt) && (missed || !long(chat, updatedAt))) return
         remember(messageId)
@@ -389,7 +409,7 @@ class Alerts(
                 (waiting.orEmpty() + blocked).distinct().forEach(::read)
             }
             if (waiting == null && retry) {
-                delay(RETRY)
+                pause(RETRY)
                 post { join(retry = false) }
             }
         }
@@ -441,7 +461,7 @@ class Alerts(
                 (entries[chatId] as? Blocked)?.let { if (gone) forgetIfDeleted(it) }
                 if (retry) {
                     own.launch {
-                        delay(RETRY)
+                        pause(RETRY)
                         post { read(chatId) }
                     }
                 }
@@ -493,7 +513,7 @@ class Alerts(
         // Only a blocked chat is worth a notification on the phone.
         if (entry is Blocked) {
             entry.timer = own.launch {
-                delay(UNREACHED)
+                pause(UNREACHED)
                 post {
                     if (current(entry) && !entry.received) {
                         entry.reported = true
@@ -505,7 +525,7 @@ class Alerts(
         if (grouping) return
         grouping = true
         own.launch {
-            delay(GROUP)
+            pause(GROUP)
             post(::announce)
         }
     }
