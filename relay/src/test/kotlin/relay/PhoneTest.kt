@@ -1516,6 +1516,63 @@ class PhoneTest {
     }
 
     @Test
+    fun an_alert_waits_for_the_microphone() = phoneTest {
+        connect()
+        send(ToPhone.Start(1u))
+        blocked()
+        assertEquals(listOf(Cue.OPEN), cues)
+        send(ToPhone.Discard(1u))
+        pass(1_000)
+        pass(1_000)
+        assertEquals(listOf(Cue.OPEN, Cue.CANCELLED, Cue.ALERT), cues)
+    }
+
+    @Test
+    fun an_alert_waits_for_the_end_of_the_voice() = phoneTest {
+        connect()
+        answer(ask(1))
+        blocked()
+        assertTrue(Cue.ALERT !in cues)
+        speaker.finish()
+        pass(1_000)
+        assertEquals(1, cues.count { it == Cue.ALERT })
+    }
+
+    @Test
+    fun work_left_in_another_conversation_does_not_hold_an_alert() = phoneTest {
+        connect()
+        delegate(ask(1))
+        send(ToPhone.NewConversation)
+        pass(1_000)
+        blocked()
+        pass(1_000)
+        assertEquals(1, cues.count { it == Cue.ALERT })
+    }
+
+    @Test
+    fun a_held_alert_that_no_longer_waits_is_not_heard() = phoneTest {
+        connect()
+        send(ToPhone.Start(1u))
+        blocked()
+        fake.block("c1")
+        events.tryEmit(LiveEvent.Changed("c1", null, Change.OUTPUT))
+        pass(1_000)
+        send(ToPhone.Discard(1u))
+        pass(1_000)
+        assertTrue(Cue.ALERT !in cues)
+    }
+
+    @Test
+    fun a_held_alert_is_dropped_with_the_link() = phoneTest {
+        connect()
+        send(ToPhone.Start(1u))
+        blocked()
+        phone.lost(link)
+        pass(15_000)
+        assertTrue(Cue.ALERT !in cues)
+    }
+
+    @Test
     fun an_alert_is_heard_and_an_answer_to_it_goes_through() = phoneTest {
         connect()
         blocked()

@@ -117,6 +117,10 @@ class Engine(
     /** Changes with the account: the session of an earlier one reads and writes nothing any more. */
     private var generation = 0
 
+    /** Whether the account just signed in may be another one than that of [Settings.alertsSeen]. */
+    @Volatile
+    private var unconfirmed = false
+
     /** The link of the badge that is there, which is never a trial. */
     private var real: Link? = null
 
@@ -187,9 +191,9 @@ class Engine(
         val signed = base is Account.In
         return object : Seen {
             override var at: Long?
-                get() = settings.alertsSeen
+                get() = if (unconfirmed) null else settings.alertsSeen
                 set(value) = synchronized(lock) {
-                    if (signed && of == generation && value != settings.alertsSeen) settings.alertsSeen = value
+                    if (signed && !unconfirmed && of == generation && value != settings.alertsSeen) settings.alertsSeen = value
                 }
         }
     }
@@ -501,6 +505,7 @@ class Engine(
         // The name of before stays until the server tells the new one, which is compared with it.
         if (moved || settings.account == null) settings.account = ""
         base = Account.In("", new.server)
+        unconfirmed = !moved && !settings.account.isNullOrEmpty()
         build()
         val host = current
         scope.launch {
@@ -518,9 +523,18 @@ class Engine(
             val name = of.session.accountName()
             // An account that expired stays so until the next sign-in.
             if (of !== current || base !is Account.In) return
-            // A model chosen with another account may not exist for this one.
-            if (!settings.account.isNullOrEmpty() && settings.account != name) settings.model = null
+            // A model chosen with another account may not exist for this one, and its last look is not ours.
+            val other = !settings.account.isNullOrEmpty() && settings.account != name
+            if (other) {
+                settings.model = null
+                settings.alertsSeen = null
+            }
             settings.account = name
+            if (unconfirmed) {
+                unconfirmed = false
+                // Joined again: the date left alone meanwhile is now read and written.
+                post { if (running != null) restart() }
+            }
             base = Account.In(name, of.session.server())
             if (waiting == null) publish()
             val version = of.session.serverVersion()

@@ -268,6 +268,23 @@ class EngineTest {
         return fake.lives[connection]
     }
 
+    /**
+     * The connection that stays after a sign-in, which makes one with the new account and one more once
+     * its name is known. A slow machine ends the first of the two before it joins.
+     */
+    private suspend fun settledLive(): LiveSide = withTimeout(PATIENCE) {
+        var last: LiveSide? = null
+        while (last == null) {
+            val count = fake.lives.size
+            delay(500)
+            val sides = fake.lives.toList()
+            last = sides.last().takeIf { side ->
+                sides.size == count && count > 1 && side.joined && !side.ended && sides.dropLast(1).all { it.ended }
+            }
+        }
+        last
+    }
+
     private fun pending(chat: String) =
         web.block(chat, """{"type":"function_call","call_id":"t","name":"x","arguments":"{}","status":"pending"}""")
 
@@ -300,11 +317,12 @@ class EngineTest {
         val first = live(0)
         engine.signInNow()
         until { first.ended }
-        val second = live(1)
+        val last = settledLive()
+        val count = fake.lives.size
         engine.signOut()
-        until { second.ended }
+        until { last.ended }
         delay(200)
-        assertEquals(2, fake.lives.size)
+        assertEquals(count, fake.lives.size)
         assertFalse(engine.live.value)
     }
 
@@ -808,6 +826,38 @@ class EngineTest {
         engine.signInNow()
         assertEquals("Ann", settings.account)
         assertNull(settings.model)
+    }
+
+    @Test
+    fun anotherAccountOfTheSameServerForgetsTheLastLook() = runBlocking<Unit> {
+        signedIn()
+        settings.account = "Bob"
+        settings.alertsSeen = 123
+        engine().signInNow()
+        until { settings.account == "Ann" }
+        assertNull(settings.alertsSeen)
+    }
+
+    @Test
+    fun anotherAccountIsDatedAgainOnceItsNameIsKnown() = runBlocking<Unit> {
+        signedIn()
+        settings.account = "Bob"
+        settings.alertsSeen = 123
+        val engine = engine()
+        engine.watch(true)
+        engine.take(Recorder(), "s1")
+        live(0)
+        engine.signInNow()
+        until { settings.alertsSeen.let { it != null && it != 123L } }
+    }
+
+    @Test
+    fun theSameAccountKeepsTheLastLook() = runBlocking<Unit> {
+        signedIn()
+        settings.alertsSeen = 123
+        engine().signInNow()
+        delay(300)
+        assertEquals(123L, settings.alertsSeen)
     }
 
     @Test

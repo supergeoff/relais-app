@@ -83,6 +83,8 @@ class App : Application() {
     /** Notifies what the user must see, and starts the service when the account needs it. */
     private fun follow(engine: Engine, main: Handler) {
         val notices = Notices(this)
+        // Those of an earlier run: what still blocks is notified again.
+        notices.clear()
         // Subscribed before any badge or trial: an approval is told only once.
         watching.launch(start = CoroutineStart.UNDISPATCHED) {
             engine.events.collect {

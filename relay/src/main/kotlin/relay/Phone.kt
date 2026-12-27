@@ -315,7 +315,12 @@ class Phone(
     /** The call that heard a dictated take, as [Call.closings] then: it must not be kept. */
     private var dictated: Int? = null
 
-    val alerts = alerts(::tell, ::talking) { post { if (linked) cue(Cue.ALERT) } }
+    /** How many wait, as last told to the badge. */
+    private var waiting = 0
+    /** An alert to be heard once the exchange is over. */
+    private var alertHeld = false
+
+    val alerts = alerts(::tell, ::talking) { post { if (linked) alertHeld = true; soundAlert() } }
 
     init {
         own.launch {
@@ -348,7 +353,19 @@ class Phone(
     }
 
     /** Sends to the badge in turn; nothing leaves without a link. */
-    fun tell(message: FromPhone) = post { send(message) }
+    fun tell(message: FromPhone) = post {
+        if (message is FromPhone.Waiting) waiting = message.count
+        send(message)
+    }
+
+    /** Never over the microphone or an answer; dropped once nothing waits or the badge is gone. */
+    private fun soundAlert() {
+        if (!alertHeld) return
+        val busy = mic != null || voice != null || turns.any { here(it) && !it.done && !it.approval && !it.dropped }
+        if (linked && waiting > 0 && busy) return
+        alertHeld = false
+        if (linked && waiting > 0) cue(Cue.ALERT)
+    }
 
     /** The badge is in an exchange with this chat, or just was answered there. From any thread. */
     internal fun talking(chatId: String) =
@@ -394,6 +411,7 @@ class Phone(
         if (link === this.link && linked) {
             linked = false
             lostAt = ticks()
+            alertHeld = false
             alerts.linked(false)
         }
     }
@@ -921,6 +939,7 @@ class Phone(
         }
         if (linked && listDay != null && listDay != today()) refresh()
         rest()
+        soundAlert()
     }
 
     private fun today() = clock.instant().atZone(zone).toLocalDate()

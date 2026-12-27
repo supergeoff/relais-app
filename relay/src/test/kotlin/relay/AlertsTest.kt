@@ -457,7 +457,10 @@ class AlertsTest {
         web.block("c2", permission())
         blocked("c1")
         blocked("c2")
-        assertEquals(Outcome.AlreadyHandled, dictate("a1", 1, "Today"))
+        // Another question than the one asked: that one is shown again.
+        assertNull(dictate("a1", 1, "Today"))
+        assertEquals(false, shown.last().sound)
+        assertEquals(0, asked.index)
         assertEquals(Outcome.Failed, dictate("a2", 0, "oui"))
         assertEquals(Outcome.AlreadyHandled, dictate("a9", 0, "oui"))
         // Not the last question: the next one is the reply.
@@ -715,6 +718,34 @@ class AlertsTest {
         assertEquals(listOf("a1" to 1), shown.map { it.id to (it.ask as AlertAsk.Question).index })
         assertEquals(false, shown.single().sound)
         assertEquals(emptyList(), results)
+    }
+
+    @Test
+    fun a_dictation_for_an_answered_question_shows_the_current_one_again() = test {
+        web.block("c1", THREE)
+        blocked()
+        send(ToPhone.Choose("a1", 0, 0))
+        heard.clear()
+        assertNull(dictate("a1", 0, "car"))
+        assertEquals(listOf("a1" to 1), shown.map { it.id to (it.ask as AlertAsk.Question).index })
+        assertEquals(emptyList(), results)
+    }
+
+    @Test
+    fun an_answer_read_while_the_server_was_away_is_dropped_on_its_return() = test {
+        link()
+        web.answered("c1", "Done", NOW + 10)
+        signal("c1", Change.FINISHED)
+        web.answered("c2", "Long", NOW + 10, askedAt = NOW - 100, lastReadAt = NOW + 10)
+        signal("c2", Change.FINISHED)
+        pass(10_000)
+        pass()
+        assertEquals(2, waiting.count)
+        web.answered("c1", "Done", NOW + 10, lastReadAt = NOW + 20)
+        join()
+        // The long one was already read when it was announced.
+        assertEquals(1, waiting.count)
+        assertEquals(1, gone.size)
     }
 
     @Test

@@ -125,6 +125,8 @@ class Alerts(
         chatId: String,
         val messageId: String,
         val text: String,
+        /** When the chat had been read, as it was announced. */
+        val lastReadAt: Long,
         title: String,
         updatedAt: Long,
     ) : Entry(id, number, chatId, title, updatedAt)
@@ -320,6 +322,7 @@ class Alerts(
             }
             post {
                 catching = false
+                recent?.forEach(::dropIfRead)
                 if (linked) {
                     chats.forEach { (summary, chat) ->
                         look(chat, summary, read = summary.id in readMeanwhile, missed = true)
@@ -337,6 +340,12 @@ class Alerts(
                 }
             }
         }
+    }
+
+    /** Read elsewhere since it was announced, maybe while the server could not say so. */
+    private fun dropIfRead(chat: ChatSummary) {
+        val known = entries[chat.id] as? Finished ?: return
+        if (chat.lastReadAt > known.lastReadAt && chat.lastReadAt >= known.updatedAt) drop(known)
     }
 
     /** Something could not be read: it is caught up once, shortly after. */
@@ -385,7 +394,7 @@ class Alerts(
         val failed = answerState(message) == AnswerState.Failed
         val text = plain(visibleText(message)).ifEmpty { if (failed) MODEL_FAILED else "" }
         ++numbers
-        add(Finished("$run$numbers", numbers, chatId, messageId, shorten(text, BEGINNING).first, titled(chat.string("title")), updatedAt))
+        add(Finished("$run$numbers", numbers, chatId, messageId, shorten(text, BEGINNING).first, summary.lastReadAt, titled(chat.string("title")), updatedAt))
     }
 
     private fun remember(messageId: String) {
@@ -676,7 +685,11 @@ class Alerts(
         val entry = byId(id)
         if (entry == null || id in resolving) return done(Outcome.AlreadyHandled)
         val ask = (entry as? Blocked)?.request?.ask as? Ask.Questions ?: return done(Outcome.Failed)
-        if (question != entry.answers.size) return done(Outcome.AlreadyHandled)
+        if (question != entry.answers.size) {
+            // As for a choice: the badge missed the next question.
+            tell(alert(entry, false))
+            return done(null)
+        }
         received(entry)
         if (text.isNullOrBlank()) return done(Outcome.NotUnderstood)
         val answer = heard(ask.list[question], text) ?: return done(Outcome.Choose)
