@@ -49,13 +49,15 @@ private fun decision(action: String, ask: Ask): Reply? = when (ask) {
 
 /**
  * Applies [action] to the only request that waits. Returns the exit status. A request noted in [sent]
- * is left alone: its reply may have been lost, and a decision is not sent a second time.
+ * is left alone: its reply may have been lost, and a decision is not sent a second time. With
+ * [expected], as a chat and a call, no other request is answered.
  */
 internal suspend fun reply(
     web: WebUi,
     action: String,
     out: (String) -> Unit,
     sent: MutableSet<Pair<String, String>> = mutableSetOf(),
+    expected: Pair<String, String>? = null,
 ): Int {
     fun refuse(why: String): Int {
         out("Refusé : $why.")
@@ -64,6 +66,9 @@ internal suspend fun reply(
     val requests = web.waiting().mapNotNull { web.pending(it) }
     val request = requests.singleOrNull()
         ?: return refuse(if (requests.isEmpty()) "aucune demande en attente" else "plusieurs demandes en attente")
+    if (expected != null && expected != request.chatId to request.callId) {
+        return refuse("la demande en attente n'est pas celle affichée")
+    }
     // Read after the request: the title is the one of the chat as it is now.
     val title = (web.chat(request.chatId)["title"] as? JsonPrimitive)?.contentOrNull
     if (title?.startsWith(TRIAL_TITLE) != true) {
@@ -84,30 +89,37 @@ internal suspend fun alerts(live: Live, web: WebUi, clock: Clock, out: (String) 
     val times = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(clock.zone)
     fun say(text: String) = out("${times.format(clock.instant())} $text")
     val sent = mutableSetOf<Pair<String, String>>()
+    // An HTTP read marks the account as active: an output only reads a chat where something waits.
+    val waiting = mutableSetOf<String>()
 
     /** A read that fails now may pass at the next signal. Only the status is shown: no address, no text. */
-    suspend fun attempt(failed: String, block: suspend () -> Unit) {
+    suspend fun attempt(failed: () -> String, block: suspend () -> Unit) {
         try {
             block()
         } catch (failure: ServerError) {
-            say("$failed (HTTP ${failure.status})")
+            say("${failed()} (HTTP ${failure.status})")
         } catch (_: ServerUnreachable) {
-            say("$failed (le serveur ne répond pas)")
+            say("${failed()} (le serveur ne répond pas)")
         }
     }
 
     suspend fun read(chatId: String) {
         val id = short(chatId)
-        attempt("$id : lecture impossible") {
+        attempt({ "$id : lecture impossible" }) {
             val request = web.pending(chatId)
+            if (request == null) waiting.remove(chatId) else waiting.add(chatId)
             val waits = when (val ask = request?.ask) {
                 null -> "plus rien en attente"
                 is Ask.Questions -> "question (${ask.list.size})"
                 is Ask.Permission -> "autorisation"
             }
             say("$id : $waits")
-            if (action != null && request != null && chatId to request.callId !in sent) {
-                attempt("$id : réponse non confirmée") { reply(web, action, ::say, sent) }
+            val displayed = request?.let { chatId to it.callId }
+            if (action != null && displayed != null && displayed !in sent) {
+                // Noted in [sent] right before the decision leaves.
+                attempt({ if (displayed in sent) "$id : réponse non confirmée" else "$id : rien envoyé, lecture impossible" }) {
+                    reply(web, action, ::say, sent, displayed)
+                }
             }
         }
     }
@@ -116,7 +128,11 @@ internal suspend fun alerts(live: Live, web: WebUi, clock: Clock, out: (String) 
         when (event) {
             LiveEvent.Joined -> {
                 say("connecté")
-                attempt("lecture des demandes impossible") { web.waiting().forEach { read(it) } }
+                attempt({ "lecture des demandes impossible" }) {
+                    val listed = web.waiting()
+                    waiting.retainAll(listed.toSet())
+                    listed.forEach { read(it) }
+                }
             }
             LiveEvent.Lost -> say("coupure")
             // The event may be late: only the chat says what it waits for now.
@@ -129,7 +145,9 @@ internal suspend fun alerts(live: Live, web: WebUi, clock: Clock, out: (String) 
                 }
                 say("$kind ${short(event.chatId)}")
                 // A read after the end would mark the account as active.
-                if (event.change == Change.BLOCKED || event.change == Change.OUTPUT) read(event.chatId)
+                if (event.change == Change.BLOCKED || (event.change == Change.OUTPUT && event.chatId in waiting)) {
+                    read(event.chatId)
+                }
             }
         }
     }

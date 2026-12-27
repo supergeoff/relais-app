@@ -11,6 +11,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -27,6 +28,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import relay.account.Session
+import relay.account.SessionExpired
 import relay.account.Stored
 import relay.webui.Live
 import relay.webui.WebUi
@@ -46,7 +48,7 @@ private fun response(body: String, code: Int = 200) = MockResponse.Builder().cod
 
 /** The chats, the list of those that wait and the socket of one Open WebUI. */
 private class Alerting : Dispatcher() {
-    class Chat(val call: String?, val title: String)
+    class Chat(val call: String?, val title: String, val listed: Boolean)
 
     val chats = LinkedHashMap<String, Chat>()
     val resolved = CopyOnWriteArrayList<Pair<String, String>>()
@@ -57,18 +59,19 @@ private class Alerting : Dispatcher() {
     @Volatile var waitingCode = 200
     val listings = java.util.concurrent.atomic.AtomicInteger()
 
-    fun chat(id: String, call: String?, title: String = "Essai badge secret") {
-        chats[id] = Chat(call, title)
+    fun chat(id: String, call: String?, title: String = "Essai badge secret", listed: Boolean = true) {
+        chats[id] = Chat(call, title, listed)
     }
 
     override fun dispatch(request: RecordedRequest): MockResponse {
         val path = request.url.encodedPath
         if (path.startsWith("/ws/")) return MockResponse.Builder().webSocketUpgrade(socket()).build()
         if (path == "/api/v1/activity/waiting") {
-            val items = chats.filterValues { it.call != null }.keys.joinToString(",") { """{"id":"$it"}""" }
+            val items = chats.filterValues { it.call != null && it.listed }.keys.joinToString(",") { """{"id":"$it"}""" }
             listings.incrementAndGet()
             return response("""{"items":[$items]}""", waitingCode)
         }
+        if (path.endsWith("/sessions/refresh")) return response("{}", 401)
         if (path.endsWith("/resolve")) {
             resolved += path to request.body!!.utf8()
             return response("""{"status":true}""", resolveCode)
@@ -329,5 +332,118 @@ class AlertsTest {
         refused(questions(other = false), "autre")
         assertEquals(List(6) { "Refusé : cette action ne correspond pas à la demande." }, lines.toList())
         assertEquals(0, alerting.resolved.size)
+    }
+
+    @Test
+    fun anOutputReadsAChatOnlyWhileSomethingWaitsInIt() {
+        alerting.chat(FIRST, null)
+        listening {
+            val socket = joined()
+            fun output() = socket.signal(FIRST, "chat:completion", """{"output":[]}""")
+            output()
+            socket.signal(FIRST, "chat:completion", """{"done":true}""")
+            lines(3)
+            assertEquals(0, alerting.reads.size)
+            alerting.chat(FIRST, PERMISSION)
+            socket.blocked(FIRST)
+            lines(5)
+            alerting.chat(FIRST, null)
+            output()
+            lines(7)
+            assertEquals(2, alerting.reads.size)
+            output()
+            socket.signal(FIRST, "chat:completion", """{"done":true}""")
+            lines(9)
+            assertEquals(2, alerting.reads.size)
+        }
+    }
+
+    @Test
+    fun aChatListedAtTheJoinIsReadAgainOnItsOutput() {
+        alerting.chat(FIRST, PERMISSION)
+        listening {
+            val socket = socket()
+            lines(2)
+            socket.signal(FIRST, "chat:completion", """{"output":[]}""")
+            lines(4)
+            assertEquals(2, alerting.reads.size)
+        }
+    }
+
+    private fun refusedWhileListening(action: String, line: String, arrive: () -> Unit) {
+        listening(action) {
+            val socket = joined()
+            arrive()
+            socket.blocked(FIRST)
+            lines(4)
+        }
+        assertEquals("$AT Refusé : $line.", lines[3])
+        assertEquals(0, alerting.resolved.size)
+    }
+
+    @Test
+    fun whileListeningSeveralRequestsSendNothing() = refusedWhileListening("autoriser", "plusieurs demandes en attente") {
+        alerting.chat(FIRST, PERMISSION)
+        alerting.chat(SECOND, PERMISSION)
+    }
+
+    @Test
+    fun whileListeningAWrongActionSendsNothing() =
+        refusedWhileListening("premier", "cette action ne correspond pas à la demande") { alerting.chat(FIRST, PERMISSION) }
+
+    @Test
+    fun whileListeningOnlyTheDisplayedRequestIsAnswered() =
+        refusedWhileListening("autoriser", "la demande en attente n'est pas celle affichée") {
+            alerting.chat(FIRST, PERMISSION, listed = false)
+            alerting.chat(SECOND, PERMISSION)
+        }
+
+    @Test
+    fun aReadThatFailsBeforeTheAnswerSaysThatNothingWasSent() {
+        listening("autoriser") {
+            val socket = joined()
+            alerting.chat(FIRST, PERMISSION)
+            alerting.waitingCode = 500
+            socket.blocked(FIRST)
+            lines(4)
+        }
+        assertEquals("$AT aaaaaaaa : rien envoyé, lecture impossible (HTTP 500)", lines[3])
+        assertEquals(0, alerting.resolved.size)
+    }
+
+    @Test
+    fun aTitleThatOnlyContainsTheTrialMarkIsRefused() {
+        alerting.chat(FIRST, PERMISSION, title = "secret Essai badge")
+        assertEquals(1, answer("autoriser"))
+        assertEquals(listOf("Refusé : le titre de la conversation ne commence pas par « Essai badge »."), lines.toList())
+        assertEquals(0, alerting.resolved.size)
+    }
+
+    @Test
+    fun twoCallsOfOneChatAreAnsweredInTurnEachOnce() {
+        val second = PERMISSION.replace("c1", "c3")
+        listening("autoriser") {
+            val socket = joined()
+            alerting.chat(FIRST, "$PERMISSION,$second")
+            socket.blocked(FIRST)
+            lines(4)
+            alerting.chat(FIRST, PERMISSION.replace("pending", "completed") + ",$second")
+            socket.signal(FIRST, "chat:completion", """{"output":[]}""")
+            lines(7)
+            socket.blocked(FIRST)
+            lines(9)
+        }
+        assertEquals(
+            listOf("""{"call_id":"c1","action":"approve"}""", """{"call_id":"c3","action":"approve"}"""),
+            alerting.resolved.map { it.second },
+        )
+    }
+
+    @Test
+    fun anExpiredSessionEndsTheListening() {
+        FileStore(directory).save(Stored(server.url("/").toString().trimEnd('/'), "s", "secret-token", 1, "secret-refresh"))
+        assertFailsWith<SessionExpired> {
+            runBlocking { withTimeout(10_000) { alerts(Live(session, http), web, clock, { lines.add(it) }) } }
+        }
     }
 }
