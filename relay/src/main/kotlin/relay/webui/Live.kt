@@ -1,12 +1,12 @@
 package relay.webui
 
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flow
@@ -54,15 +54,15 @@ private val OPENING = 45.seconds
 
 private val REJOIN = 60.seconds
 
-/** A WebSocket and when it was last heard, in [Live]'s ticks. */
-private class Link(val socket: WebSocket, private val frames: Channel<String>) {
+/** A connection and when it was last heard, in [Live]'s ticks. */
+private class Link(val frames: Channel<String>, @Volatile var heardAt: Long) {
     @Volatile
     var silence = OPENING
+}
 
-    fun drop() {
-        socket.cancel()
-        frames.close()
-    }
+/** A wait before the next attempt, over at [at] in [Live]'s ticks even if the delay was stopped. */
+private class Retry(val at: Long) {
+    val hurry = Channel<Unit>(Channel.CONFLATED)
 }
 
 /**
@@ -73,16 +73,21 @@ private class Link(val socket: WebSocket, private val frames: Channel<String>) {
 class Live(private val session: Session, http: OkHttpClient, private val ticks: () -> Long) {
     private val http = http.forCredentials().newBuilder().callTimeout(java.time.Duration.ZERO).build()
 
-    @Volatile
-    private var link: Link? = null
+    // A cancelled collection may end after the next one began: each clears only what it set.
+    private val link = AtomicReference<Link?>()
+    private val retry = AtomicReference<Retry?>()
 
-    @Volatile
-    private var heardAt = 0L
-
-    /** Closes a connection that was silent too long, for a device that wakes up. From any thread. */
+    /**
+     * For a device that wakes up, from any thread: closes a connection that was silent too long, or starts
+     * the next attempt when it is due.
+     */
     fun check() {
-        val link = link ?: return
-        if (ticks() - heardAt >= link.silence.inWholeMilliseconds) link.drop()
+        val link = link.get()
+        if (link != null) {
+            if (ticks() - link.heardAt >= link.silence.inWholeMilliseconds) link.frames.close()
+        } else {
+            retry.get()?.let { if (ticks() >= it.at) it.hurry.trySend(Unit) }
+        }
     }
 
     /** Cold. Reconnects until it is cancelled ; throws SessionExpired. */
@@ -96,8 +101,15 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
                 // A renewal that fails now may pass later.
             } catch (_: ServerUnreachable) {
             }
-            emit(LiveEvent.Lost)
-            delay(RETRY[minOf(attempt++, RETRY.lastIndex)])
+            val wait = RETRY[minOf(attempt++, RETRY.lastIndex)]
+            val next = Retry(ticks() + wait.inWholeMilliseconds)
+            retry.set(next)
+            try {
+                emit(LiveEvent.Lost)
+                withTimeoutOrNull(wait) { next.hurry.receive() }
+            } finally {
+                retry.compareAndSet(next, null)
+            }
         }
         // The collector runs apart: a slow one does not delay the pings, and its failures are not taken for
         // the network's.
@@ -107,10 +119,9 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
     private suspend fun connection(held: () -> Unit, deliver: suspend (LiveEvent) -> Unit): Unit = coroutineScope {
         val frames = Channel<String>(Channel.UNLIMITED)
         val request = Request.Builder().url("${session.server()}/ws/socket.io/?EIO=4&transport=websocket").build()
-        heardAt = ticks()
-        val socket = http.newWebSocket(request, listener(frames))
-        val current = Link(socket, frames)
-        link = current
+        val current = Link(frames, ticks())
+        val socket = http.newWebSocket(request, listener(current))
+        link.set(current)
         var joiner: Job? = null
         // The joins are sent apart: a renewal of the token does not delay the pings.
         val due = Channel<Unit>(Channel.CONFLATED)
@@ -153,7 +164,7 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
                 }
             }
         } finally {
-            link = null
+            link.compareAndSet(current, null)
             joiner?.cancel()
             socket.cancel()
         }
@@ -174,19 +185,19 @@ class Live(private val session: Session, http: OkHttpClient, private val ticks: 
         }
     }
 
-    private fun listener(frames: Channel<String>) = object : WebSocketListener() {
+    private fun listener(link: Link) = object : WebSocketListener() {
         override fun onMessage(webSocket: WebSocket, text: String) {
-            heardAt = ticks()
-            frames.trySend(text)
+            link.heardAt = ticks()
+            link.frames.trySend(text)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(1000, null)
-            frames.close()
+            link.frames.close()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            frames.close()
+            link.frames.close()
         }
     }
 }

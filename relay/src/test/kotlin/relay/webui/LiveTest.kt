@@ -231,6 +231,41 @@ class LiveTest {
     }
 
     @Test
+    fun check_hurries_a_retry_that_is_due() {
+        val side = ServerSide()
+        live(MockResponse.Builder().code(503).build(), side.response()) {
+            listen()
+            await("lost") { lost() == 1 }
+            // The phone slept: the coroutines' time has not moved.
+            now = 999
+            live.check()
+            advance(0)
+            Thread.sleep(50)
+            assertEquals(1, server.requestCount)
+            now = 1_000
+            live.check()
+            join(side)
+        }
+    }
+
+    @Test
+    fun check_leaves_a_server_that_never_opens() {
+        val side = ServerSide(open = null)
+        live(side.response()) {
+            listen()
+            await("the upgrade") { side.socket != null }
+            now = 44_999
+            live.check()
+            advance(0)
+            Thread.sleep(50)
+            assertEquals(0, lost())
+            now = 45_000
+            live.check()
+            await("lost") { lost() == 1 }
+        }
+    }
+
+    @Test
     fun a_read_chat_is_told() {
         val side = ServerSide()
         live(side.response()) {
