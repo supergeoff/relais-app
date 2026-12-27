@@ -29,6 +29,7 @@ import relay.call.Auth
 import relay.call.Call
 import relay.call.SocketBridge
 import relay.isNewer
+import relay.webui.Live
 import relay.webui.WebUi
 
 private const val HELP = """Usage: badge-relais <commande>
@@ -40,7 +41,11 @@ private const val HELP = """Usage: badge-relais <commande>
   deconnexion          révoque la session et l'efface
   modeles              affiche les modèles utilisables et celui qui serait choisi
   essai [--modele <id>] <fichier.wav>…
-                       mène un appel vocal avec ces fichiers, sans rien écrire dans le compte"""
+                       mène un appel vocal avec ces fichiers, sans rien écrire dans le compte
+  alertes [--repondre <action>]
+                       écoute les demandes d'Open WebUI (--repondre : répond à chacune)
+  repondre <action>    répond à la seule demande en attente, dans une conversation « Essai badge »
+                       (action : premier, autre, autoriser ou refuser)"""
 
 private const val HOW_TO_SIGN_IN = "Aucune session. Lancez : badge-relais connexion <adresse>"
 
@@ -81,6 +86,8 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
         "relais" -> args.size <= 1 || args.drop(1) == listOf("--muet")
         "connexion" -> args.size == 2
         "etat", "deconnexion", "modeles" -> args.size == 1
+        "repondre" -> args.size == 2 && args[1] in ACTIONS
+        "alertes" -> args.size == 1 || (args.size == 3 && args[1] == "--repondre" && args[2] in ACTIONS)
         "essai" -> if (args.getOrNull(1) == "--modele") args.size > 3 else args.size > 1
         else -> false
     }
@@ -150,6 +157,15 @@ internal fun command(args: List<String>, directory: Path, out: (String) -> Unit,
                             "Le fichier reglages.json du dossier de la session est invalide. Corrigez-le ou effacez-le.",
                         )
                         relay(relay ?: error("no relay"), store, http, clock, settings, out)
+                    }
+                    "alertes", "repondre" -> {
+                        if (store.load() == null) return@runBlocking fail(HOW_TO_SIGN_IN)
+                        val web = WebUi(session, http, clock, { UUID.randomUUID().toString() })
+                        if (name == "repondre") {
+                            reply(web, args[1], out)
+                        } else {
+                            alerts(Live(session, http), web, clock, out, args.getOrNull(2))
+                        }
                     }
                     "modeles", "essai" -> {
                         val server = store.load()?.server ?: return@runBlocking fail(HOW_TO_SIGN_IN)

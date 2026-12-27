@@ -225,4 +225,25 @@ class MainTest {
         assertEquals(2, relay("essai"))
         assertEquals(2, relay("essai", "--modele", "m"))
     }
+
+    @Test
+    fun theAlertCommandsAreListedAndNeedASession() {
+        assertEquals(0, relay("--help"))
+        assertTrue("alertes" in output && "repondre" in output)
+        assertEquals(2, relay("repondre"))
+        assertEquals(2, relay("repondre", "oui"))
+        assertEquals(2, relay("alertes", "--repondre"))
+        assertEquals(2, relay("alertes", "--repondre", "oui"))
+        assertEquals(1, relay("alertes"))
+        assertTrue("connexion <adresse>" in output)
+        assertEquals(1, relay("repondre", "premier"))
+        assertTrue("connexion <adresse>" in output)
+        assertEquals(0, relay("connexion", address), output.toString())
+        assertEquals(1, relay("repondre", "premier"))
+        assertTrue("aucune demande" in output, output.toString())
+        lock(directory)!!.use {
+            assertEquals(1, relay("alertes"))
+            assertTrue("déjà" in output)
+        }
+    }
 }
