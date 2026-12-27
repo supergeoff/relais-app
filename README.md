@@ -7,7 +7,9 @@ RELAIS est l'application Android d'un badge vocal. Le badge capte la voix, l'env
 - Elle se connecte à un compte Open WebUI par le navigateur, avec la méthode de connexion du serveur.
 - Elle s'associe au badge par un code à six chiffres et se reconnecte à chacun de ses réveils, même téléphone verrouillé.
 - Elle envoie la question au serveur, puis dit la réponse sur le badge, sur le téléphone ou les écouteurs. Le bip et la réponse se règlent séparément. La réponse s'affiche toujours sur le badge, et en « Silence » elle n'est pas lue à voix haute. Il en va de même avec « Badge » tant que le badge n'est pas relié.
-- Elle retrouve chaque conversation dans l'historique d'Open WebUI, et prévient quand une action attend une validation.
+- Elle fait annoncer par le badge les questions, les demandes d'autorisation et les réponses terminées d'Open WebUI qui n'ont pas été lues, même au repos, et l'on peut répondre depuis le badge. Elle prévient sur le téléphone quand le badge n'a pas reçu une demande bloquante au bout de 30 secondes.
+- Tant qu'un compte est relié et qu'un badge est associé, elle garde une connexion permanente avec le serveur pour recevoir ces signaux.
+- Elle retrouve chaque conversation dans l'historique d'Open WebUI.
 - Elle permet d'essayer un appel avec le micro du téléphone, sans badge.
 
 Le badge doit avoir le firmware de son firmware en version 1.0.0 ou plus récente. Si sa voix manque après une mise à jour du badge, oublie-le dans RELAIS puis associe-le de nouveau.
@@ -29,6 +31,8 @@ RELAIS n'a pas de serveur à elle : elle parle seulement au badge et au serveur 
 | --- | --- |
 | Session du compte | Gardée sur le téléphone, chiffrée par une clé du Keystore d'Android. « Se déconnecter » l'efface. |
 | Nom du compte, adresse du serveur, réglages, adresse Bluetooth et batterie du badge, dernière erreur | Gardés sur le téléphone, dans les préférences de l'application. |
+| Date du dernier examen des réponses | Gardée sur le téléphone, pour ne pas annoncer deux fois ce qui a déjà été vu. Elle est effacée à la déconnexion. |
+| Questions, demandes et réponses annoncées | Elles restent en mémoire le temps d'être traitées et ne sont pas enregistrées sur le téléphone. |
 | Voix | Envoyée au serveur pour être comprise. Elle n'est jamais écrite dans un fichier du téléphone. |
 | Conversations | Gardées par le serveur Open WebUI, pas par l'application. |
 
