@@ -615,7 +615,7 @@ class Phone(
     private suspend fun forgetDictation() {
         val heard = dictated ?: return
         val needed = mic != null || voice != null || switches.isNotEmpty() ||
-            turns.any { !it.dropped && !it.approval && (!it.done || it.followed) }
+            turns.any { here(it) && !it.dropped && !it.approval && (!it.done || it.followed) }
         if (needed) return
         dictated = null
         // Else that call is already gone.
@@ -825,7 +825,10 @@ class Phone(
             val next = switches.firstOrNull() ?: return
             val waited = turns.filter { it.choice < next.choice && !it.done && !it.dropped && !it.delegated }
             if (waited.isNotEmpty() && ticks() < next.deadline) return
-            waited.forEach { it.dropped = true }
+            waited.forEach {
+                it.dropped = true
+                it.dictation?.let { dictation -> result(dictation, Outcome.Failed) }
+            }
             switches.removeFirst()
             applied = next.choice
             bounded { conversation.select(next.id) }

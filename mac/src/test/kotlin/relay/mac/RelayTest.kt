@@ -368,6 +368,7 @@ class RelayTest {
         assertTrue(!done.isDone)
         stop.complete(Unit)
         done.get(15, TimeUnit.SECONDS)
+        assertEquals(1, output.count { "Arrêtez le relais" in it }, "$output")
     }
 
     @Test

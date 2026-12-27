@@ -127,6 +127,8 @@ class FakeServer(private val clock: TestClock) : Dispatcher() {
     val status = "secret announcement"
     val problems = CopyOnWriteArrayList<String>()
     val items = AtomicLong()
+    /** The attempts to follow the signals that gave a valid token. */
+    val followed = AtomicLong()
     val tokens = CopyOnWriteArrayList<Pair<String, Long>>()
 
     fun issue(lifetime: Long = 900): Pair<String, Long> =
@@ -147,13 +149,32 @@ class FakeServer(private val clock: TestClock) : Dispatcher() {
                 """{"session_id":"s","token":"$token","expires_at":$expires,"refresh_token":"secret-refresh-${tokens.size}"}""",
             )
         }
-        // The signals are not played here: the relay tries again later.
-        if (path == "/ws/socket.io/") return reply("{}", 404)
+        if (path == "/ws/socket.io/") return MockResponse.Builder().webSocketUpgrade(Signals()).build()
         if (!valid(request.headers["Authorization"]?.removePrefix("Bearer "))) {
             problems += "bad token on $path"
             return reply("{}", 401)
         }
         return web.dispatch(request).also { if (it.code != 200) problems += "${it.code} on ${request.method} $path" }
+    }
+
+    /** The signals are not played here: only the token that the relay gives is looked at. */
+    private inner class Signals : okhttp3.WebSocketListener() {
+        override fun onOpen(webSocket: okhttp3.WebSocket, response: okhttp3.Response) {
+            webSocket.send("""0{"pingInterval":25000,"pingTimeout":20000}""")
+        }
+
+        override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
+            if (!text.startsWith("40")) return
+            if (tokens.any { "\"${it.first}\"" in text && it.second > clock.instant().epochSecond }) {
+                followed.incrementAndGet()
+            } else {
+                problems += "bad token on the signals"
+            }
+        }
+
+        override fun onClosing(webSocket: okhttp3.WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
     }
 
     /** Passes everything to the socket of the call, and notes its end and a token that has expired. */

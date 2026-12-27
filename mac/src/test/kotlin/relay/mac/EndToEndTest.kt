@@ -228,6 +228,7 @@ class EndToEndTest {
         page.sendTake(1)
         val whole = "secret before the pause secret after it"
         assertEquals(whole, page.next("understood", 1).value("text"))
+        until("the signals are followed") { fake.followed.get() > 0 }
         page.next("answer", 1)
         until("the reply is written") { conversation().size == 2 }
         assertEquals("user: $whole", conversation().first())

@@ -1390,8 +1390,53 @@ class PhoneTest {
         run()
         speaker.finish()
         pass(1_000)
+        assertEquals(listOf(1 to "Done."), answers)
         assertEquals(listOf(2), closed)
         assertTrue(bridges.single().closed)
+    }
+
+    @Test
+    fun a_work_in_a_conversation_left_does_not_keep_the_call_of_a_dictated_take() = phoneTest {
+        connect()
+        delegate(ask(1))
+        send(ToPhone.NewConversation)
+        pass(1_000)
+        blocked()
+        dictate(2, "Train secret")
+        assertTrue(bridges.last().closed)
+        val calls = bridges.size
+        ask(3)
+        assertEquals(calls + 1, bridges.size)
+        assertTrue(server.received.none { "Train secret" in it.toString() })
+    }
+
+    @Test
+    fun a_dictated_take_dropped_by_a_late_switch_says_it_failed() = phoneTest {
+        connect()
+        blocked()
+        send(ToPhone.Dictate(1u, "a1", 0))
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        send(ToPhone.Send(1u))
+        send(ToPhone.NewConversation)
+        slept += 31_000
+        pass(500)
+        assertEquals(listOf(Outcome.Failed), results)
+        assertTrue(failures.isEmpty())
+    }
+
+    @Test
+    fun a_dictated_take_without_news_says_it_failed() = phoneTest {
+        connect()
+        blocked()
+        send(ToPhone.Dictate(1u, "a1", 0))
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        send(ToPhone.Send(1u))
+        slept += 181_000
+        pass(500)
+        assertEquals(listOf(Outcome.Failed), results)
+        assertTrue(failures.isEmpty())
     }
 
     @Test
@@ -1439,9 +1484,12 @@ class PhoneTest {
         connect()
         exchange(1)
         take()
+        listed.chats = """[{"id":"a","title":"Sea","updated_at":${START / 1000}}]"""
         slept += 11 * 60_000
         send(ToPhone.Awake(true))
+        pass(100)
         assertTrue(FromPhone.Current(null, "Nouvelle conversation") in heard)
+        assertEquals("Sea", all<FromPhone.Conversations>().last().items.single().title)
     }
 
     @Test
@@ -1464,7 +1512,7 @@ class PhoneTest {
         assertTrue(all<FromPhone.Alert>().isEmpty())
         connect()
         assertEquals("a1", all<FromPhone.Alert>().single().id)
-        assertTrue(Cue.ALERT !in cues)
+        assertEquals(listOf(Cue.ALERT), cues)
     }
 
     @Test

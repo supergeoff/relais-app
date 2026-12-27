@@ -202,7 +202,9 @@ class Alerts(
         missed.maxWithOrNull(compareBy<Entry>({ it is Blocked }, { it.alerted }, { it.updatedAt }, { it.number }))?.let {
             it.group = missed
             it.alerted = ++alerts
-            tell(alert(it, audible()))
+            val sound = audible()
+            tell(alert(it, sound))
+            if (sound) onAlert()
         }
         catchUp()
     }

@@ -19,6 +19,7 @@ class Journal(private val clock: Clock, private val out: (String) -> Unit) {
     private var sentAt: Long? = null
     private var turn: UInt? = null
     private var voice = 0L
+    private var saidExpired = false
 
     fun page() = out("Page reliée.")
 
@@ -54,6 +55,7 @@ class Journal(private val clock: Clock, private val out: (String) -> Unit) {
         when (event) {
             is CallEvent.Opened -> {
                 openedAt = clock.millis()
+                saidExpired = false
                 out("Appel ouvert.")
             }
             is CallEvent.Closed -> {
@@ -65,7 +67,12 @@ class Journal(private val clock: Clock, private val out: (String) -> Unit) {
         }
     }
 
-    fun expired() = out(SIGN_IN_AGAIN)
+    /** Several parts of the relay learn that the session ended: it is said once, until a call opens again. */
+    @Synchronized
+    fun expired() {
+        if (!saidExpired) out(SIGN_IN_AGAIN)
+        saidExpired = true
+    }
 
     private fun seconds(millis: Long) = String.format(Locale.FRANCE, "%.1f s", millis / 1000.0)
 }
