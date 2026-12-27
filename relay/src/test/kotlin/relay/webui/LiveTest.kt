@@ -8,9 +8,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -22,6 +24,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import relay.account.FakeClock
+import relay.account.ServerUnreachable
 import relay.account.MemoryStore
 import relay.account.Session
 import relay.account.SessionExpired
@@ -36,6 +39,10 @@ private class ServerSide(private val open: String? = OPEN) : WebSocketListener()
 
     @Volatile
     var socket: WebSocket? = null
+
+    /** The client closed or dropped the socket. */
+    @Volatile
+    var ended = false
 
     fun response() = MockResponse.Builder().webSocketUpgrade(this).build()
 
@@ -54,6 +61,11 @@ private class ServerSide(private val open: String? = OPEN) : WebSocketListener()
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
         webSocket.close(1000, null)
+        ended = true
+    }
+
+    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        ended = true
     }
 }
 
@@ -69,13 +81,19 @@ private class Rig(val server: MockWebServer) {
     private val time = TestCoroutineScheduler()
     val scope = CoroutineScope(StandardTestDispatcher(time) + Job())
 
-    fun listen(expiresAt: Long = 9_999_999) {
+    /** [collector] runs after the event is noted. */
+    fun listen(expiresAt: Long = 9_999_999, collector: suspend (LiveEvent) -> Unit = {}) {
         store.value = Stored(server.url("/").toString().trimEnd('/'), "s", "token-1", expiresAt, "refresh-1")
         val live = Live(Session(store, OkHttpClient(), FakeClock()), OkHttpClient())
         scope.launch {
             try {
-                live.events().collect { events.add(it) }
-            } catch (ended: SessionExpired) {
+                live.events().collect {
+                    events.add(it)
+                    collector(it)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (ended: Throwable) {
                 failure = ended
             }
         }
@@ -197,6 +215,7 @@ class LiveTest {
             side.send("427" + event("chat:message:error", "{}").removePrefix("42"))
             side.send(event("chat:active", """{"active":true}"""))
             side.send(event("chat:completion", """{"content":"x"}"""))
+            side.send(event("chat:completion", """{"output":[],"done":false}"""))
             side.send(event("status", """{"done":true}"""))
             side.send(event("chat:message:error", "{}", ""","internal":true"""))
             side.send(event("chat:message:error", "{}", ""","shared":true"""))
@@ -212,6 +231,7 @@ class LiveTest {
                     changed(Change.FINISHED),
                     changed(Change.FAILED),
                     changed(Change.FAILED),
+                    changed(Change.OUTPUT),
                 ),
                 events,
             )
@@ -330,6 +350,44 @@ class LiveTest {
             listen(expiresAt = 0)
             await("lost") { lost() == 1 }
             assertEquals(null, failure)
+        }
+    }
+
+    @Test
+    fun a_failure_of_the_collector_reaches_the_caller() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen { if (it == LiveEvent.Joined) throw ServerUnreachable() }
+            side.received()
+            side.send("""40{"sid":"s"}""")
+            side.received()
+            side.send("430$ACCOUNT")
+            await("the failure") { failure != null }
+            assertIs<ServerUnreachable>(failure)
+            assertEquals(listOf<LiveEvent>(LiveEvent.Joined), events)
+            await("the socket closed") { side.ended }
+        }
+    }
+
+    @Test
+    fun a_ping_is_answered_while_the_collector_is_busy() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen { awaitCancellation() }
+            join(side)
+            settle(side)
+        }
+    }
+
+    @Test
+    fun cancelling_the_collector_closes_the_socket() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            assertFalse(side.ended)
+            scope.cancel()
+            await("the socket closed") { side.ended }
         }
     }
 }

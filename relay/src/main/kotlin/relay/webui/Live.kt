@@ -8,6 +8,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -76,7 +77,9 @@ class Live(private val session: Session, http: OkHttpClient) {
             emit(LiveEvent.Lost)
             delay(RETRY[minOf(attempt++, RETRY.lastIndex)])
         }
-    }
+        // The collector runs apart: a slow one does not delay the pings, and its failures are not taken for
+        // the network's.
+    }.buffer(Channel.UNLIMITED)
 
     /** One connection, until it is lost, silent or refused. */
     private suspend fun connection(deliver: suspend (LiveEvent) -> Unit): Unit = coroutineScope {
@@ -184,7 +187,7 @@ private fun changed(frame: String): LiveEvent.Changed? {
         }
         "chat:completion" -> when {
             inner?.flag("done") == true -> Change.FINISHED
-            inner != null && "output" in inner && "done" !in inner -> Change.OUTPUT
+            inner != null && "output" in inner -> Change.OUTPUT
             else -> null
         }
         "chat:list" -> Change.FINISHED
