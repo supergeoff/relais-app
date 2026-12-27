@@ -182,12 +182,16 @@ class Engine(
         }
     }
 
-    private fun seen(of: Int) = object : Seen {
-        override var at: Long?
-            get() = settings.alertsSeen
-            set(value) = synchronized(lock) {
-                if (of == generation && value != settings.alertsSeen) settings.alertsSeen = value
-            }
+    private fun seen(of: Int): Seen {
+        // A phone built without an account takes over a badge too: it must not date what was forgotten.
+        val signed = base is Account.In
+        return object : Seen {
+            override var at: Long?
+                get() = settings.alertsSeen
+                set(value) = synchronized(lock) {
+                    if (signed && of == generation && value != settings.alertsSeen) settings.alertsSeen = value
+                }
+        }
     }
 
     /** One following of the signals of the server. */

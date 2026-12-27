@@ -230,6 +230,19 @@ class LiveTest {
     }
 
     @Test
+    fun a_link_that_is_no_longer_collected_says_nothing_more() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            scope.cancel()
+            await("ended") { side.ended }
+            Thread.sleep(200)
+            assertEquals(listOf<LiveEvent>(LiveEvent.Joined), heard.toList())
+        }
+    }
+
+    @Test
     fun check_leaves_a_dead_link() {
         val first = ServerSide()
         val second = ServerSide()

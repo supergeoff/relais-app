@@ -1052,4 +1052,118 @@ class AlertsTest {
         assertEquals(1, gets("c1"))
         assertEquals(emptyList(), shown)
     }
+
+    @Test
+    fun a_catch_up_asked_during_another_runs_after_it() = test {
+        holding = true
+        seen.at = NOW
+        link()
+        away()
+        link()
+        release()
+        pass()
+        assertEquals(2, lists)
+    }
+
+    @Test
+    fun a_request_left_on_an_earlier_message_keeps_the_answer_quiet() = test {
+        back()
+        away()
+        web.block("c1", permission(), message = "old")
+        web.answered("c1", "Done", NOW + 10)
+        back()
+        assertEquals(emptyList(), shown)
+    }
+
+    @Test
+    fun a_return_is_quiet_when_the_phone_is() = test {
+        audible = false
+        web.block("c1", permission())
+        blocked()
+        back()
+        assertEquals(listOf(false, false), shown.map { it.sound })
+        assertEquals(0, beeps)
+    }
+
+    @Test
+    fun what_ended_at_the_last_look_is_not_new() = test {
+        seen.at = NOW
+        web.answered("c1", "Done", NOW)
+        back()
+        assertEquals(0, gets("c1"))
+    }
+
+    @Test
+    fun a_reading_elsewhere_during_the_catch_up_counts_once() = test {
+        back()
+        away()
+        // Long enough to be announced even when read, were it not missed.
+        web.answered("c1", "Done", NOW + 10, askedAt = NOW - 100)
+        holding = true
+        link()
+        signal("c1", Change.READ)
+        test.runCurrent()
+        release()
+        pass()
+        assertEquals(emptyList(), shown)
+        // That reading says nothing about the answer that comes next.
+        web.answered("c1", "Again", NOW + 20, message = "next")
+        finished()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun an_earlier_reading_elsewhere_does_not_hide_a_missed_answer() = test {
+        back()
+        away()
+        web.answered("c1", "Done", NOW + 10)
+        holding = true
+        link()
+        signal("c1", Change.READ)
+        test.runCurrent()
+        release()
+        away()
+        web.answered("c1", "Again", NOW + 20, message = "next")
+        back()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun an_answer_still_being_written_is_not_passed() = test {
+        back()
+        web.answered("c1", "Do", NOW + 10, done = false)
+        finished()
+        assertEquals(NOW, seen.at)
+    }
+
+    @Test
+    fun a_catch_up_under_way_is_not_passed_by_a_later_answer() = test {
+        back()
+        away()
+        for (chat in listOf("c1", "c3", "c4")) web.answered(chat, "Done", NOW + 10)
+        web.failing += "/api/v1/chats/c1"
+        holding = true
+        link()
+        web.answered("c2", "Seen", NOW + 20, lastReadAt = NOW + 20)
+        signal("c2", Change.FINISHED)
+        pass(10_000)
+        release()
+        pass()
+        assertEquals(NOW, seen.at)
+    }
+
+    @Test
+    fun an_answer_is_sent_once_while_it_is_on_its_way() = test {
+        link()
+        web.block("c1", questions(question("t", "Which one?", false, "Train", "Car")))
+        blocked()
+        holding = true
+        send(ToPhone.Choose("a1", 0, 0))
+        send(ToPhone.Choose("a1", 0, 0))
+        assertEquals(Outcome.AlreadyHandled, dictate("a1", 0, "Car"))
+        release()
+        pass()
+        assertEquals(1, posts)
+    }
+
 }

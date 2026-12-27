@@ -1597,4 +1597,95 @@ class PhoneTest {
         assertEquals(1, all<FromPhone.Alert>().size)
     }
 
+    @Test
+    fun a_trial_link_gets_no_alert() = phoneTest {
+        connect()
+        phone.lost(link)
+        run()
+        blocked()
+        link = phone.connected("s2", true)
+        run()
+        assertTrue(all<FromPhone.Alert>().isEmpty())
+    }
+
+    @Test
+    fun an_exchange_counts_while_the_badge_hears_it_in_its_conversation() {
+        listed.chats = """[{"id":"chat1","title":"Sky","updated_at":${START / 1000}}]"""
+        phoneTest {
+            connect()
+            delegate(ask(1))
+            phone.lost(link)
+            run()
+            assertTrue(!phone.talking("chat1"))
+            connect()
+            send(ToPhone.NewConversation)
+            pass(1_000)
+            assertTrue(!phone.talking("chat1"))
+        }
+    }
+
+    @Test
+    fun an_answer_still_being_said_counts_until_shortly_after_its_end() = phoneTest {
+        connect()
+        answer(ask(1), millis = 2_000)
+        slept += 16_000
+        assertTrue(phone.talking("chat1"))
+        speaker.finish()
+        run()
+        assertTrue(phone.talking("chat1"))
+        slept += 16_000
+        assertTrue(!phone.talking("chat1"))
+    }
+
+    @Test
+    fun a_dictated_take_is_not_an_exchange_of_the_conversation() = phoneTest {
+        connect()
+        exchange(1)
+        slept += 16_000
+        blocked()
+        send(ToPhone.Dictate(2u, "a1", 0))
+        assertTrue(!phone.talking("chat1"))
+    }
+
+    @Test
+    fun a_dictated_take_keeps_the_call_of_the_take_that_follows() = phoneTest {
+        connect()
+        blocked()
+        send(ToPhone.Dictate(1u, "a1", 0))
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        send(ToPhone.Send(1u))
+        send(ToPhone.Start(2u))
+        phone.audio(link, 2, ByteArray(6400) { 1 })
+        run()
+        server.hear("i1", "Train")
+        pass(2_000)
+        assertEquals(listOf(Outcome.Sent), results)
+        assertTrue(!bridges.last().closed)
+    }
+
+    @Test
+    fun a_dictated_take_keeps_the_call_of_a_work_under_way() = phoneTest {
+        connect()
+        delegate(ask(1))
+        blocked()
+        dictate(2)
+        assertTrue(!bridges.last().closed)
+    }
+
+    @Test
+    fun a_dictated_take_goes_on_across_a_change_of_conversation() = phoneTest {
+        connect()
+        blocked()
+        send(ToPhone.Dictate(1u, "a1", 0))
+        phone.audio(link, 1, ByteArray(6400) { 1 })
+        run()
+        send(ToPhone.NewConversation)
+        server.hear("i1", "Train")
+        run()
+        send(ToPhone.Send(1u))
+        pass(2_000)
+        assertEquals(listOf(Outcome.Sent), results)
+    }
+
 }

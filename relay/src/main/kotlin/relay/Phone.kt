@@ -823,7 +823,10 @@ class Phone(
     private suspend fun advance() {
         while (true) {
             val next = switches.firstOrNull() ?: return
-            val waited = turns.filter { it.choice < next.choice && !it.done && !it.dropped && !it.delegated }
+            // A sentence still being dictated needs the call too, though its take is not among the turns yet.
+            val dictating = mic?.takeIf { it.dictation != null && it.held == null }
+            val waited = (turns + listOfNotNull(dictating))
+                .filter { it.choice < next.choice && !it.done && !it.dropped && !it.delegated }
             if (waited.isNotEmpty() && ticks() < next.deadline) return
             waited.forEach {
                 it.dropped = true
