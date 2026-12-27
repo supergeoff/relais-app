@@ -1,0 +1,335 @@
+package relay.webui
+
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import relay.account.FakeClock
+import relay.account.MemoryStore
+import relay.account.Session
+import relay.account.SessionExpired
+import relay.account.Stored
+
+private const val OPEN = """0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"""
+private const val ACCOUNT = """[{"id":"u","name":"n"}]"""
+
+/** One connection as the server sees it. */
+private class ServerSide(private val open: String? = OPEN) : WebSocketListener() {
+    val frames = LinkedBlockingQueue<String>()
+
+    @Volatile
+    var socket: WebSocket? = null
+
+    fun response() = MockResponse.Builder().webSocketUpgrade(this).build()
+
+    fun send(text: String) {
+        socket!!.send(text)
+    }
+
+    override fun onOpen(webSocket: WebSocket, response: Response) {
+        socket = webSocket
+        open?.let(webSocket::send)
+    }
+
+    override fun onMessage(webSocket: WebSocket, text: String) {
+        frames.add(text)
+    }
+
+    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        webSocket.close(1000, null)
+    }
+}
+
+/**
+ * The network is real and the time is virtual : the clock moves only when a test says so, or it would run
+ * past every delay while a frame is still travelling.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+private class Rig(val server: MockWebServer) {
+    val store = MemoryStore()
+    val events = mutableListOf<LiveEvent>()
+    var failure: Throwable? = null
+    private val time = TestCoroutineScheduler()
+    val scope = CoroutineScope(StandardTestDispatcher(time) + Job())
+
+    fun listen(expiresAt: Long = 9_999_999) {
+        store.value = Stored(server.url("/").toString().trimEnd('/'), "s", "token-1", expiresAt, "refresh-1")
+        val live = Live(Session(store, OkHttpClient(), FakeClock()), OkHttpClient())
+        scope.launch {
+            try {
+                live.events().collect { events.add(it) }
+            } catch (ended: SessionExpired) {
+                failure = ended
+            }
+        }
+    }
+
+    fun advance(millis: Long) {
+        time.advanceTimeBy(millis)
+        time.runCurrent()
+    }
+
+    fun await(what: String, condition: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (true) {
+            time.runCurrent()
+            if (condition()) return
+            check(System.nanoTime() < end) { "never happened: $what, events $events, failure $failure" }
+            Thread.sleep(2)
+        }
+    }
+
+    fun ServerSide.received(): String {
+        await("a frame from the client") { frames.isNotEmpty() }
+        return frames.poll()
+    }
+
+    /** Takes the connection up to the first join, acknowledged. */
+    fun join(side: ServerSide) {
+        assertEquals("""40{"token":"token-1"}""", side.received())
+        side.send("""40{"sid":"s"}""")
+        assertEquals("""420["user-join",{"auth":{"token":"token-1"}}]""", side.received())
+        val before = events.count { it == LiveEvent.Joined }
+        side.send("430$ACCOUNT")
+        await("joined") { events.count { it == LiveEvent.Joined } > before }
+    }
+
+    fun lost() = events.count { it == LiveEvent.Lost }
+
+    /** A ping and its answer : all that was sent before has been read. */
+    fun settle(side: ServerSide) {
+        side.send("2")
+        assertEquals("3", side.received())
+    }
+}
+
+class LiveTest {
+    private fun live(vararg responses: MockResponse, block: Rig.() -> Unit) {
+        MockWebServer().use { server ->
+            responses.forEach(server::enqueue)
+            server.start()
+            val rig = Rig(server)
+            try {
+                rig.block()
+            } finally {
+                rig.scope.cancel()
+                rig.advance(0)
+            }
+        }
+    }
+
+    @Test
+    fun joins_with_the_token() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            side.send("431$ACCOUNT")
+            settle(side)
+            assertEquals(listOf<LiveEvent>(LiveEvent.Joined), events)
+            assertEquals("/ws/socket.io/?EIO=4&transport=websocket", server.takeRequest().target)
+        }
+    }
+
+    @Test
+    fun keeps_the_session_without_heartbeat() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            advance(30_000)
+            settle(side)
+            store.value = store.value!!.copy(accessToken = "token-2")
+            advance(29_999)
+            settle(side)
+            advance(1)
+            val frame = side.received()
+            assertEquals("""421["user-join",{"auth":{"token":"token-2"}}]""", frame)
+            assertFalse("heartbeat" in frame)
+            settle(side)
+            assertEquals(0, lost())
+        }
+    }
+
+    @Test
+    fun answers_a_ping() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            settle(side)
+        }
+    }
+
+    @Test
+    fun translates_each_signal() {
+        val side = ServerSide()
+        fun event(type: String, data: String, extra: String = "") =
+            """42["events",{"chat_id":"c","message_id":"m"$extra,"data":{"type":"$type","data":$data}}]"""
+        fun changed(change: Change) = LiveEvent.Changed("c", "m", change)
+        live(side.response()) {
+            listen()
+            join(side)
+            side.send(event("chat:active", """{"active":true,"pending_approval":true}"""))
+            side.send(event("chat:active", """{"active":false,"pending_approval":false}"""))
+            side.send(event("chat:completion", """{"done":true,"output":[]}"""))
+            side.send(event("chat:completion", """{"output":[]}"""))
+            side.send("""42["events",{"data":{"type":"chat:list","data":{"chat_id":"other"}}}]""")
+            side.send(event("chat:list", "{}"))
+            side.send(event("chat:message:error", "{}"))
+            side.send("427" + event("chat:message:error", "{}").removePrefix("42"))
+            side.send(event("chat:active", """{"active":true}"""))
+            side.send(event("chat:completion", """{"content":"x"}"""))
+            side.send(event("status", """{"done":true}"""))
+            side.send(event("chat:message:error", "{}", ""","internal":true"""))
+            side.send(event("chat:message:error", "{}", ""","shared":true"""))
+            settle(side)
+            assertEquals(
+                listOf(
+                    LiveEvent.Joined,
+                    changed(Change.BLOCKED),
+                    changed(Change.FINISHED),
+                    changed(Change.FINISHED),
+                    changed(Change.OUTPUT),
+                    LiveEvent.Changed("other", null, Change.FINISHED),
+                    changed(Change.FINISHED),
+                    changed(Change.FAILED),
+                    changed(Change.FAILED),
+                ),
+                events,
+            )
+        }
+    }
+
+    @Test
+    fun ignores_what_it_cannot_read() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            listOf("42{", """42["events"]""", """42["autre",{}]""", "", "43", """42["events",{"data":4}]""")
+                .forEach(side::send)
+            settle(side)
+            assertEquals(listOf<LiveEvent>(LiveEvent.Joined), events)
+        }
+    }
+
+    @Test
+    fun comes_back_after_a_cut() {
+        val delays = listOf(1, 2, 5, 15, 30, 60, 60)
+        val refusal = MockResponse.Builder().code(503).build()
+        val first = ServerSide()
+        val second = ServerSide()
+        live(*Array(delays.size) { refusal }, first.response(), second.response()) {
+            listen()
+            delays.forEachIndexed { index, delay ->
+                await("loss ${index + 1}") { lost() == index + 1 }
+                advance(delay.seconds.inWholeMilliseconds - 1)
+                Thread.sleep(50)
+                assertEquals(index + 1, server.requestCount, "too early after $delay s")
+                advance(1)
+            }
+            join(first)
+            first.socket!!.close(1000, null)
+            await("the cut") { lost() == delays.size + 1 }
+            advance(999)
+            Thread.sleep(50)
+            assertEquals(delays.size + 1, server.requestCount)
+            advance(1)
+            join(second)
+            assertEquals(2, events.count { it == LiveEvent.Joined })
+        }
+    }
+
+    @Test
+    fun a_refused_join_closes_the_connection() {
+        listOf("430[null]", "430[]").forEach { refusal ->
+            val side = ServerSide()
+            live(side.response()) {
+                listen()
+                side.received()
+                side.send("""40{"sid":"s"}""")
+                side.received()
+                side.send(refusal)
+                await("lost") { lost() == 1 }
+                assertEquals(listOf<LiveEvent>(LiveEvent.Lost), events)
+            }
+        }
+    }
+
+    @Test
+    fun a_close_frame_of_the_server_ends_the_connection() {
+        listOf("41", """44{"message":"x"}""").forEach { frame ->
+            val side = ServerSide()
+            live(side.response()) {
+                listen()
+                join(side)
+                side.send(frame)
+                await("lost") { lost() == 1 }
+            }
+        }
+    }
+
+    @Test
+    fun leaves_a_silent_server() {
+        val side = ServerSide()
+        live(side.response()) {
+            listen()
+            join(side)
+            settle(side)
+            advance(44_999)
+            assertEquals(0, lost())
+            advance(1)
+            await("lost") { lost() == 1 }
+        }
+    }
+
+    @Test
+    fun leaves_a_server_that_never_opens() {
+        val side = ServerSide(open = null)
+        live(side.response()) {
+            listen()
+            await("the upgrade") { side.socket != null }
+            advance(45_000)
+            await("lost") { lost() == 1 }
+        }
+    }
+
+    @Test
+    fun stops_when_the_session_is_over() {
+        val side = ServerSide()
+        live(side.response(), MockResponse.Builder().code(401).build()) {
+            listen(expiresAt = 0)
+            await("the end") { failure != null }
+            assertIs<SessionExpired>(assertNotNull(failure))
+            assertEquals(emptyList<LiveEvent>(), events)
+        }
+    }
+
+    @Test
+    fun a_failed_renewal_is_a_loss() {
+        val side = ServerSide()
+        live(side.response(), MockResponse.Builder().code(500).build()) {
+            listen(expiresAt = 0)
+            await("lost") { lost() == 1 }
+            assertEquals(null, failure)
+        }
+    }
+}
