@@ -7,8 +7,6 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
 import android.widget.LinearLayout
-import relay.SUPPORTED_VERSION
-import relay.isNewer
 import top.supergeoff.relais.Account
 import top.supergeoff.relais.Chosen
 import top.supergeoff.relais.LinkStatus
@@ -33,6 +31,7 @@ data class Shown(
     val connecting: Boolean,
     val pairingNotice: NoticeText?,
     val version: String?,
+    val versionDetail: String?,
     val health: Health,
     val server: String?,
     val hasBadge: Boolean,
@@ -301,15 +300,8 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
             val expired = shown.home.notice.takeIf { shown.account == Account.Expired }
             return listOfNotNull(expired?.let(::notice), account(shown, ""))
         }
-        val version = shown.version
-        val detail = when {
-            version == null -> null
-            isNewer(version) -> "Plus récente que RELAIS"
-            version == SUPPORTED_VERSION -> "Vérifiée avec RELAIS"
-            else -> null
-        }
-        val value = ui.text(version ?: "Inconnue", 14, 500, R.color.muted_foreground)
-        return listOf(account(shown, ""), ui.section("", line("Version du serveur", detail, value)))
+        val value = ui.text(shown.version ?: "Inconnue", 14, 500, R.color.muted_foreground)
+        return listOf(account(shown, ""), ui.section("", line("Version du serveur", shown.versionDetail, value)))
     }
 
     private fun conversation(shown: Shown): View {

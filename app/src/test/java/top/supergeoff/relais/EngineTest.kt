@@ -100,6 +100,7 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
     val redirects = CopyOnWriteArrayList<String>()
     @Volatile var states = CopyOnWriteArrayList<String>()
     @Volatile var refreshStatus = 200
+    @Volatile var version = "0.14.2"
     @Volatile var delegates = false
     /** A question is then heard, and never answered. */
     @Volatile var silent = false
@@ -128,7 +129,7 @@ internal class Server(val web: FakeWebUi) : Dispatcher() {
                 revoked += path.substringAfterLast('/')
                 reply("{}")
             }
-            path == "/api/version" -> reply("""{"version":"0.14.2"}""")
+            path == "/api/version" -> reply("""{"version":"$version"}""")
             path == "/api/models" -> reply("""{"data":[{"id":"m"},{"id":"n"}]}""")
             path == "/api/v1/audio/realtime" -> socket().response()
             path == "/api/v1/chats/new" -> {
@@ -444,6 +445,26 @@ class EngineTest {
         until { ended.get() == 3 }
         delay(200)
         assertEquals(3, ended.get())
+    }
+
+    @Test
+    fun theVersionThatAnswersACallIsKept() = runBlocking<Unit> {
+        signedIn()
+        fake.version = "0.15.0"
+        val engine = engine()
+        val badge = Recorder()
+        val link = engine.take(badge, "s1")
+        // A call that fails proves nothing.
+        store.value = store.value!!.copy(expiresAt = 0)
+        engine.ask(link, 1)
+        badge.next<FromPhone.Failed>()
+        delay(200)
+        assertNull(settings.calledVersion)
+        store.value = store.value!!.copy(expiresAt = 4_102_444_800)
+        engine.ask(link, 2)
+        badge.next<FromPhone.Answer>()
+        until { settings.calledVersion == "0.15.0" }
+        assertEquals("0.15.0", engine.version.value)
     }
 
     @Test

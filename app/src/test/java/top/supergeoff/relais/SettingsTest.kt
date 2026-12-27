@@ -62,6 +62,7 @@ class SettingsTest {
         assertFalse(settings.needsRepair)
         assertNull(settings.server)
         assertNull(settings.account)
+        assertNull(settings.calledVersion)
         assertNull(settings.badge)
         assertNull(settings.battery)
         assertNull(settings.lastWake)
@@ -78,6 +79,7 @@ class SettingsTest {
         settings.beep = Beep.PHONE
         settings.server = "https://webui.example.test"
         settings.account = "Name"
+        settings.calledVersion = "0.14.3"
         settings.badge = "badge address"
         settings.needsRepair = true
         settings.linkOn = false
@@ -87,6 +89,7 @@ class SettingsTest {
 
         val again = Settings(prefs)
         assertEquals("model", again.model)
+        assertEquals("0.14.3", again.calledVersion)
         assertEquals(Answer.PHONE, again.answer)
         assertEquals(Chosen("address", "Earphones"), again.device)
         assertEquals(60, again.idleSeconds)

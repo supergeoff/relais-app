@@ -31,6 +31,7 @@ import top.supergeoff.relais.ui.silentBefore
 import top.supergeoff.relais.ui.spokenState
 import top.supergeoff.relais.ui.stacked
 import top.supergeoff.relais.ui.trialPermissions
+import top.supergeoff.relais.ui.versionDetail
 
 /** One test per situation of the mockup's home page. */
 class HomeTest {
@@ -155,16 +156,31 @@ class HomeTest {
     @Test
     fun aNewerServer() {
         associated()
+        assertEquals("Plus récente que RELAIS", versionDetail("0.15.0", settings))
+        assertEquals("Vérifiée avec RELAIS", versionDetail("0.14.2", settings))
+        assertNull(versionDetail("0.14.1", settings))
+        assertNull(versionDetail(null, settings))
         val home = home(version = "0.15.0")
         assertEquals(
             NoticeText(
                 "Ton serveur est en version 0.15.0. RELAIS a été vérifiée avec la 0.14.2. " +
-                    "Lance l'essai d'appel pour contrôler.",
+                    "Ce message disparaîtra après un appel réussi.",
                 Tone.WARNING,
                 Fix.TRY_CALL,
             ),
             home.notice,
         )
+    }
+
+    @Test
+    fun aNewerServerThatAnsweredACallIsNotTold() {
+        associated()
+        settings.calledVersion = "0.15.0"
+        assertNull(home(version = "0.15.0").notice)
+        assertEquals("Vérifiée avec RELAIS", versionDetail("0.15.0", settings))
+        // The next version is told again.
+        assertEquals("Plus récente que RELAIS", versionDetail("0.15.1", settings))
+        assertEquals(Fix.TRY_CALL, home(version = "0.15.1").notice!!.fix)
     }
 
     @Test

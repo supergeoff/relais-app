@@ -54,6 +54,7 @@ import top.supergeoff.relais.ui.refusedForGood
 import top.supergeoff.relais.ui.signInMessage
 import top.supergeoff.relais.ui.silentBefore
 import top.supergeoff.relais.ui.trialPermissions
+import top.supergeoff.relais.ui.versionDetail
 
 private const val ASK_TO_ASSOCIATE = 1
 private const val ASK_BLUETOOTH = 2
@@ -156,7 +157,7 @@ class MainActivity : Activity(), Actions {
         // Read here: the first use of the engine and of the sound is made on the main thread.
         val changes = merge(
             RelayService.status, RelayService.problem, RelayService.linkTest, engine.account, engine.version,
-            engine.signInError, micTrial.state, sound.outputs,
+            engine.calledVersion, engine.signInError, micTrial.state, sound.outputs,
         )
         scope.launch {
             changes.collect {
@@ -255,6 +256,7 @@ class MainActivity : Activity(), Actions {
             connecting = connecting(wantsBrowser, account, engine.signInError.value),
             pairingNotice = badgeNotice(status, settings),
             version = version,
+            versionDetail = versionDetail(version, settings),
             health = health,
             server = settings.server,
             hasBadge = settings.badge != null,

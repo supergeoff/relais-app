@@ -77,6 +77,17 @@ fun home(
     )
 }
 
+/** Newer than what RELAIS was tried with, and no call was answered on it yet. */
+private fun isUntried(version: String?, settings: Settings) =
+    version != null && isNewer(version) && version != settings.calledVersion
+
+/** On the page of the account, under the version of the server. */
+fun versionDetail(version: String?, settings: Settings) = when {
+    isUntried(version, settings) -> "Plus récente que RELAIS"
+    version != null && (version == SUPPORTED_VERSION || version == settings.calledVersion) -> "Vérifiée avec RELAIS"
+    else -> null
+}
+
 /** One message at most, the most urgent one. */
 private fun notice(
     account: Account, status: LinkStatus, settings: Settings, version: String?, health: Health,
@@ -88,9 +99,9 @@ private fun notice(
         NoticeText("${pill(status).word}.", Tone.DANGER)
     // Without a badge, the phone has nothing to keep yet.
     settings.badge != null && healthNotice(health) != null -> healthNotice(health)
-    account is Account.In && version != null && isNewer(version) -> NoticeText(
+    account is Account.In && isUntried(version, settings) -> NoticeText(
         "Ton serveur est en version $version. RELAIS a été vérifiée avec la $SUPPORTED_VERSION. " +
-            "Lance l'essai d'appel pour contrôler.",
+            "Ce message disparaîtra après un appel réussi.",
         Tone.WARNING,
         Fix.TRY_CALL,
     )

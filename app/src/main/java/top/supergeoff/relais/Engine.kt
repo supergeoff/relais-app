@@ -169,11 +169,15 @@ class Engine(
     private val inbox = Channel<() -> Unit>(Channel.UNLIMITED)
     private val state = MutableStateFlow(stored())
     private val serverVersion = MutableStateFlow<String?>(null)
+    private val called = MutableStateFlow(settings.calledVersion)
     private val notices = MutableSharedFlow<Notice>(extraBufferCapacity = 8)
     private val failure = MutableStateFlow<String?>(null)
 
     val account: StateFlow<Account> = state
     val version: StateFlow<String?> = serverVersion
+
+    /** [Settings.calledVersion], for the screen to follow it. */
+    val calledVersion: StateFlow<String?> = called
     val events: SharedFlow<Notice> = notices
 
     /** Why the last sign-in failed, as said to the user. */
@@ -258,11 +262,29 @@ class Engine(
 
     private fun deliver(from: Current, message: FromPhone) {
         if (from !== current) return
+        if (message is FromPhone.Answer) answered(from)
         val to = served ?: return
         if (message is FromPhone.Link) to.linked = true
         if (!to.linked) return
         // A badge that fails must not end the delivery.
         runCatching { to.badge.send(message) }
+    }
+
+    /** Asked now: the server may have changed since its version was last read. */
+    private fun answered(of: Current) {
+        scope.launch {
+            try {
+                val version = of.session.serverVersion()
+                if (of !== current) return@launch
+                settings.calledVersion = version
+                serverVersion.value = version
+                called.value = version
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // Asked again after the next answer.
+            }
+        }
     }
 
     /** The chats of an account that was left are not notified. */

@@ -54,6 +54,11 @@ class Settings(private val prefs: SharedPreferences) {
         get() = prefs.getString("account", null)
         set(v) = put("account", v)
 
+    /** The version of the server that last answered a call to the end. */
+    var calledVersion: String?
+        get() = prefs.getString("calledVersion", null)
+        set(v) = put("calledVersion", v)
+
     /** Bluetooth address of the associated badge. */
     var badge: String?
         get() = prefs.getString("badge", null)
