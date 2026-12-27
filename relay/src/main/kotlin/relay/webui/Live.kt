@@ -66,10 +66,8 @@ class Live(private val session: Session, http: OkHttpClient) {
         var attempt = 0
         while (true) {
             try {
-                connection { event ->
-                    if (event == LiveEvent.Joined) attempt = 0
-                    emit(event)
-                }
+                // A server that cuts right after each join is waited for longer each time.
+                connection(held = { attempt = 0 }) { emit(it) }
             } catch (_: ServerError) {
                 // A renewal that fails now may pass later.
             } catch (_: ServerUnreachable) {
@@ -82,7 +80,7 @@ class Live(private val session: Session, http: OkHttpClient) {
     }.buffer(Channel.UNLIMITED)
 
     /** One connection, until it is lost, silent or refused. */
-    private suspend fun connection(deliver: suspend (LiveEvent) -> Unit): Unit = coroutineScope {
+    private suspend fun connection(held: () -> Unit, deliver: suspend (LiveEvent) -> Unit): Unit = coroutineScope {
         val frames = Channel<String>(Channel.UNLIMITED)
         val request = Request.Builder().url("${session.server()}/ws/socket.io/?EIO=4&transport=websocket").build()
         val socket = http.newWebSocket(request, listener(frames))
@@ -105,6 +103,9 @@ class Live(private val session: Session, http: OkHttpClient) {
                         true -> if (!joined) {
                             joined = true
                             deliver(LiveEvent.Joined)
+                        } else {
+                            // The link lasted until the next join.
+                            held()
                         }
                         null -> {}
                     }

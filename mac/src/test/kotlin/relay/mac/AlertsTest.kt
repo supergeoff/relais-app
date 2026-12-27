@@ -48,7 +48,7 @@ private fun response(body: String, code: Int = 200) = MockResponse.Builder().cod
 
 /** The chats, the list of those that wait and the socket of one Open WebUI. */
 private class Alerting : Dispatcher() {
-    class Chat(val call: String?, val title: String, val listed: Boolean)
+    class Chat(val call: String?, val title: String, val listed: Boolean, val message: String)
 
     val chats = LinkedHashMap<String, Chat>()
     val resolved = CopyOnWriteArrayList<Pair<String, String>>()
@@ -59,8 +59,8 @@ private class Alerting : Dispatcher() {
     @Volatile var waitingCode = 200
     val listings = java.util.concurrent.atomic.AtomicInteger()
 
-    fun chat(id: String, call: String?, title: String = "Essai badge secret", listed: Boolean = true) {
-        chats[id] = Chat(call, title, listed)
+    fun chat(id: String, call: String?, title: String = "Essai badge secret", listed: Boolean = true, message: String = "m") {
+        chats[id] = Chat(call, title, listed, message)
     }
 
     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -80,8 +80,8 @@ private class Alerting : Dispatcher() {
         reads += id
         val chat = chats.getValue(id)
         return response(
-            """{"id":"$id","title":"${chat.title}","chat":{"history":{"currentId":"m","messages":{"m":
-            {"id":"m","parentId":null,"role":"assistant","content":"secret text","done":false,"output":[${chat.call.orEmpty()}]}}}}}""",
+            """{"id":"$id","title":"${chat.title}","chat":{"history":{"currentId":"${chat.message}","messages":{"${chat.message}":
+            {"id":"${chat.message}","parentId":null,"role":"assistant","content":"secret text","done":false,"output":[${chat.call.orEmpty()}]}}}}}""",
             chatCode,
         )
     }
@@ -191,7 +191,7 @@ class AlertsTest {
                 "$AT sortie aaaaaaaa",
                 "$AT aaaaaaaa : autorisation",
                 "$AT bloqué aaaaaaaa",
-                "$AT aaaaaaaa : plus rien en attente",
+                "$AT aaaaaaaa : demande illisible",
                 "$AT terminé aaaaaaaa",
                 "$AT erreur aaaaaaaa",
             ),
@@ -350,6 +350,7 @@ class AlertsTest {
             alerting.chat(FIRST, null)
             output()
             lines(7)
+            assertEquals("$AT aaaaaaaa : plus rien en attente", lines[6])
             assertEquals(2, alerting.reads.size)
             output()
             socket.signal(FIRST, "chat:completion", """{"done":true}""")
@@ -444,6 +445,64 @@ class AlertsTest {
         FileStore(directory).save(Stored(server.url("/").toString().trimEnd('/'), "s", "secret-token", 1, "secret-refresh"))
         assertFailsWith<SessionExpired> {
             runBlocking { withTimeout(10_000) { alerts(Live(session, http), web, clock, { lines.add(it) }) } }
+        }
+    }
+
+    @Test
+    fun theSameCallIdInALaterMessageIsAnotherRequest() {
+        listening("autoriser") {
+            val socket = joined()
+            alerting.chat(FIRST, PERMISSION)
+            socket.blocked(FIRST)
+            lines(4)
+            alerting.chat(FIRST, PERMISSION, message = "m2")
+            socket.blocked(FIRST)
+            lines(7)
+        }
+        assertEquals(
+            listOf("m", "m2").map { "/api/v1/chats/$FIRST/messages/$it/resolve" },
+            alerting.resolved.map { it.first },
+        )
+    }
+
+    @Test
+    fun theSameCallIdInALaterMessageIsNotTheDisplayedRequest() {
+        alerting.chat(FIRST, PERMISSION, message = "m2")
+        val status = runBlocking {
+            reply(web, "autoriser", { lines.add(it) }, expected = Triple(FIRST, "m", "c1"))
+        }
+        assertEquals(1, status)
+        assertEquals(listOf("Refusé : la demande en attente n'est pas celle affichée."), lines.toList())
+        assertEquals(0, alerting.resolved.size)
+    }
+
+    @Test
+    fun aListedChatWhoseQuestionCannotBeReadIsSaidSo() {
+        alerting.chat(FIRST, questions(options = """[{"secret":1}]"""))
+        listening {
+            socket()
+            lines(2)
+        }
+        assertEquals("$AT aaaaaaaa : demande illisible", lines[1])
+    }
+
+    @Test
+    fun aChatThatEndedOrFailedIsNotReadOnItsOutput() {
+        alerting.chat(FIRST, null)
+        listening {
+            val socket = joined()
+            alerting.chat(FIRST, PERMISSION)
+            listOf("chat:completion" to """{"done":true}""", "chat:message:error" to "{}").forEachIndexed { index, (type, data) ->
+                val start = 1 + index * 5
+                socket.blocked(FIRST)
+                lines(start + 2)
+                socket.signal(FIRST, type, data)
+                socket.signal(FIRST, "chat:completion", """{"output":[]}""")
+                // The next line shows that the output was dealt with.
+                socket.signal(SECOND, "chat:completion", """{"done":true}""")
+                lines(start + 5)
+                assertEquals(index + 1, alerting.reads.size)
+            }
         }
     }
 }

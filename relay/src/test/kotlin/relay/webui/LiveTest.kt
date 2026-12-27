@@ -131,6 +131,17 @@ private class Rig(val server: MockWebServer) {
 
     fun lost() = events.count { it == LiveEvent.Lost }
 
+    /** The link lasts until the second join is acknowledged. */
+    fun holds(side: ServerSide) {
+        settle(side)
+        advance(30_000)
+        settle(side)
+        advance(30_000)
+        assertEquals("""421["user-join",{"auth":{"token":"token-1"}}]""", side.received())
+        side.send("431$ACCOUNT")
+        settle(side)
+    }
+
     /** A ping and its answer : all that was sent before has been read. */
     fun settle(side: ServerSide) {
         side.send("2")
@@ -267,6 +278,7 @@ class LiveTest {
                 advance(1)
             }
             join(first)
+            holds(first)
             first.socket!!.close(1000, null)
             await("the cut") { lost() == delays.size + 1 }
             advance(999)
@@ -275,6 +287,25 @@ class LiveTest {
             advance(1)
             join(second)
             assertEquals(2, events.count { it == LiveEvent.Joined })
+        }
+    }
+
+    @Test
+    fun a_link_cut_after_each_join_waits_longer_each_time() {
+        val delays = listOf(1, 2, 5, 15, 30, 60, 60)
+        val sides = List(delays.size + 1) { ServerSide() }
+        live(*sides.map { it.response() }.toTypedArray()) {
+            listen()
+            delays.forEachIndexed { index, delay ->
+                join(sides[index])
+                sides[index].socket!!.close(1000, null)
+                await("loss ${index + 1}") { lost() == index + 1 }
+                advance(delay.seconds.inWholeMilliseconds - 1)
+                Thread.sleep(50)
+                assertEquals(index + 1, server.requestCount, "too early after $delay s")
+                advance(1)
+            }
+            join(sides.last())
         }
     }
 

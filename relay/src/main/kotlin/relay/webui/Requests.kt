@@ -7,7 +7,10 @@ import kotlinx.serialization.json.JsonObject
 import relay.account.string
 
 /** What an Open WebUI chat stopped for: a permission or questions. Reads the chat, asks nothing. */
-class WaitingRequest(val chatId: String, val messageId: String, val callId: String, val ask: Ask)
+class WaitingRequest(val chatId: String, val messageId: String, val callId: String, val ask: Ask) {
+    /** What identifies the request: a provider may reuse a call id from one message to the next. */
+    val key get() = Triple(chatId, messageId, callId)
+}
 
 sealed interface Ask {
     class Questions(val list: List<Question>) : Ask
