@@ -18,6 +18,7 @@ class FakeWebUi : Dispatcher() {
     private class Chat(var title: String) {
         val messages = LinkedHashMap<String, JsonObject>()
         var current: String? = null
+        var updatedAt = 0L
         val runs = mutableListOf<String>()
     }
 
@@ -29,6 +30,11 @@ class FakeWebUi : Dispatcher() {
     var cancels = 0
     var models = """["m"]"""
     var cancelWorks = true
+    /** "METHOD /path" of every request. */
+    val requests = mutableListOf<String>()
+    /** The bodies of the `resolve` requests. */
+    val resolved = mutableListOf<JsonObject>()
+    var resolveStatus = 200
 
     fun messages(chat: String = "chat1") = chats.getValue(chat).messages.values.toList()
     fun message(id: String) = chats.values.firstNotNullOf { it.messages[id] }
@@ -42,6 +48,21 @@ class FakeWebUi : Dispatcher() {
             chat.current = "other"
             chat.runs += "elsewhere"
         }
+    }
+
+    /** A chat whose answer [message] stopped on these tool calls. */
+    fun block(chat: String, vararg calls: String, message: String = "m-$chat", title: String = "Seeded", updatedAt: Long = 0) {
+        val target = chats.getOrPut(chat) { Chat(title) }
+        target.title = title
+        target.updatedAt = updatedAt
+        target.messages[message] =
+            parse("""{"id":"$message","parentId":null,"role":"assistant","done":false,"output":[${calls.joinToString()}]}""")
+        target.current = message
+    }
+
+    private fun waits(chat: Chat) = chat.messages.values.any { message ->
+        val output = message["output"]?.toString().orEmpty()
+        "\"pending\"" in output || "\"requires_approval\"" in output
     }
 
     private fun change(id: String, vararg fields: Pair<String, String>) {
@@ -82,10 +103,14 @@ class FakeWebUi : Dispatcher() {
     @Synchronized
     override fun dispatch(request: RecordedRequest): MockResponse {
         val path = request.target.substringBefore('?')
+        requests += "${request.method} $path"
         if (failing.any { path.startsWith(it) }) return reply("{}", 500)
         val body = request.body?.utf8()?.takeIf { it.isNotEmpty() }?.let { parse(it) }
         val parts = path.removePrefix("/api/v1/chats/").split('/')
         return when {
+            path == "/api/v1/activity/waiting" -> reply(
+                """{"items":${chats.filterValues(::waits).keys.sorted().map { """{"id":"$it"}""" }}}""",
+            )
             path == "/api/models" -> reply("""{"data":[{"id":"m"}]}""")
             path == "/api/v1/users/user/settings" -> reply("""{"ui":{"autoTags":false}}""")
             path == "/api/config" -> reply("""{"features":{}}""")
@@ -124,6 +149,15 @@ class FakeWebUi : Dispatcher() {
                 reply("{}")
             }
             !chats.containsKey(parts[0]) -> reply("{}", 401)
+            parts.size == 4 && parts[3] == "resolve" -> {
+                resolved += body!!
+                if (resolveStatus == 200) {
+                    val output = message(parts[2]).getValue("output").toString()
+                    change(parts[2], "output" to output.replace("\"pending\"", "\"completed\"")
+                        .replace("\"requires_approval\"", "\"completed\""))
+                }
+                reply("{}", resolveStatus)
+            }
             body != null -> {
                 merge(chats.getValue(parts[0]), body.getValue("chat").jsonObject)
                 reply("{}")
@@ -133,7 +167,7 @@ class FakeWebUi : Dispatcher() {
                 val history = """{"currentId":${JsonPrimitive(chat.current)},"messages":${JsonObject(chat.messages)}}"""
                 val runs = JsonArray(chat.runs.map { JsonPrimitive(it) })
                 reply(
-                    """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"run_ids":$runs,
+                    """{"id":"${parts[0]}","title":${JsonPrimitive(chat.title)},"updated_at":${chat.updatedAt},"run_ids":$runs,
                     "chat":{"models":$models,"history":$history}}""",
                 )
             }

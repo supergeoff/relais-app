@@ -1,0 +1,475 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package relay
+
+import java.io.IOException
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
+import mockwebserver3.MockWebServer
+import okhttp3.OkHttpClient
+import relay.account.FakeClock
+import relay.account.MemoryStore
+import relay.account.Session
+import relay.account.SessionExpired
+import relay.account.Stored
+import relay.link.AlertAsk
+import relay.link.AlertKind
+import relay.link.FromPhone
+import relay.link.Outcome
+import relay.link.ToPhone
+import relay.webui.Change
+import relay.webui.FakeWebUi
+import relay.webui.LiveEvent
+import relay.webui.WebUi
+
+private fun call(id: String, name: String, arguments: String) =
+    """{"type":"function_call","call_id":"$id","name":"$name","status":"pending","arguments":${JsonPrimitive(arguments)}}"""
+
+private fun permission(id: String = "c", arguments: String = """{"to":"a"}""") = call(id, "send_mail", arguments)
+
+private fun question(id: String, text: String, other: Boolean, vararg labels: String) =
+    """{"id":"$id","question":"$text","allow_other":$other,"options":[${labels.joinToString { """{"label":"$it"}""" }}]}"""
+
+private fun questions(vararg list: String, id: String = "q") =
+    call(id, "ask_user", """{"questions":[${list.joinToString()}]}""")
+
+private val THREE = questions(
+    question("q1", "How?", false, "Train", "Car"),
+    question("q2", "When?", false, "Today", "Later"),
+    question("q3", "Who?", true, "Me"),
+)
+
+class AlertsTest {
+    private val server = MockWebServer()
+    private val web = FakeWebUi()
+
+    @BeforeTest
+    fun start() {
+        server.dispatcher = web
+        server.start()
+    }
+
+    @AfterTest
+    fun stop() = server.close()
+
+    private inner class Rig(val test: TestScope) {
+        var offline = false
+        var audible = true
+        val heard = mutableListOf<FromPhone>()
+        val unreached = mutableListOf<Pair<String, Boolean>>()
+        var beeps = 0
+        val store = MemoryStore(Stored(server.url("/").toString().trimEnd('/'), "s", "access", 4_102_444_800, "refresh"))
+        private val http = OkHttpClient.Builder()
+            .addInterceptor { if (offline) throw IOException("down") else it.proceed(it.request()) }
+            .build()
+        private val clock = FakeClock()
+        private val events = MutableSharedFlow<LiveEvent>(extraBufferCapacity = 64)
+        val alerts = Alerts(
+            test.backgroundScope,
+            WebUi(Session(store, http, clock), http, clock, { "id" }, StandardTestDispatcher(test.testScheduler)),
+            clock,
+            tell = { heard += it },
+            talking = { false },
+            audible = { audible },
+            unreached = { chat, on -> unreached += chat to on },
+            onAlert = { beeps++ },
+            seen = object : Seen {
+                override var at: Long? = null
+            },
+        )
+
+        init {
+            test.backgroundScope.launch { alerts.follow(events) }
+            test.runCurrent()
+        }
+
+        fun pass(millis: Long = 1_000) {
+            test.advanceTimeBy(millis)
+            test.runCurrent()
+        }
+
+        fun signal(chat: String, change: Change = Change.BLOCKED) {
+            events.tryEmit(LiveEvent.Changed(chat, null, change))
+        }
+
+        fun blocked(chat: String = "c1") {
+            signal(chat)
+            pass()
+        }
+
+        fun join() {
+            events.tryEmit(LiveEvent.Joined)
+            pass()
+        }
+
+        fun send(message: ToPhone) {
+            alerts.receive(message)
+            test.runCurrent()
+        }
+
+        fun dictate(id: String, question: Int, text: String?): Outcome {
+            var outcome: Outcome? = null
+            test.backgroundScope.launch { outcome = alerts.dictated(id, question, text) }
+            test.runCurrent()
+            return outcome!!
+        }
+
+        inline fun <reified T : FromPhone> all() = heard.filterIsInstance<T>()
+        val shown get() = all<FromPhone.Alert>()
+        val results get() = all<FromPhone.AlertResult>().map { it.id to it.outcome }
+        val gone get() = all<FromPhone.AlertGone>().map { it.id }
+        val waiting get() = all<FromPhone.Waiting>().last()
+        val asked get() = shown.last().ask as AlertAsk.Question
+        fun gets(chat: String) = web.requests.count { it == "GET /api/v1/chats/$chat" }
+        val posts get() = web.requests.count { it.endsWith("/resolve") }
+    }
+
+    private fun test(block: Rig.() -> Unit) = runTest { Rig(this).block() }
+
+    @Test
+    fun a_blocked_chat_alerts_once() = test {
+        web.block("c1", permission(), title = "Mail")
+        repeat(3) { signal("c1") }
+        pass()
+        assertEquals(2, gets("c1"))
+        blocked()
+        assertEquals(
+            listOf(FromPhone.Alert("a1", "Mail", true, AlertAsk.Permission("send_mail", "to : a", false))),
+            shown,
+        )
+        assertEquals(listOf("a1"), waiting.items.map { it.id })
+        assertEquals(AlertKind.Permission, waiting.items.single().kind)
+        assertEquals("send_mail", waiting.items.single().text)
+        assertEquals(1, beeps)
+    }
+
+    @Test
+    fun a_group_gives_one_alert() = test {
+        web.block("c1", permission(), title = "Old", updatedAt = 1)
+        web.block("c2", permission(), title = "New", updatedAt = 2)
+        signal("c2")
+        signal("c1")
+        pass()
+        assertEquals(listOf("New"), shown.map { it.title })
+        assertEquals(listOf("New", "Old"), waiting.items.map { it.title })
+        assertEquals(2, waiting.count)
+        assertEquals(1, beeps)
+    }
+
+    @Test
+    fun only_ten_are_listed() = test {
+        repeat(11) { web.block("c$it", permission()) }
+        join()
+        assertEquals(10, waiting.items.size)
+        assertEquals(11, waiting.count)
+    }
+
+    @Test
+    fun what_waited_before_is_found_on_joining() = test {
+        web.block("c1", permission())
+        join()
+        assertEquals(1, shown.size)
+        join()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun handled_elsewhere_goes_away() = test {
+        web.block("c1", permission())
+        blocked()
+        web.block("c1")
+        signal("c1", Change.OUTPUT)
+        pass()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(0, waiting.count)
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.AlreadyHandled), results)
+        assertEquals(0, posts)
+    }
+
+    @Test
+    fun an_unknown_chat_is_read_only_when_blocked() = test {
+        web.block("c1", permission())
+        listOf(Change.OUTPUT, Change.FINISHED, Change.FAILED, Change.READ).forEach { signal("c1", it) }
+        pass()
+        assertEquals(0, gets("c1"))
+    }
+
+    @Test
+    fun a_failed_reread_keeps_the_request() = test {
+        web.block("c1", permission())
+        blocked()
+        web.failing += "/api/v1/chats/c1"
+        blocked()
+        assertEquals(emptyList(), gone)
+    }
+
+    @Test
+    fun the_next_request_of_a_message_alerts() = test {
+        web.block("c1", permission("one"))
+        blocked()
+        web.block("c1", permission("two"))
+        blocked()
+        assertEquals(listOf("a1"), gone)
+        assertEquals(listOf("a1", "a2"), shown.map { it.id })
+    }
+
+    @Test
+    fun a_decision_never_reaches_a_newer_request() = test {
+        web.block("c1", permission(arguments = """{"to":"a"}"""))
+        blocked()
+        web.block("c1", permission(arguments = """{"to":"b"}"""))
+        blocked()
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.AlreadyHandled), results)
+        assertEquals(0, posts)
+    }
+
+    @Test
+    fun a_decision_is_sent_once() = test {
+        web.block("c1", permission())
+        blocked()
+        alerts.receive(ToPhone.Decide("a1", false))
+        alerts.receive(ToPhone.Decide("a1", true))
+        pass()
+        assertEquals(listOf("a1" to Outcome.Refused), results)
+        assertEquals("\"reject\"", web.resolved.single()["action"].toString())
+        assertEquals(0, waiting.count)
+        blocked()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun three_questions_are_answered_together() = test {
+        web.block("c1", THREE)
+        blocked()
+        assertEquals(listOf(0, 3), listOf(asked.index, asked.count))
+        send(ToPhone.Choose("a1", 0, 1))
+        assertEquals(1, asked.index)
+        // Neither the question now asked nor a choice of it.
+        send(ToPhone.Choose("a1", 0, 0))
+        send(ToPhone.Choose("a1", 1, 2))
+        send(ToPhone.Choose("a1", 1, 0))
+        assertEquals(0, posts)
+        assertEquals(listOf(true, false, false), shown.map { it.sound })
+        assertEquals(emptyList(), results)
+        send(ToPhone.Choose("a1", 2, 0))
+        assertEquals(listOf("a1" to Outcome.Sent), results)
+        val answers = web.resolved.single()["answers"].toString()
+        assertEquals(1, posts)
+        assertTrue(listOf("Car", "Today", "Me").all { "\"label\":\"$it\"" in answers })
+    }
+
+    @Test
+    fun reopening_resumes_at_the_next_question() = test {
+        web.block("c1", THREE)
+        blocked()
+        send(ToPhone.Choose("a1", 0, 0))
+        send(ToPhone.OpenAlert("a1"))
+        assertEquals(1, asked.index)
+        assertEquals(false, shown.last().sound)
+    }
+
+    @Test
+    fun long_lists_and_texts_are_cut() = test {
+        val long = "word ".repeat(50)
+        web.block("c1", questions(question("q1", "**Which?**", false, long, *Array(12) { "n$it" })))
+        blocked()
+        assertEquals("Which?", asked.text)
+        assertEquals(12, asked.choices.size)
+        assertTrue(asked.choices.first().label.length <= 80)
+    }
+
+    @Test
+    fun already_handled() = test {
+        web.block("c1", permission())
+        blocked()
+        web.resolveStatus = 409
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.AlreadyHandled), results)
+        assertEquals(listOf("a1"), gone)
+        assertEquals(0, waiting.count)
+        blocked()
+        assertEquals(1, shown.size)
+    }
+
+    @Test
+    fun an_unsent_decision_is_not_sent_later() = test {
+        web.block("c1", permission())
+        blocked()
+        offline = true
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.NoNetwork), results)
+        offline = false
+        join()
+        pass(60_000)
+        assertEquals(0, posts)
+        assertEquals(1, waiting.count)
+        send(ToPhone.Decide("a1", true))
+        assertEquals("a1" to Outcome.Allowed, results.last())
+    }
+
+    @Test
+    fun a_refusal_of_the_server_keeps_the_request() = test {
+        web.block("c1", THREE)
+        blocked()
+        send(ToPhone.Choose("a1", 0, 0))
+        send(ToPhone.Choose("a1", 1, 0))
+        web.resolveStatus = 500
+        send(ToPhone.Choose("a1", 2, 0))
+        assertEquals(listOf("a1" to Outcome.Failed), results)
+        web.resolveStatus = 200
+        send(ToPhone.Choose("a1", 2, 0))
+        assertEquals("a1" to Outcome.Sent, results.last())
+    }
+
+    @Test
+    fun an_expired_session_is_said() = test {
+        web.block("c1", permission())
+        blocked()
+        store.clear()
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.SessionExpired), results)
+    }
+
+    @Test
+    fun following_ends_with_the_session() = test {
+        test.backgroundScope.launch {
+            assertFailsWith<SessionExpired> { alerts.follow(flow { throw SessionExpired() }) }
+        }
+        pass()
+    }
+
+    @Test
+    fun a_cut_permission_cannot_be_allowed() = test {
+        web.block("c1", permission(arguments = """{"body":"${"word ".repeat(400)}"}"""))
+        blocked()
+        val shownText = shown.single().ask as AlertAsk.Permission
+        assertTrue(shownText.cut && shownText.text.length <= TEXT_LIMIT)
+        send(ToPhone.Decide("a1", true))
+        assertEquals(listOf("a1" to Outcome.Failed), results)
+        assertEquals(0, posts)
+        send(ToPhone.Decide("a1", false))
+        assertEquals("a1" to Outcome.Refused, results.last())
+    }
+
+    @Test
+    fun a_permission_keeps_its_exact_text() = test {
+        web.block("c1", permission(arguments = """{"command":"# echo **a**\n__b__","delay":5}"""))
+        blocked()
+        assertEquals("command : # echo **a**\n__b__\ndelay : 5", (shown.single().ask as AlertAsk.Permission).text)
+    }
+
+    @Test
+    fun a_spoken_choice() = test {
+        fun spoken(other: Boolean, text: String?): Pair<Outcome, String> {
+            val chat = "s${web.resolved.size}-${shown.size}"
+            web.block(chat, questions(question("q1", "How?", other, "Train de nuit", "Vélo", "Car")))
+            blocked(chat)
+            val before = web.resolved.size
+            val outcome = dictate(shown.last().id, 0, text)
+            return outcome to web.resolved.drop(before).joinToString { it["answers"].toString() }
+        }
+        spoken(true, "velo !").let { assertTrue(it.first == Outcome.Sent && "\"option_index\":1" in it.second) }
+        spoken(true, "plutôt le vélo").let { assertTrue("\"text\":\"plutôt le vélo\"" in it.second) }
+        spoken(false, "plutôt le vélo").let { assertTrue("\"option_index\":1" in it.second) }
+        assertEquals(Outcome.Choose to "", spoken(false, "le vélo ou le car"))
+        assertEquals(Outcome.Choose to "", spoken(false, "la carriole"))
+        assertEquals(Outcome.NotUnderstood to "", spoken(true, null))
+    }
+
+    @Test
+    fun a_dictated_answer_needs_its_question() = test {
+        web.block("c1", THREE)
+        web.block("c2", permission())
+        blocked("c1")
+        blocked("c2")
+        assertEquals(Outcome.AlreadyHandled, dictate("a1", 1, "Today"))
+        assertEquals(Outcome.Failed, dictate("a2", 0, "oui"))
+        assertEquals(Outcome.AlreadyHandled, dictate("a9", 0, "oui"))
+        assertEquals(Outcome.Sent, dictate("a1", 0, "car"))
+        assertEquals(1, asked.index)
+        assertEquals(0, posts)
+    }
+
+    @Test
+    fun an_unreached_badge_is_told_after_30_seconds() = test {
+        web.block("c1", permission())
+        signal("c1")
+        pass(29_999)
+        assertEquals(emptyList(), unreached)
+        pass(1)
+        assertEquals(listOf("c1" to true), unreached)
+        send(ToPhone.AlertReceived("a1"))
+        assertEquals("c1" to false, unreached.last())
+        web.block("c2", permission())
+        blocked("c2")
+        send(ToPhone.AlertReceived("a2"))
+        pass(60_000)
+        assertEquals(2, unreached.size)
+    }
+
+    @Test
+    fun a_group_is_received_with_its_alert() = test {
+        web.block("c1", permission())
+        web.block("c2", permission())
+        join()
+        send(ToPhone.AlertReceived(shown.single().id))
+        pass(60_000)
+        assertEquals(emptyList(), unreached)
+    }
+
+    @Test
+    fun a_settled_request_is_no_longer_unreached() = test {
+        web.block("c1", permission())
+        blocked()
+        linked()
+        pass(30_000)
+        web.block("c1")
+        blocked()
+        assertEquals(listOf("c1" to true, "c1" to false), unreached)
+    }
+
+    private fun Rig.linked() {
+        alerts.linked(false)
+        test.runCurrent()
+    }
+
+    @Test
+    fun a_returning_badge_gets_what_it_missed() = test {
+        web.block("c1", permission())
+        blocked()
+        heard.clear()
+        alerts.linked(true)
+        pass(0)
+        assertTrue(heard.first() is FromPhone.Waiting)
+        assertEquals(listOf("a1"), shown.map { it.id })
+        send(ToPhone.AlertReceived("a1"))
+        heard.clear()
+        alerts.linked(true)
+        pass(0)
+        assertEquals(1, heard.size)
+    }
+
+    @Test
+    fun quiet_when_the_phone_is() = test {
+        audible = false
+        web.block("c1", permission())
+        blocked()
+        assertEquals(false, shown.single().sound)
+        assertEquals(0, beeps)
+    }
+}
