@@ -191,7 +191,7 @@ class AlertsTest {
                 "$AT sortie aaaaaaaa",
                 "$AT aaaaaaaa : autorisation",
                 "$AT bloqué aaaaaaaa",
-                "$AT aaaaaaaa : demande illisible",
+                "$AT aaaaaaaa : demande illisible ou déjà traitée",
                 "$AT terminé aaaaaaaa",
                 "$AT erreur aaaaaaaa",
             ),
@@ -483,7 +483,7 @@ class AlertsTest {
             socket()
             lines(2)
         }
-        assertEquals("$AT aaaaaaaa : demande illisible", lines[1])
+        assertEquals("$AT aaaaaaaa : demande illisible ou déjà traitée", lines[1])
     }
 
     @Test
@@ -504,5 +504,21 @@ class AlertsTest {
                 assertEquals(index + 1, alerting.reads.size)
             }
         }
+    }
+
+    @Test
+    fun aChatReadInThePageIsStillFollowed() {
+        alerting.chat(FIRST, null)
+        listening {
+            val socket = joined()
+            alerting.chat(FIRST, PERMISSION)
+            socket.blocked(FIRST)
+            lines(3)
+            socket.signal(FIRST, "chat:list", """{"chat_id":"$FIRST","last_read_at":1700000000}""")
+            alerting.chat(FIRST, null)
+            socket.signal(FIRST, "chat:completion", """{"output":[]}""")
+            lines(5)
+        }
+        assertEquals(listOf("$AT sortie aaaaaaaa", "$AT aaaaaaaa : plus rien en attente"), lines.drop(3))
     }
 }

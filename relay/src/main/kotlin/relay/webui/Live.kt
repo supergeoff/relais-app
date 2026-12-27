@@ -191,7 +191,8 @@ private fun changed(frame: String): LiveEvent.Changed? {
             inner != null && "output" in inner -> Change.OUTPUT
             else -> null
         }
-        "chat:list" -> Change.FINISHED
+        // The server says the same when a page only opens the chat.
+        "chat:list" -> Change.FINISHED.takeUnless { inner != null && "last_read_at" in inner }
         "chat:message:error" -> Change.FAILED
         else -> null
     } ?: return null

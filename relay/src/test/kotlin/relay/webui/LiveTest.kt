@@ -222,6 +222,8 @@ class LiveTest {
             side.send(event("chat:completion", """{"output":[]}"""))
             side.send("""42["events",{"data":{"type":"chat:list","data":{"chat_id":"other"}}}]""")
             side.send(event("chat:list", "{}"))
+            // Opened in the page: a read, not an end.
+            side.send(event("chat:list", """{"chat_id":"c","last_read_at":1700000000}"""))
             side.send(event("chat:message:error", "{}"))
             side.send("427" + event("chat:message:error", "{}").removePrefix("42"))
             side.send(event("chat:active", """{"active":true}"""))

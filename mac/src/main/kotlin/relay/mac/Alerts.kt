@@ -126,7 +126,7 @@ internal suspend fun alerts(live: Live, web: WebUi, clock: Clock, out: (String) 
     }
 
     // Said to wait by the server: a request that is not found there is one that cannot be read.
-    val unreadable = "demande illisible"
+    val unreadable = "demande illisible ou déjà traitée"
 
     live.events().collect { event ->
         when (event) {
