@@ -1,0 +1,398 @@
+/// The port of `LineSpeakerTest`, and the thread of the queue.
+namespace call
+
+@derive(Copy)
+struct Line { written: i64 = 0, position: i64 = 0, broken: bool = false, closed: bool = false }
+
+struct Desk {
+    lines: Vec<Line> = []
+    output: bool = true
+    present: bool = true
+    looks: u64 = 0
+    /// What is written is played at once.
+    instant: bool = false
+    nanos: i64 = 0
+}
+
+fn drop_desk(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.release_mutex(move desk) }
+
+/// Lines of 100 ms of buffer; they play only when the test says so.
+layer Outputs.Fake(move desk: std.sync.Shared<std.sync.Mutex<Desk>>): Outputs {
+    defer drop_desk(move desk)
+    fn open() -> Option<u64> {
+        std.sync.Shared.with_mutex(desk, { mut d =>
+            if d.output {
+                d.lines.push(Line {})
+                .Some(d.lines.len() - 1)
+            } else {
+                .None
+            }
+        })
+    }
+    fn free(line: u64) -> i64 fails { LineLost } {
+        std.sync.Shared.with_mutex(desk, { d => (2400 - (d.lines[line].written - d.lines[line].position)) * 2 })
+    }
+    fn position(line: u64) -> i64 fails { LineLost } { std.sync.Shared.with_mutex(desk, { d => d.lines[line].position }) }
+    fn write(line: u64, pcm: [u8]) fails { LineLost } {
+        let samples = (pcm.len() / 2).to_i64()
+        let broken = std.sync.Shared.with_mutex(desk, { mut d =>
+            if !d.lines[line].broken { d.lines[line].written += samples }
+            if d.instant { d.lines[line].position = d.lines[line].written }
+            d.lines[line].broken
+        })
+        if broken { fail LineLost {} }
+    }
+    fn close(line: u64) { std.sync.Shared.with_mutex(desk, { mut d => d.lines[line].closed = true }) }
+    fn present() -> bool {
+        std.sync.Shared.with_mutex(desk, { mut d =>
+            d.looks += 1
+            d.present
+        })
+    }
+    fn nanos() -> i64 { std.sync.Shared.with_mutex(desk, { d => d.nanos }) }
+}
+
+struct Bench {
+    speaker: LineSpeaker = LineSpeaker.new()
+    idles: u64 = 0
+}
+
+fn desk_of() -> std.sync.Shared<std.sync.Mutex<Desk>> { std.sync.Shared.new_mutex(Desk {}) }
+
+/// One turn of the thread that moves the sound.
+fn Bench.step(mut b: Bench) needs { Outputs } {
+    for line in b.speaker.left() { Outputs.close(line) }
+    if b.speaker.wants() is .Some(real) {
+        let line: Option<u64> = if real { Outputs.open() } else { .None }
+        b.speaker.opened(line)
+    }
+    if b.speaker.move_on() { b.idles += 1 }
+    for line in b.speaker.left() { Outputs.close(line) }
+}
+
+fn Bench.play(mut b: Bench, millis: u64) { b.speaker.play(Vec.filled(millis * 48, 0u8)) }
+
+fn advance(desk: std.sync.Shared<std.sync.Mutex<Desk>>, mut b: Bench, millis: i64) needs { Outputs } {
+    std.sync.Shared.with_mutex(desk, { mut d => d.nanos += millis * 1000000 })
+    b.step()
+}
+
+/// A line plays this much of what was written, or all of it.
+fn hear(desk: std.sync.Shared<std.sync.Mutex<Desk>>, at: u64, samples: i64) {
+    std.sync.Shared.with_mutex(desk, { mut d =>
+        d.lines[at].position += std.num.min(samples, d.lines[at].written - d.lines[at].position)
+    })
+}
+
+fn written(desk: std.sync.Shared<std.sync.Mutex<Desk>>, at: u64) -> i64 { std.sync.Shared.with_mutex(desk, { d => d.lines[at].written }) }
+
+fn closed(desk: std.sync.Shared<std.sync.Mutex<Desk>>, at: u64) -> bool { std.sync.Shared.with_mutex(desk, { d => d.lines[at].closed }) }
+
+fn count(desk: std.sync.Shared<std.sync.Mutex<Desk>>) -> u64 { std.sync.Shared.with_mutex(desk, { d => d.lines.len() }) }
+
+test "R-274 R-276 R-278 the position of the line is what was heard" {
+    assert OUTPUT_BUFFER == 4800 && OUTPUT_RATE == 24000
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.play(250)
+        b.step()
+        assert written(desk, 0) == 2400
+        assert b.speaker.played_samples() == 0
+        hear(desk, 0, 1000)
+        assert b.speaker.played_samples() == 1000
+        for _ in 0..3 {
+            hear(desk, 0, 2400)
+            advance(desk, mut b, 100)
+        }
+        assert b.speaker.played_samples() == 6000
+        assert b.idles == 1
+        advance(desk, mut b, 100)
+        assert b.idles == 1
+        assert !b.speaker.rests()
+    }
+    drop_desk(move desk)
+}
+
+test "R-275 an odd last byte is dropped and a lone byte is not queued" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.speaker.play([0u8])
+        assert b.speaker.rests()
+        b.speaker.play([0u8, 0u8, 0u8])
+        b.step()
+        assert written(desk, 0) == 1
+    }
+    drop_desk(move desk)
+}
+
+test "R-276 R-277 stop drops what waits, says no idle, and the count never goes back" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.play(250)
+        b.step()
+        hear(desk, 0, 1000)
+        b.speaker.stop()
+        b.step()
+        assert closed(desk, 0)
+        assert b.speaker.played_samples() == 1000
+        assert b.idles == 0
+        b.play(50)
+        b.step()
+        assert b.speaker.played_samples() == 1000
+        hear(desk, 1, 200)
+        assert b.speaker.played_samples() == 1200
+        hear(desk, 1, 2400)
+        b.step()
+        assert b.speaker.played_samples() == 2200
+        assert b.idles == 1
+        std.sync.Shared.with_mutex(desk, { mut d => d.lines[1].position = 10 })
+        assert b.speaker.played_samples() == 2200
+    }
+    drop_desk(move desk)
+}
+
+test "R-279 a voice whose line stops is finished without an output" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.play(250)
+        b.step()
+        hear(desk, 0, 1000)
+        b.step()
+        advance(desk, mut b, 2100)
+        assert closed(desk, 0)
+        // What the lost line held counts as heard: the count reaches the end all the same.
+        assert b.speaker.played_samples() == 3400
+        for _ in 0..3 { advance(desk, mut b, 100) }
+        assert count(desk) == 1
+        assert b.speaker.played_samples() == 6000
+        assert b.idles == 1
+        // The next voice tries the output again.
+        b.play(50)
+        b.step()
+        assert count(desk) == 2
+    }
+    drop_desk(move desk)
+}
+
+test "R-278 R-279 no idle while the line plays, and one for a line lost with nothing left" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.play(50)
+        b.step()
+        advance(desk, mut b, 100)
+        hear(desk, 0, 600)
+        advance(desk, mut b, 100)
+        assert b.idles == 0
+        advance(desk, mut b, 2100)
+        assert b.idles == 1
+        assert b.speaker.played_samples() == 1200
+    }
+    drop_desk(move desk)
+}
+
+test "R-279 a line that fails is lost" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.play(50)
+        b.step()
+        std.sync.Shared.with_mutex(desk, { mut d => d.lines[0].broken = true })
+        b.play(50)
+        b.step()
+        assert closed(desk, 0)
+        for _ in 0..3 { advance(desk, mut b, 100) }
+        assert b.speaker.played_samples() == 2400
+        assert b.idles == 1
+    }
+    drop_desk(move desk)
+}
+
+test "R-280 the line is kept 1 s, then opened again for the next voice" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        b.play(50)
+        b.step()
+        hear(desk, 0, 2400)
+        b.step()
+        advance(desk, mut b, 999)
+        assert !closed(desk, 0)
+        advance(desk, mut b, 1)
+        assert closed(desk, 0)
+        assert b.speaker.rests()
+        b.play(50)
+        b.step()
+        assert count(desk) == 2
+        assert b.speaker.played_samples() == 1200
+    }
+    drop_desk(move desk)
+}
+
+test "R-281 without an output the sound is consumed at its pace" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        std.sync.Shared.with_mutex(desk, { mut d => d.output = false })
+        b.play(250)
+        b.step()
+        assert b.speaker.played_samples() == 0
+        advance(desk, mut b, 50)
+        assert b.speaker.played_samples() == 1200
+        for _ in 0..10 { advance(desk, mut b, 50) }
+        assert b.speaker.played_samples() == 6000
+        assert b.idles == 1
+    }
+    drop_desk(move desk)
+}
+
+test "R-282 the output is looked for again after 2 s" {
+    let desk = desk_of()
+    provide { Outputs.Fake(desk.share()) } {
+        let b = Bench {}
+        assert b.speaker.available()
+        std.sync.Shared.with_mutex(desk, { mut d => d.present = false })
+        assert b.speaker.available()
+        assert std.sync.Shared.with_mutex(desk, { d => d.looks }) == 1
+        std.sync.Shared.with_mutex(desk, { mut d => d.nanos += 2000000000 })
+        assert !b.speaker.available()
+    }
+    drop_desk(move desk)
+}
+
+test "R-283 R-284 the thread opens and closes the lines and ends when the queue is closed" {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk { instant: true })
+    let queue: std.sync.Shared<SpeakerQueue> = std.sync.Shared.new(SpeakerQueue.new())
+    let idles: std.sync.Channel<()> = std.sync.Channel.new(0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Outputs.Fake(desk.share()) } {
+        scope {
+            let thread = fork { drive_speaker(queue, { => let _ = idles.try_send(()) }) }
+            provide { Speaker.Queued(queue.share()) } {
+                Speaker.play(Vec.filled(960, 0u8))
+                assert (try idles.recv()) is .Ok(_)
+                assert Speaker.played_samples() == 480
+                assert Speaker.available()
+                Speaker.stop()
+            }
+            queue.with({ q => q.close() })
+            let _ = std.tasks.Task.join(move thread)
+        }
+    }
+    assert std.sync.Shared.with_mutex(desk, { d => d.lines[0].closed })
+    std.sync.Channel.release(move idles)
+    drop_queue_for_test(move queue)
+    drop_desk(move desk)
+}
+
+fn drop_queue_for_test(move q: std.sync.Shared<SpeakerQueue>) {
+    std.sync.Shared.release_with(move q) { move queue =>
+        let SpeakerQueue { speaker, wake } = move queue
+        let _ = std.sync.Mutex.into_inner(move speaker)
+        std.sync.Channel.release(move wake)
+    }
+}
+
+/// An output whose opening and closing last until the test lets them end.
+struct Gates {
+    /// What the output is doing: [IN_OPEN], [IN_WRITE] or [IN_CLOSE].
+    events: std.sync.Channel<u64>
+    /// Closed to let the openings end.
+    opening: std.sync.Channel<()>
+    /// Closed to let the closings end.
+    closing: std.sync.Channel<()>
+    /// Openings and closings that ended.
+    ended: std.sync.Mutex<u64>
+}
+
+priv const IN_OPEN: u64 = 1
+priv const IN_WRITE: u64 = 2
+priv const IN_CLOSE: u64 = 3
+
+/// So that a speaker which holds its lock over the output fails instead of hanging.
+priv const GATE_NS: u64 = 2000000000
+
+fn drop_gates(move gates: std.sync.Shared<Gates>) {
+    std.sync.Shared.release_with(move gates) { move g =>
+        let Gates { events, opening, closing, ended } = move g
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move opening)
+        std.sync.Channel.release(move closing)
+        let _ = std.sync.Mutex.into_inner(move ended)
+    }
+}
+
+layer Outputs.Slow(move gates: std.sync.Shared<Gates>): Outputs {
+    defer drop_gates(move gates)
+    fn open() -> Option<u64> {
+        gates.with({ g =>
+            let _ = g.events.try_send(IN_OPEN)
+            let _ = g.opening.recv_timeout(GATE_NS)
+            g.ended.with({ mut n => n += 1 })
+        })
+        .Some(0)
+    }
+    fn free(line: u64) -> i64 fails { LineLost } { 4800 }
+    fn position(line: u64) -> i64 fails { LineLost } { 0 }
+    fn write(line: u64, pcm: [u8]) fails { LineLost } { gates.with({ g => let _ = g.events.try_send(IN_WRITE) }) }
+    fn close(line: u64) {
+        gates.with({ g =>
+            let _ = g.events.try_send(IN_CLOSE)
+            let _ = g.closing.recv_timeout(GATE_NS)
+            g.ended.with({ mut n => n += 1 })
+        })
+    }
+    fn present() -> bool { true }
+    fn nanos() -> i64 { 0 }
+}
+
+fn wait_for(gates: std.sync.Shared<Gates>, event: u64) {
+    gates.with({ g =>
+        loop {
+            match g.events.recv_timeout(GATE_NS) {
+                .Ok(found) => if found == event { break }
+                .Err(_) => assert false
+            }
+        }
+    })
+}
+
+fn ended(gates: std.sync.Shared<Gates>) -> u64 { gates.with({ g => g.ended.with({ n => n }) }) }
+
+test "R-283 R-284 an output that opens or closes slowly holds nobody" {
+    let gates: std.sync.Shared<Gates> = std.sync.Shared.new(Gates {
+        events: std.sync.Channel.new(0),
+        opening: std.sync.Channel.new(0),
+        closing: std.sync.Channel.new(0),
+        ended: std.sync.Mutex.new(0),
+    })
+    let queue: std.sync.Shared<SpeakerQueue> = std.sync.Shared.new(SpeakerQueue.new())
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Outputs.Slow(gates.share()) } {
+        scope {
+            let thread = fork { drive_speaker(queue, { => () }) }
+            provide { Speaker.Queued(queue.share()) } {
+                Speaker.play(Vec.filled(2400, 0u8))
+                wait_for(gates, IN_OPEN)
+                Speaker.play(Vec.filled(2400, 0u8))
+                assert Speaker.played_samples() == 0
+                assert ended(gates) == 0
+                gates.with({ g => g.opening.close() })
+                wait_for(gates, IN_WRITE)
+                Speaker.stop()
+                wait_for(gates, IN_CLOSE)
+                Speaker.play(Vec.filled(2400, 0u8))
+                assert Speaker.played_samples() == 0
+                Speaker.stop()
+                assert ended(gates) == 1
+                gates.with({ g => g.closing.close() })
+            }
+            queue.with({ q => q.close() })
+            let _ = std.tasks.Task.join(move thread)
+        }
+    }
+    drop_queue_for_test(move queue)
+    drop_gates(move gates)
+}

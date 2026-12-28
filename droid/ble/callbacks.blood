@@ -1,0 +1,113 @@
+/// One function for each callback of Android: it turns the Java objects into an [Event], and copies the bytes at
+/// once, as Android may use the object again. Android calls them on the main thread, which is fine: they only put
+/// an event in the channel of the engine, and the view draws on its own thread.
+namespace droid.ble
+
+priv const STATE_CHANGED: str = "android.bluetooth.adapter.action.STATE_CHANGED"
+priv const BOND_STATE_CHANGED: str = "android.bluetooth.device.action.BOND_STATE_CHANGED"
+priv const KEY_MISSING: str = "android.bluetooth.device.action.KEY_MISSING"
+priv const EXTRA_DEVICE: str = "android.bluetooth.device.extra.DEVICE"
+
+/// Whether this advertisement is the one of a badge. The app filters, not the scanner.
+pub fn advertises(name: Option<str>, services: Vec<str>) -> bool {
+    name == .Some(link.NAME) && services.contains(link.SERVICE)
+}
+
+/// `Gatt.onConnectionStateChange`.
+pub fn gatt_connection(me: droid.Obj, status: i32, state: i32) -> Event needs { droid.Java } {
+    .Connection { connection: number(me, "Gatt"), status, state }
+}
+
+/// `Gatt.onMtuChanged`.
+pub fn gatt_mtu(me: droid.Obj, mtu: i32, status: i32) -> Event needs { droid.Java } {
+    .Mtu { connection: number(me, "Gatt"), mtu, status }
+}
+
+/// `Gatt.onServicesDiscovered`.
+pub fn gatt_services(me: droid.Obj, status: i32) -> Event needs { droid.Java } {
+    .Services { connection: number(me, "Gatt"), status }
+}
+
+/// `Gatt.onDescriptorWrite` and `Gatt.onCharacteristicWrite`.
+pub fn gatt_written(me: droid.Obj, status: i32) -> Event needs { droid.Java } {
+    .Written { connection: number(me, "Gatt"), status }
+}
+
+/// `Gatt.onCharacteristicChanged` with its bytes, from Android 13.
+pub fn gatt_changed(me: droid.Obj, characteristic: droid.Obj, value: droid.Obj) -> Event needs { droid.Java } {
+    .Changed { connection: number(me, "Gatt"), uuid: uuid_text(characteristic), value: droid.Java.bytes(value) }
+}
+
+/// `Gatt.onCharacteristicChanged` without them: Android 13 and later call it too, and are not listened to.
+pub fn gatt_changed_before_33(me: droid.Obj, characteristic: droid.Obj) -> Option<Event> needs { droid.Java } {
+    try {
+        if sdk()? >= 33 { return .None }
+        let value = droid.obj(characteristic, "android/bluetooth/BluetoothGattCharacteristic.getValue()[B", [])?
+        if value.is_null() { return .None }
+        .Some(gatt_changed(me, characteristic, value))
+    } catch { e => droid.died(e) }
+}
+
+/// `Scan.onScanResult`.
+pub fn scan_result(me: droid.Obj, result: droid.Obj) -> Option<Event> needs { droid.Java } {
+    try { read_result(me, result)? } catch { e => droid.died(e) }
+}
+
+/// `Scan.onScanFailed`.
+pub fn scan_failed(me: droid.Obj, code: i32) -> Event needs { droid.Java } {
+    .ScanFailed { scan: number(me, "Scan"), code }
+}
+
+/// `Receiver.onReceive`, for the `Receiver` of id [RECEIVER].
+pub fn broadcast_event(intent: droid.Obj) -> Option<Event> needs { droid.Java } {
+    try { read_intent(intent)? } catch { e => droid.died(e) }
+}
+
+priv fn number(me: droid.Obj, class: str) -> u64 needs { droid.Java } {
+    try { droid.Java.field(me, "top/supergeoff/relais/$class.id:J")?.as_long().to_u64() } catch { e => droid.died(e) }
+}
+
+priv fn uuid_text(characteristic: droid.Obj) -> str needs { droid.Java } {
+    try {
+        let uuid = droid.obj(characteristic, "android/bluetooth/BluetoothGattCharacteristic.getUuid()Ljava/util/UUID;", [])?
+        droid.text(uuid, "java/util/UUID.toString()Ljava/lang/String;", [])? ?? ""
+    } catch { e => droid.died(e) }
+}
+
+priv fn read_result(me: droid.Obj, result: droid.Obj) -> Option<Event> needs { droid.Java } fails { droid.Thrown } {
+    let record = droid.obj(result, "android/bluetooth/le/ScanResult.getScanRecord()Landroid/bluetooth/le/ScanRecord;", [])?
+    if record.is_null() { return .None }
+    let name = droid.text(record, "android/bluetooth/le/ScanRecord.getDeviceName()Ljava/lang/String;", [])?
+    let list = droid.obj(record, "android/bluetooth/le/ScanRecord.getServiceUuids()Ljava/util/List;", [])?
+    if list.is_null() { return .None }
+    let services: Vec<str> = []
+    for item in droid.Java.items(droid.obj(list, "java/util/List.toArray()[Ljava/lang/Object;", [])?) {
+        let uuid = droid.obj(item, "android/os/ParcelUuid.getUuid()Ljava/util/UUID;", [])?
+        services.push(droid.text(uuid, "java/util/UUID.toString()Ljava/lang/String;", [])? ?? "")
+    }
+    if !advertises(name, services) { return .None }
+    let device = droid.obj(result, "android/bluetooth/le/ScanResult.getDevice()Landroid/bluetooth/BluetoothDevice;", [])?
+    let address = droid.text(device, "android/bluetooth/BluetoothDevice.getAddress()Ljava/lang/String;", [])? ?? ""
+    .Some(.Found { scan: number(me, "Scan"), address, device: droid.Java.keep(device).raw() })
+}
+
+priv fn read_intent(intent: droid.Obj) -> Option<Event> needs { droid.Java } fails { droid.Thrown } {
+    let action = droid.text(intent, "android/content/Intent.getAction()Ljava/lang/String;", [])? ?? ""
+    let extra = "android/content/Intent.getIntExtra(Ljava/lang/String;I)I"
+    if action == STATE_CHANGED {
+        let state = droid.int(intent, extra, [.Text { s: "android.bluetooth.adapter.extra.STATE" }, .Int { v: 0 }])?
+        return .Some(.BluetoothState { state })
+    }
+    let device = if sdk()? >= 33 {
+        let class = droid.Java.class("android/bluetooth/BluetoothDevice")?
+        droid.obj(intent, "android/content/Intent.getParcelableExtra(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;", [.Text { s: EXTRA_DEVICE }, .Obj { o: class }])?
+    } else {
+        droid.obj(intent, "android/content/Intent.getParcelableExtra(Ljava/lang/String;)Landroid/os/Parcelable;", [.Text { s: EXTRA_DEVICE }])?
+    }
+    if device.is_null() { return .None }
+    let address = droid.text(device, "android/bluetooth/BluetoothDevice.getAddress()Ljava/lang/String;", [])? ?? ""
+    if action == KEY_MISSING { return .Some(.KeyMissing { address }) }
+    // Without the extra, the pairing is gone.
+    let state = droid.int(intent, extra, [.Text { s: "android.bluetooth.device.extra.BOND_STATE" }, .Int { v: 10 }])?
+    .Some(.BondState { address, state })
+}

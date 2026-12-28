@@ -1,0 +1,46 @@
+/// What the thread of the engine owes to Android: the phone awake for the alarm, the last text before the saving.
+namespace robo
+
+/// A-134 the alarm holds the phone awake for 15 s, before the engine hears of it.
+@export("Java_top_supergeoff_relais_RoboThread_alarmStays")
+pub fn thread_alarm(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            until("moteur") { => droid.scoped() { app.context(engine).app != droid.NULL } }
+            std.sys.Clock.sleep(std.time.millis(1500))
+            let alarm = droid.Java.make("top/supergeoff/relais/AlarmReceiver()", [])?
+            droid.unit(alarm, "android/content/BroadcastReceiver.onReceive(Landroid/content/Context;Landroid/content/Intent;)V",
+                [.Obj { o: droid.Java.app() }, .Obj { o: droid.NULL }])?
+            let lock = droid.Java.static_call("org/robolectric/shadows/ShadowPowerManager.getLatestWakeLock()Landroid/os/PowerManager$$WakeLock;", [])?.as_obj()
+            assert !lock.is_null()
+            assert held(lock)?
+            let _ = droid.Java.static_call("java/lang/System.gc()V", [])?
+            later(14900)?
+            assert held(lock)?
+            later(200)?
+            assert !held(lock)?
+            passed("RoboThread.alarmStays")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-031 what was typed just before the saving is in the bundle.
+@export("Java_top_supergeoff_relais_RoboThread_savesTyped")
+pub fn thread_saves(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let kind = "org/robolectric/android/controller/ActivityController"
+            let controller = droid.Java.static_call("org/robolectric/Robolectric.buildActivity(Ljava/lang/Class;)L$kind;",
+                [.Obj { o: droid.Java.class("top/supergeoff/relais/MainActivity")? }])?.as_obj()
+            let _ = droid.obj(controller, "$kind.setup()L$kind;", [])?
+            until("accueil") { => app.shown(engine).0 is .Some(_) }
+            for i in 0..200 { app.post(engine, .Act { action: .Typed { address: "a$i" } }) }
+            let bundle = droid.Java.make("android/os/Bundle()", [])?
+            let _ = droid.obj(controller, "$kind.saveInstanceState(Landroid/os/Bundle;)L$kind;", [.Obj { o: bundle }])?
+            assert droid.bundle_text(bundle, "address")? == .Some("a199")
+            passed("RoboThread.savesTyped")?
+        } catch { e => droid.died(e) } }
+    } }
+}

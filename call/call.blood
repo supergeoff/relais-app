@@ -1,0 +1,990 @@
+/// One voice call at a time with the server, opened by the first take and again after it closed.
+/// It is a state machine: the methods act at once, and what goes out is added to `out`. The original queued
+/// each action on one coroutine; here the caller owns the state, so the order is that of the calls.
+/// The delays use `now.wall_ms`, as the original did.
+namespace call
+
+/// What one take, from `start` to `send`, gave.
+@derive(Eq)
+pub enum Take {
+    Understood { text: str, last_item_id: str }
+    NotUnderstood
+    /// The call failed, or the text would be partial.
+    Unavailable
+}
+
+@derive(Eq)
+pub enum CallEvent {
+    Opened { model: str, voice: str }
+    /// The type of each event from the server, for the logs.
+    Received { kind: str }
+    SegmentStarted { item_id: str }
+    /// `item_id` and `call_id` say what the response answers. Without a request of ours, `requested` is false.
+    ResponseStarted { response_id: str, item_id: Option<str>, call_id: Option<str>, requested: bool }
+    Said { response_id: str, item_id: str, text: str }
+    /// PCM 16 bit mono at 24 kHz.
+    Audio { response_id: str, item_id: str, content_index: i64, pcm: Vec<u8> }
+    /// `continues`: a gesture alone answered nothing, and another response is asked for the same input.
+    ResponseDone { response_id: str, status: str, continues: bool }
+    /// The voice delegates to the chat model. [Call.result] answers it. `item_id` is the input it comes from.
+    FunctionRequested { response_id: str, call_id: str, item_id: Option<str>, request: str }
+    /// [Call.interrupt] cancelled this response: its sound is dropped from now on.
+    Interrupted { response_id: str }
+    /// A non-fatal error from the server.
+    Warning
+    /// The cause is missing when the call was closed on purpose.
+    Closed { cause: Option<Cause> }
+}
+
+/// What comes back to the call from its host.
+pub enum Event {
+    /// The answers to `Effect.Open`. They are ignored once this link was closed.
+    Ready { link: u64, ready: Ready }
+    Refused { link: u64, cause: Cause }
+    Message { link: u64, event: std.json.Value }
+    Lost { link: u64, cause: Cause }
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Asks for an [Auth], then opens a new voice link. Each attempt has its own number.
+    Open { link: u64 }
+    Send { link: u64, command: Command }
+    /// Closes the link, or gives up its opening.
+    Close { link: u64 }
+    /// An `Event.Timer` after this time. A timer that no longer matters is ignored by its id.
+    After { ms: i64, id: u64 }
+    /// In the order they happened.
+    Tell { event: CallEvent }
+    /// The result of a take given to [Call.end_take].
+    Taken { ticket: u64, take: Take }
+}
+
+// Times are in milliseconds, sizes in bytes of PCM 16 bit.
+priv const TICK: i64 = 100
+priv const SILENCE_BLOCK: i64 = 200
+priv const SILENCE_BYTES: u64 = 9600
+priv const MIN_SILENCE: i64 = 800
+priv const MAX_SILENCES: i64 = 15
+/// 2 s of silence leave at once when the voice stops: the voice then answers 0.5 to 2 s sooner.
+priv const SILENCE_BURST: i64 = 10
+priv const QUIET: i64 = 700
+priv const NO_SPEECH: i64 = 1500
+priv const TRANSCRIPTION: i64 = 15000
+priv const PING: i64 = 10000
+priv const PONG: i64 = 45000
+/// For the whole opening, retries included.
+priv const OPENING: i64 = 25000
+priv const ATTEMPTS: u64 = 3
+priv const VOICE_BLOCK: u64 = 1920
+priv const MAX_HELD: u64 = 30 * 48000
+/// A `mute` older than this was not the first half of an interruption.
+priv const MUTE_THEN_START: i64 = 1000
+priv const MAX_ANSWER: u64 = 100000
+priv const CONTEXT_LINES: u64 = 100
+priv const CONTEXT_LINE: u64 = 32000
+priv const CONTEXT_UNITS: u64 = 64000
+
+struct Segment {
+    item_id: str
+    stopped: bool = false
+    done: bool = false
+    failed: bool = false
+    text: str = ""
+}
+
+struct OpenTake {
+    id: u64
+    resampler: Resampler
+    block: Vec<u8> = []
+    segments: Vec<Segment> = []
+    result_known: bool = false
+    /// Set by `end_take`: who waits for the result.
+    ticket: Option<u64> = .None
+    ended: bool = false
+    partial: bool = false
+    /// The result of a take that was lost before `end_take`.
+    lost: bool = false
+    /// When the last voice left on a ready call: every delay of the end starts here.
+    since: Option<i64> = .None
+    silences: i64 = 0
+    last_start: i64 = 0
+    /// Voice that waits for the call to be ready, or for the takes before this one.
+    held: Vec<Vec<u8>> = []
+    held_bytes: u64 = 0
+}
+
+/// A segment that no take waits for: it still needs silence to end.
+struct Late {
+    item_id: str
+    since: i64
+    stopped: bool = false
+    silences: i64 = 0
+}
+
+/// The sound received for one item and content index.
+struct Heard { item_id: str, content_index: i64, samples: i64 }
+
+/// A transcript that has no final text yet.
+struct Draft { item_id: str, text: str }
+
+struct Response {
+    id: str
+    input_id: Option<str>
+    status: bool
+    done: bool = false
+    interrupted: bool = false
+    sound: Vec<Heard> = []
+    drafts: Vec<Draft> = []
+    audio: bool = false
+    idle: bool = false
+    spoke: bool = false
+    animation: bool = false
+    delegated: bool = false
+}
+
+struct Muted { response_id: str, samples: i64, at: i64 }
+
+/// The state of one connection, dropped as a whole.
+struct Connection {
+    link: u64 = 0
+    ready: bool = false
+    attempts: u64 = 0
+    failure: Option<Cause> = .None
+    opening_timer: u64 = 0
+    retry_timer: u64 = 0
+    tick_timer: u64 = 0
+    late: Vec<Late> = []
+    asked: Set<str> = Set.new()
+    hearing: Set<str> = Set.new()
+    heard: Set<str> = Set.new()
+    responses: Vec<Response> = []
+    functions: Set<str> = Set.new()
+    queue: Vec<Command> = []
+    requested: bool = false
+    sent_status: bool = false
+    cancel_next: bool = false
+    muted: Option<Muted> = .None
+    current: Option<str> = .None
+    sent_context: Vec<webui.Line> = []
+    last_ping: i64 = 0
+    last_pong: i64 = 0
+}
+
+pub struct Call {
+    /// The extract of the conversation that the voice must know. Its owner keeps it up to date.
+    pub context: Vec<webui.Line>
+    /// How many `CallEvent.Closed` were told.
+    pub closings: i64
+    /// Whether a connection is under way or open.
+    priv connected: bool
+    priv conn: Connection
+    /// The takes that await their result, in their order; the last one may still be spoken.
+    priv takes: Vec<OpenTake>
+    /// The take of the last `start_take`, until it is thrown away.
+    priv current_take: u64
+    /// Numbers links, timers, tickets and takes.
+    priv last_number: u64
+}
+
+pub fn Call.new() -> Call {
+    Call {
+        context: [],
+        closings: 0,
+        connected: false,
+        conn: Connection {},
+        takes: [],
+        current_take: 0,
+        last_number: 0,
+    }
+}
+
+fn Call.number(mut c: Call) -> u64 {
+    c.last_number += 1
+    c.last_number
+}
+
+fn tell(mut out: Vec<Effect>, move event: CallEvent) { out.push(.Tell { event }) }
+
+fn Call.send(c: Call, move command: Command, mut out: Vec<Effect>) { out.push(.Send { link: c.conn.link, command }) }
+
+pub fn Call.step(mut c: Call, move event: Event, now: net.Now, mut out: Vec<Effect>) {
+    match move event {
+        .Ready { link, ready } => {
+            if c.connected && link == c.conn.link && !c.conn.ready { c.on_ready(move ready, now, mut out) }
+        }
+        .Refused { link, cause } => {
+            if c.connected && link == c.conn.link { c.on_lost(cause, now, mut out) }
+        }
+        .Lost { link, cause } => {
+            if c.connected && link == c.conn.link { c.on_lost(cause, now, mut out) }
+        }
+        .Message { link, event: message } => {
+            if c.connected && link == c.conn.link && c.conn.ready { c.receive(message, now, mut out) }
+        }
+        .Timer { id } => c.on_timer(id, now, mut out)
+    }
+}
+
+fn Call.connect(mut c: Call, mut out: Vec<Effect>) {
+    c.connected = true
+    c.conn = Connection { link: c.number(), attempts: 1, opening_timer: c.number() }
+    out.push(.Open { link: c.conn.link })
+    out.push(.After { ms: OPENING, id: c.conn.opening_timer })
+}
+
+/// Refusals that another try would only get again.
+fn is_lasting(cause: Cause) -> bool {
+    match cause {
+        .SeveralModels => true
+        .Net { problem } => problem == .SessionExpired
+        .Bridge { refusal, .. } => match refusal {
+            .Some(.Disabled) | .Some(.NotAllowed) | .Some(.Model) | .Some(.Setup) => true
+            _ => false
+        }
+        .Broken => false
+    }
+}
+
+fn Call.on_lost(mut c: Call, cause: Cause, now: net.Now, mut out: Vec<Effect>) {
+    if c.conn.ready {
+        c.drop_call(.Some(cause), mut out)
+        return
+    }
+    // A link that was already refused has nothing more to say.
+    if c.conn.retry_timer != 0 { return }
+    c.conn.failure = .Some(cause)
+    if is_lasting(cause) || c.conn.attempts >= ATTEMPTS {
+        c.drop_call(.Some(cause), mut out)
+        return
+    }
+    out.push(.Close { link: c.conn.link })
+    c.conn.retry_timer = c.number()
+    out.push(.After { ms: if c.conn.attempts == 1 { 2000 } else { 4000 }, id: c.conn.retry_timer })
+}
+
+fn Call.on_timer(mut c: Call, id: u64, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected { return }
+    if id == c.conn.tick_timer {
+        c.conn.tick_timer = c.number()
+        out.push(.After { ms: TICK, id: c.conn.tick_timer })
+        c.tick(now, mut out)
+    } else if id == c.conn.retry_timer {
+        c.conn.retry_timer = 0
+        c.conn.attempts += 1
+        c.conn.link = c.number()
+        out.push(.Open { link: c.conn.link })
+    } else if id == c.conn.opening_timer && !c.conn.ready {
+        c.drop_call(.Some(c.conn.failure ?? lost(.Timeout)), mut out)
+    }
+}
+
+fn Call.on_ready(mut c: Call, move ready: Ready, now: net.Now, mut out: Vec<Effect>) {
+    c.conn.ready = true
+    c.conn.opening_timer = 0
+    c.conn.last_ping = now.wall_ms
+    c.conn.last_pong = now.wall_ms
+    c.conn.tick_timer = c.number()
+    out.push(.After { ms: TICK, id: c.conn.tick_timer })
+    let Ready { model, voice } = move ready
+    tell(mut out, .Opened { model, voice })
+    c.sync_context(mut out)
+    c.release(now, mut out)
+    c.tick(now, mut out)
+}
+
+/// Gives `closings` as it is when the take starts: a `Closed` numbered up to it is about an earlier call.
+pub fn Call.start_take(mut c: Call, now: net.Now, mut out: Vec<Effect>) -> i64 {
+    let before = c.closings
+    let count = c.takes.len()
+    if count > 0 && !c.takes[count - 1].ended { c.takes.truncate(count - 1) }
+    c.current_take = c.number()
+    c.takes.push(OpenTake { id: c.current_take, resampler: Resampler.new() })
+    if !c.connected { c.connect(mut out) }
+    before
+}
+
+/// PCM 16 bit mono at 16 kHz.
+pub fn Call.audio(mut c: Call, pcm16k: [u8], now: net.Now, mut out: Vec<Effect>) {
+    if pcm16k.len() % 2 != 0 { return }
+    let count = c.takes.len()
+    if count == 0 { return }
+    let at = count - 1
+    if c.takes[at].ended || c.takes[at].result_known { return }
+    let voice: Vec<u8> = std.mem.take(mut c.takes[at].block)
+    let converted = c.takes[at].resampler.convert(pcm16k)
+    voice.append_move(move converted)
+    let from: u64 = 0
+    while voice.len() - from >= VOICE_BLOCK {
+        let block: Vec<u8> = []
+        block.push_bytes(voice.view_of()[from..from + VOICE_BLOCK])
+        c.voice(at, move block, mut out)
+        from += VOICE_BLOCK
+    }
+    c.takes[at].block.push_bytes(voice.view_of()[from..])
+}
+
+/// The take whose voice is being sent: the oldest one without a result.
+fn Call.head(c: Call) -> Option<u64> {
+    if c.takes.len() > 0 && (c.takes[0].ended || !c.takes[0].result_known) { return .Some(0) }
+    .None
+}
+
+/// A segment of no take is still open: the voice sent now would become part of it.
+fn Call.late_open(c: Call) -> bool {
+    for late in c.conn.late {
+        if !late.stopped { return true }
+    }
+    false
+}
+
+fn Call.voice(mut c: Call, at: u64, move block: Vec<u8>, mut out: Vec<Effect>) {
+    if c.connected && c.conn.ready && c.head() == .Some(at) && !c.late_open() {
+        c.send(.Append { pcm24k: block }, mut out)
+    } else if c.takes[at].held_bytes + block.len() <= MAX_HELD {
+        c.takes[at].held_bytes += block.len()
+        c.takes[at].held.push(move block)
+    } else {
+        c.takes[at].partial = true
+    }
+}
+
+/// Sends what the head take holds. If it has ended, its delays start here.
+fn Call.release(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected || !c.conn.ready || c.late_open() { return }
+    let .Some(head) = c.head() else { return }
+    let held: Vec<Vec<u8>> = std.mem.take(mut c.takes[head].held)
+    held.reverse()
+    while (try held.pop()).ok() is .Some(block) { c.send(.Append { pcm24k: block.clone() }, mut out) }
+    c.takes[head].held_bytes = 0
+    if c.takes[head].ended && c.takes[head].since is .None { c.takes[head].since = .Some(now.wall_ms) }
+}
+
+/// Gives the result of a take to who waits for it, once.
+fn settle(mut take: OpenTake, move result: Take, mut out: Vec<Effect>) {
+    if take.result_known { return }
+    take.result_known = true
+    match take.ticket {
+        .Some(ticket) => out.push(.Taken { ticket, take: result })
+        .None => take.lost = true
+    }
+}
+
+/// `send`. `Effect.Taken` with this ticket comes once the whole take is transcribed, or cannot be.
+pub fn Call.end_take(mut c: Call, now: net.Now, mut out: Vec<Effect>) -> u64 {
+    let ticket = c.number()
+    let count = c.takes.len()
+    if count == 0 || c.takes[count - 1].ended || c.takes[count - 1].id != c.current_take {
+        out.push(.Taken { ticket, take: .NotUnderstood })
+        return ticket
+    }
+    let at = count - 1
+    if c.takes[at].result_known {
+        // Only a lost call gives a result to a take still spoken.
+        out.push(.Taken { ticket, take: .Unavailable })
+        c.takes.truncate(at)
+        c.current_take = 0
+        return ticket
+    }
+    if !c.takes[at].block.is_empty() {
+        let block = c.takes[at].block.clone()
+        c.voice(at, move block, mut out)
+    }
+    c.takes[at].ended = true
+    c.takes[at].ticket = .Some(ticket)
+    c.release(now, mut out)
+    c.tick(now, mut out)
+    ticket
+}
+
+/// Asks the voice to answer a take, once no take is under way and no other response is. False when the call
+/// that heard the take is gone: nothing will be answered.
+pub fn Call.respond(mut c: Call, last_item_id: str, now: net.Now, mut out: Vec<Effect>) -> bool {
+    // An item of an earlier call is unknown to the server, which would end this one.
+    if !c.knows(last_item_id) { return false }
+    if !c.conn.asked.insert(last_item_id.clone()) { return true }
+    // The newest reply hears every transcript: older unsent ones are redundant.
+    c.conn.queue.retain({ q => !(q is .RespondInput { .. }) })
+    let queue: Vec<Command> = [.RespondInput { item_id: last_item_id.clone() }]
+    queue.append_move(std.mem.take(mut c.conn.queue))
+    c.conn.queue = move queue
+    c.flush(mut out)
+    true
+}
+
+/// Whether the call under way heard this item: a response can only be asked for then.
+pub fn Call.knows(c: Call, item_id: str) -> bool { c.connected && c.conn.heard.contains(item_id.clone()) }
+
+/// The first `units` UTF-16 code units of a text, as Kotlin cuts it: half a character is sent as `?`.
+fn take_units(text: str, units: u64) -> str {
+    let out: str = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        let size: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if used + size > units {
+            if used < units { out.push("?") }
+            break
+        }
+        out.push_char(c)
+        used += size
+    }
+    out
+}
+
+fn units_of(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+/// Answers `FunctionRequested`. The status is `completed`, `failed`, `cancelled` or `deferred`.
+pub fn Call.result(mut c: Call, call_id: str, status: str, answer: str, speak: bool, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected || !c.conn.functions.remove(call_id.clone()) { return }
+    c.send(.Result { call_id: call_id.clone(), status: status.clone(), answer: take_units(answer, MAX_ANSWER) }, mut out)
+    // What announced the work under way is out of date.
+    c.conn.queue.retain({ q => !(q is .Status { .. }) })
+    if speak { c.conn.queue.push(.RespondResult { call_id: call_id.clone() }) }
+    c.flush(mut out)
+}
+
+fn Call.response_at(c: Call, id: str) -> Option<u64> {
+    for i in 0..c.conn.responses.len() {
+        if c.conn.responses[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The sound of a finished response was played, cut or ignored: the next one may be asked.
+pub fn Call.playback_idle(mut c: Call, response_id: str, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected { return }
+    if c.response_at(response_id) is .Some(i) { c.conn.responses[i].idle = true }
+    c.flush(mut out)
+}
+
+/// The sound was cut after this many samples of this response: nothing is cancelled.
+pub fn Call.mute(mut c: Call, response_id: Option<str>, played_samples: i64, now: net.Now) {
+    if !c.connected { return }
+    let heard = played_samples
+    // A second mute of the same response heard nothing more.
+    if c.conn.muted is .Some(muted) && response_id is .Some(id) && muted.response_id == id { heard = muted.samples }
+    c.conn.muted = match response_id {
+        .Some(id) => .Some(Muted { response_id: id.clone(), samples: heard, at: now.wall_ms })
+        .None => .None
+    }
+}
+
+/// Cancels the response under way and drops its sound. Right after [Call.mute], the server is also told how
+/// much of that response was heard.
+pub fn Call.interrupt(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected || !c.conn.ready { return }
+    c.conn.queue.retain({ q => !(q is .Status { .. } || q is .AnimationRespond { .. } || q is .RespondResult { .. }) })
+    if c.conn.requested { c.conn.cancel_next = true }
+    if c.conn.current is .Some(id) {
+        if c.response_at(id) is .Some(i) && !c.conn.responses[i].done && !c.conn.responses[i].interrupted {
+            c.cancel(i, mut out)
+        }
+    }
+    for response in mut c.conn.responses { response.idle = true }
+    let muted: Option<Muted> = std.mem.replace(mut c.conn.muted, .None)
+    if muted is .Some(heard) && now.wall_ms - heard.at <= MUTE_THEN_START {
+        // An announcement of the state is never truncated.
+        if c.response_at(heard.response_id) is .Some(i) && !c.conn.responses[i].status {
+            let left = std.num.max(heard.samples, 0)
+            for item in c.conn.responses[i].sound {
+                let played = std.num.min(left, item.samples)
+                left -= played
+                out.push(.Send {
+                    link: c.conn.link,
+                    command: .Truncate {
+                        item_id: item.item_id.clone(),
+                        content_index: item.content_index,
+                        audio_end_ms: played * 1000 / 24000,
+                    },
+                })
+            }
+        }
+    }
+    c.flush(mut out)
+}
+
+fn Call.cancel(mut c: Call, at: u64, mut out: Vec<Effect>) {
+    c.conn.responses[at].interrupted = true
+    c.conn.responses[at].idle = true
+    c.send(.Cancel { response_id: c.conn.responses[at].id.clone() }, mut out)
+    tell(mut out, .Interrupted { response_id: c.conn.responses[at].id.clone() })
+}
+
+/// Asks the voice to announce a state of the delegated work.
+pub fn Call.announce(mut c: Call, status: str, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected { return }
+    let queued = false
+    for command in c.conn.queue {
+        if command is .Status { status: waiting } && waiting == status { queued = true }
+    }
+    if !queued { c.conn.queue.push(.Status { status: status.clone() }) }
+    c.flush(mut out)
+}
+
+/// Throws the take away. True when the call was closed with it.
+pub fn Call.discard(mut c: Call, now: net.Now, mut out: Vec<Effect>) -> bool {
+    // While an earlier take awaits its result, the voice of the new one has not left: it is only forgotten.
+    // Else the call closes with it, since the server has heard it.
+    let count = c.takes.len()
+    if count >= 2 && c.takes[count - 1].id == c.current_take && !c.takes[count - 1].result_known {
+        settle(mut c.takes[count - 1], .Unavailable, mut out)
+        c.takes.truncate(count - 1)
+        c.current_take = 0
+        return false
+    }
+    c.close(now, mut out)
+    true
+}
+
+pub fn Call.close(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
+    for take in mut c.takes {
+        if take.id == c.current_take { settle(mut take, .Unavailable, mut out) }
+    }
+    c.current_take = 0
+    c.drop_call(.None, mut out)
+    c.takes.clear()
+}
+
+/// Ends the connection, if any: every take is lost with it.
+fn Call.drop_call(mut c: Call, move cause: Option<Cause>, mut out: Vec<Effect>) {
+    if !c.connected { return }
+    c.connected = false
+    // A refused link that waits for its next try is already closed.
+    if c.conn.retry_timer == 0 { out.push(.Close { link: c.conn.link }) }
+    for take in mut c.takes { settle(mut take, .Unavailable, mut out) }
+    // A take still being spoken has lost its beginning: it stays, without a result to give.
+    c.takes.retain({ t => !t.ended })
+    // What a response still under way has said would be lost with it.
+    for i in 0..c.conn.responses.len() {
+        if !c.conn.responses[i].done { c.say_drafts(i, mut out) }
+    }
+    c.conn = Connection {}
+    c.closings += 1
+    tell(mut out, .Closed { cause })
+}
+
+fn Call.say_drafts(mut c: Call, at: u64, mut out: Vec<Effect>) {
+    for draft in c.conn.responses[at].drafts {
+        tell(mut out, .Said {
+            response_id: c.conn.responses[at].id.clone(),
+            item_id: draft.item_id.clone(),
+            text: draft.text.clone(),
+        })
+    }
+    c.conn.responses[at].drafts.clear()
+}
+
+fn all_stopped(segments: Vec<Segment>) -> bool {
+    for segment in segments {
+        if !segment.stopped { return false }
+    }
+    true
+}
+
+fn all_done(segments: Vec<Segment>) -> bool {
+    for segment in segments {
+        if !segment.done { return false }
+    }
+    true
+}
+
+fn Call.tick(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
+    if !c.connected || !c.conn.ready { return }
+    let at = now.wall_ms
+    if at - c.conn.last_pong > PONG {
+        c.drop_call(.Some(lost(.Network)), mut out)
+        return
+    }
+    if at - c.conn.last_ping >= PING {
+        c.conn.last_ping = at
+        c.send(.Ping, mut out)
+    }
+    // Only the head has been sent: the takes behind it wait for its result.
+    while c.takes.len() > 0 && c.takes[0].ended {
+        let .Some(since) = c.takes[0].since else { break }
+        let elapsed = at - since
+        let open = !all_stopped(c.takes[0].segments)
+        c.takes[0].silences = c.send_silence(c.takes[0].silences, elapsed, open, mut out)
+        let result: Take = if c.takes[0].segments.is_empty() {
+            if elapsed < NO_SPEECH { break }
+            .NotUnderstood
+        } else if !all_done(c.takes[0].segments) {
+            if elapsed >= TRANSCRIPTION {
+                c.drop_call(.Some(lost(.Timeout)), mut out)
+                return
+            }
+            break
+        } else if elapsed >= MIN_SILENCE && at - std.num.max(since, c.takes[0].last_start) >= QUIET {
+            understood(c.takes[0])
+        } else {
+            break
+        }
+        settle(mut c.takes[0], move result, mut out)
+        c.takes.retain({ t => !(t.ended && t.result_known) })
+        c.release(now, mut out)
+    }
+    for late in c.conn.late {
+        if late.stopped && at - late.since >= TRANSCRIPTION {
+            c.drop_call(.Some(lost(.Timeout)), mut out)
+            return
+        }
+    }
+    for i in 0..c.conn.late.len() {
+        if c.conn.late[i].stopped { continue }
+        let elapsed = at - c.conn.late[i].since
+        if elapsed >= MAX_SILENCES * SILENCE_BLOCK {
+            c.drop_call(.Some(lost(.Timeout)), mut out)
+            return
+        }
+        c.conn.late[i].silences = c.send_silence(c.conn.late[i].silences, elapsed, true, mut out)
+        break
+    }
+    c.flush(mut out)
+}
+
+/// The server detects the end of speech in the audio it receives. The first 2 s of silence leave at once,
+/// then, while a segment stays `open`, the rest at the real pace, 3 s of silence at most. Returns how many
+/// blocks have left, after `sent` of them, `elapsed` ms after the first ones.
+fn Call.send_silence(c: Call, sent: i64, elapsed: i64, open: bool, mut out: Vec<Effect>) -> i64 {
+    let count = sent
+    while count < MAX_SILENCES && (count < SILENCE_BURST || open)
+        && elapsed >= (count - SILENCE_BURST + 1) * SILENCE_BLOCK {
+        c.send(.Append { pcm24k: Vec.filled(SILENCE_BYTES, 0u8) }, mut out)
+        count += 1
+    }
+    count
+}
+
+fn understood(ended: OpenTake) -> Take {
+    let texts: Vec<str> = []
+    let last: str = ""
+    let failed = false
+    for segment in ended.segments {
+        if segment.failed { failed = true }
+        if !segment.text.is_empty() {
+            texts.push(segment.text.clone())
+            last = segment.item_id.clone()
+        }
+    }
+    if texts.is_empty() { return .NotUnderstood }
+    if ended.partial || failed { return .Unavailable }
+    .Understood { text: std.text.join(texts, " "), last_item_id: last }
+}
+
+fn Call.flush(mut c: Call, mut out: Vec<Effect>) {
+    if !c.connected || !c.conn.ready { return }
+    let busy = false
+    if c.conn.current is .Some(id) {
+        if c.response_at(id) is .Some(i) {
+            let response = c.conn.responses[i]
+            busy = !response.done || (response.audio && !response.idle)
+        }
+    }
+    // Nothing is asked while a take is open or awaits its result.
+    if c.head() is .Some(_) || c.conn.requested || busy || !c.conn.hearing.is_empty() { return }
+    if c.conn.queue.is_empty() { return }
+    let .Ok(command) = try c.conn.queue.remove(0) else { return }
+    c.sync_context(mut out)
+    c.conn.requested = true
+    c.conn.sent_status = command is .Status { .. }
+    c.send(move command, mut out)
+}
+
+/// The voice knows the conversation only through this snapshot, within the server's bounds.
+fn Call.sync_context(mut c: Call, mut out: Vec<Effect>) {
+    let budget = CONTEXT_UNITS
+    let lines: Vec<webui.Line> = []
+    let first = c.context.len() - std.num.min(c.context.len(), CONTEXT_LINES)
+    let i = c.context.len()
+    while i > first {
+        i -= 1
+        let content = take_units(c.context[i].content, std.num.min(CONTEXT_LINE, budget))
+        budget -= units_of(content)
+        if !content.is_empty() { lines.push(webui.Line { role: c.context[i].role.clone(), content }) }
+    }
+    lines.reverse()
+    if same_lines(lines, c.conn.sent_context) { return }
+    let sent: Vec<webui.Line> = []
+    for line in lines { sent.push(webui.Line { role: line.role.clone(), content: line.content.clone() }) }
+    c.conn.sent_context = move sent
+    if c.conn.ready { c.send(.Context { messages: lines }, mut out) }
+}
+
+fn same_lines(a: Vec<webui.Line>, b: Vec<webui.Line>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].role != b[i].role || a[i].content != b[i].content { return false }
+    }
+    true
+}
+
+/// An event that lacks what it must have ends the call.
+fn Call.receive(mut c: Call, event: std.json.Value, now: net.Now, mut out: Vec<Effect>) {
+    try {
+        c.handle(event, now, mut out)?
+    } catch {
+        std.NotFound {} => c.drop_call(.Some(lost(.Protocol)), mut out),
+    }
+    c.flush(mut out)
+}
+
+fn required(event: std.json.Value, name: str) -> str fails { std.NotFound } {
+    let .Some(value) = string_of(event, name) else { fail std.NotFound {} }
+    value
+}
+
+fn child(event: std.json.Value, name: str) -> std.json.Value fails { std.NotFound } {
+    let value = event.get(name)?
+    if !value.is_object() { fail std.NotFound {} }
+    value
+}
+
+/// Only an error that the server marks `fatal: false` leaves the call open.
+fn is_fatal(event: std.json.Value) -> bool {
+    let .Some(fatal) = event.get_view("fatal") else { return true }
+    match fatal {
+        .Bool { value } => value
+        .Str { value } => std.text.lower(value) != "false"
+        _ => true
+    }
+}
+
+fn Call.segment(mut c: Call, item_id: str, stopped: bool, transcript: Option<(str, bool)>) {
+    for take in mut c.takes {
+        for segment in mut take.segments {
+            if segment.item_id != item_id { continue }
+            segment.stopped = stopped
+            if transcript is .Some(heard) {
+                segment.done = true
+                segment.text = heard.0.clone()
+                segment.failed = heard.1
+            }
+            return
+        }
+    }
+}
+
+/// The white space that Kotlin's `trim` removes.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn trimmed(text: str) -> str {
+    let out: str = ""
+    let pending: str = ""
+    for c in text.chars() {
+        if is_space(c) {
+            if !out.is_empty() { pending.push_char(c) }
+        } else {
+            out.push(pending)
+            pending = ""
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// The bytes of the sound of one delta, read as `Base64.getDecoder()` reads it: padding may be left out, but
+/// when written it completes the last group of four and ends the text.
+fn sound_of(delta: str) -> Vec<u8> fails { std.NotFound } {
+    // `.Lenient` stops at the first `=`, so what follows it is checked here.
+    let data = std.bytes.find_byte(std.bytes.of_str(delta), 0, delta.len(), '=')
+    if data < delta.len() {
+        let padding = delta.len() - data
+        if delta.len() % 4 != 0 || padding > 2 || delta.byte(delta.len() - 1) != '=' { fail std.NotFound {} }
+    }
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(std.bytes.of_str(delta), .Standard, .Lenient)
+    match move decoded {
+        .Ok(bytes) => move bytes
+        .Err(_) => fail std.NotFound {}
+    }
+}
+
+/// One event of the server. A missing or misshapen field fails `NotFound`.
+fn Call.handle(mut c: Call, event: std.json.Value, now: net.Now, mut out: Vec<Effect>) fails { std.NotFound } {
+    let kind = required(event, "type")?
+    tell(mut out, .Received { kind: kind.clone() })
+    if kind == "bridge.error" {
+        if is_fatal(event) {
+            c.drop_call(.Some(refused(refusal_during_call(string_of(event, "message") ?? ""))), mut out)
+        } else {
+            tell(mut out, .Warning)
+        }
+    } else if kind == "bridge.pong" {
+        c.conn.last_pong = now.wall_ms
+    } else if kind == "input_audio_buffer.speech_started" {
+        let id = required(event, "item_id")?
+        c.speech_started(id, now)
+        tell(mut out, .SegmentStarted { item_id: id })
+    } else if kind == "input_audio_buffer.speech_stopped" {
+        let id = required(event, "item_id")?
+        for late in mut c.conn.late {
+            if late.item_id == id { late.stopped = true }
+        }
+        c.segment(id, true, .None)
+        c.release(now, mut out)
+    } else if kind == "conversation.item.input_audio_transcription.completed"
+        || kind == "conversation.item.input_audio_transcription.failed" {
+        let id = required(event, "item_id")?
+        let failed = kind.ends_with("failed")
+        let text: str = if failed { "" } else { trimmed(required(event, "transcript")?) }
+        let _ = c.conn.hearing.remove(id.clone())
+        c.conn.late.retain({ l => l.item_id != id })
+        c.release(now, mut out)
+        if !text.is_empty() { let _ = c.conn.heard.insert(id.clone()) }
+        c.segment(id, true, .Some((text, failed)))
+        c.tick(now, mut out)
+    } else if kind == "response.created" {
+        c.created(event, mut out)?
+    } else if kind == "response.output_audio.delta" {
+        c.delta(event, mut out)?
+    } else if kind == "response.output_audio_transcript.done" {
+        let id = required(event, "response_id")?
+        let item = required(event, "item_id")?
+        if c.response_at(id) is .Some(i) {
+            c.conn.responses[i].spoke = true
+            c.conn.responses[i].drafts.retain({ d => d.item_id != item })
+        }
+        tell(mut out, .Said { response_id: id, item_id: item, text: required(event, "transcript")? })
+    } else if kind == "response.output_audio_transcript.delta" {
+        // Only kept in case the response is cut: a partial event is no reason to end the call.
+        let .Some(item) = string_of(event, "item_id") else { return }
+        let .Some(delta) = string_of(event, "delta") else { return }
+        let .Some(id) = string_of(event, "response_id") else { return }
+        let .Some(i) = c.response_at(id) else { return }
+        for draft in mut c.conn.responses[i].drafts {
+            if draft.item_id == item {
+                draft.text.push(delta)
+                return
+            }
+        }
+        c.conn.responses[i].drafts.push(Draft { item_id: item, text: delta })
+    } else if kind == "response.output_item.done" {
+        c.item(event, mut out)?
+    } else if kind == "response.done" {
+        c.response_done(event, mut out)?
+    }
+}
+
+fn Call.speech_started(mut c: Call, id: str, now: net.Now) {
+    let _ = c.conn.hearing.insert(id.clone())
+    // A take held behind a late segment has sent nothing that could be heard.
+    if c.head() is .Some(head) && !c.late_open() {
+        c.takes[head].last_start = now.wall_ms
+        for segment in mut c.takes[head].segments {
+            if segment.item_id == id {
+                segment = Segment { item_id: id.clone() }
+                return
+            }
+        }
+        c.takes[head].segments.push(Segment { item_id: id.clone() })
+        return
+    }
+    for late in mut c.conn.late {
+        if late.item_id == id {
+            late = Late { item_id: id.clone(), since: now.wall_ms }
+            return
+        }
+    }
+    c.conn.late.push(Late { item_id: id.clone(), since: now.wall_ms })
+}
+
+fn Call.created(mut c: Call, event: std.json.Value, mut out: Vec<Effect>) fails { std.NotFound } {
+    let response = child(event, "response")?
+    let id = required(response, "id")?
+    let input_id: Option<str> = .None
+    let call_id: Option<str> = .None
+    if response.get_view("metadata") is .Some(metadata) {
+        input_id = string_of(metadata, "input_item_id")
+        call_id = string_of(metadata, "call_id")
+    }
+    let ours = c.conn.requested
+    c.conn.requested = false
+    let created = Response { id: id.clone(), input_id: input_id.clone(), status: ours && c.conn.sent_status }
+    c.conn.current = .Some(id.clone())
+    let at = match c.response_at(id) {
+        .Some(i) => {
+            c.conn.responses[i] = move created
+            i
+        }
+        .None => {
+            c.conn.responses.push(move created)
+            c.conn.responses.len() - 1
+        }
+    }
+    tell(mut out, .ResponseStarted { response_id: id, item_id: input_id, call_id, requested: ours })
+    if c.conn.cancel_next {
+        c.conn.cancel_next = false
+        c.cancel(at, mut out)
+    }
+}
+
+fn Call.delta(mut c: Call, event: std.json.Value, mut out: Vec<Effect>) fails { std.NotFound } {
+    let id = required(event, "response_id")?
+    let pcm = sound_of(required(event, "delta")?)?
+    let index = long_of(event, "content_index") ?? 0
+    let item = required(event, "item_id")?
+    if c.response_at(id) is .Some(i) {
+        if c.conn.responses[i].interrupted { return }
+        c.conn.responses[i].audio = true
+        c.conn.responses[i].idle = false
+        let samples = (pcm.len() / 2).to_i64()
+        let known = false
+        for heard in mut c.conn.responses[i].sound {
+            if heard.item_id == item && heard.content_index == index {
+                heard.samples += samples
+                known = true
+            }
+        }
+        if !known { c.conn.responses[i].sound.push(Heard { item_id: item.clone(), content_index: index, samples }) }
+    }
+    tell(mut out, .Audio { response_id: id, item_id: item, content_index: index, pcm })
+}
+
+fn Call.response_done(mut c: Call, event: std.json.Value, mut out: Vec<Effect>) fails { std.NotFound } {
+    let response = child(event, "response")?
+    let id = required(response, "id")?
+    let status = string_of(response, "status") ?? ""
+    let continues = false
+    if c.response_at(id) is .Some(i) {
+        c.conn.responses[i].done = true
+        // A cut response may end without the final text of what it said.
+        c.say_drafts(i, mut out)
+        // A gesture alone answers nothing: the voice is asked to go on.
+        let done = c.conn.responses[i]
+        if done.animation && !done.spoke && !done.delegated && !done.interrupted && status == "completed" {
+            c.conn.queue.push(.AnimationRespond { response_id: id.clone() })
+            continues = true
+        }
+    }
+    c.conn.requested = false
+    tell(mut out, .ResponseDone { response_id: id, status, continues })
+}
+
+/// A finished item of a response: only function calls matter.
+fn Call.item(mut c: Call, event: std.json.Value, mut out: Vec<Effect>) fails { std.NotFound } {
+    let item = child(event, "item")?
+    if (string_of(item, "type") ?? "") != "function_call" || (string_of(item, "status") ?? "") != "completed" { return }
+    let response_id = required(event, "response_id")?
+    let call_id = required(item, "call_id")?
+    let found = c.response_at(response_id)
+    if required(item, "name")? == "play_animation" {
+        if found is .Some(i) { c.conn.responses[i].animation = true }
+        c.send(.AnimationResult { call_id, status: "unavailable" }, mut out)
+        return
+    }
+    let .Some(arguments) = net.read_json(required(item, "arguments")?) else { fail std.NotFound {} }
+    let request = required(arguments, "request")?
+    let item_id: Option<str> = .None
+    if found is .Some(i) {
+        c.conn.responses[i].delegated = true
+        item_id = c.conn.responses[i].input_id.clone()
+    }
+    let _ = c.conn.functions.insert(call_id.clone())
+    tell(mut out, .FunctionRequested { response_id, call_id, item_id, request })
+}

@@ -1,0 +1,20 @@
+/// The tests of the Android side, run over Robolectric by `tools.main -- robolectric`. `exports.blood` is a copy of
+/// that of `host`, made by `tools`.
+Package {
+    name: "robo"
+    entry: "robo.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "app", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "droid", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "jni", allow_ffi: true }
+        Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "phone", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link" }
+        Dep { name: "bench", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi { symbols: ["Java_*", "@indirect"] }
+}

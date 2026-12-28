@@ -1,0 +1,348 @@
+namespace core
+
+priv const MS_NS: i64 = 1000000
+/// 20 ms of the voice at 24 kHz, in samples.
+priv const BLOCK: i64 = 480
+
+priv struct Bench {
+    line: BadgeLine
+    now: i64
+    frames: Vec<Vec<u8>> = []
+    times: Vec<i64> = []
+    hushed: Vec<Option<Vec<u8>>> = []
+}
+
+priv fn bench(first_seq: i32) -> Bench {
+    Bench { line: BadgeLine.new(7, first_seq), now: 1000 * MS_NS }
+}
+
+priv fn taken(mut r: Bench, move out: Vec<ToBadge>) {
+    for sent in out {
+        match sent {
+            .Say { frame } => {
+                r.frames.push(frame.clone())
+                r.times.push(r.now)
+            }
+            .Hush { stream, stop } => {
+                assert stream == 7
+                r.hushed.push(stop.clone())
+            }
+        }
+    }
+}
+
+priv fn free(mut r: Bench) -> i64 fails { call.LineLost } {
+    let out: Vec<ToBadge> = []
+    let room = r.line.free(r.now, mut out)?
+    taken(mut r, out)
+    room
+}
+
+priv fn position(mut r: Bench) -> i64 fails { call.LineLost } {
+    let out: Vec<ToBadge> = []
+    let played = r.line.position(r.now, mut out)?
+    taken(mut r, out)
+    played
+}
+
+priv fn write(mut r: Bench, bytes: i64) {
+    let out: Vec<ToBadge> = []
+    let pcm: Vec<u8> = Vec.filled(bytes.to_u64(), 0)
+    r.line.write(pcm, r.now, mut out)
+    taken(mut r, out)
+}
+
+priv fn shut(mut r: Bench) {
+    let out: Vec<ToBadge> = []
+    r.line.close(r.now, mut out)
+    taken(mut r, out)
+}
+
+/// Writes `count` samples as the speaker does, 5 ms at a time, and returns how many went in.
+priv fn feed(mut r: Bench, count: i64, ms: i64) -> i64 fails { call.LineLost } {
+    let written: i64 = 0
+    for _ in 0..ms / 5 {
+        while written < count {
+            let room = free(mut r)?
+            let length = std.num.min(room - room % 2, (count - written) * 2)
+            if length <= 0 { break }
+            write(mut r, length)
+            written += length / 2
+        }
+        let _ = position(mut r)?
+        r.now += 5 * MS_NS
+    }
+    written
+}
+
+priv fn after(mut r: Bench, ms: i64) {
+    r.now = (1000 + ms) * MS_NS
+}
+
+priv fn seq(frame: Vec<u8>) -> i64 {
+    frame[4].to_i64() + frame[5].to_i64() * 256
+}
+
+priv fn no_more_than_eight_in_60_ms(times: Vec<i64>) -> bool {
+    for from in times {
+        let count: u64 = 0
+        for time in times {
+            if time >= from && time < from + 60 * MS_NS { count += 1 }
+        }
+        if count > 8 { return false }
+    }
+    true
+}
+
+test "A-182 A-188 the frames are numbered in one stream" {
+    let r = bench(65534)
+    let _ = feed(mut r, BLOCK * 4, 100)?
+    let numbers: Vec<i64> = []
+    for frame in r.frames {
+        assert frame.len() == 169 && frame[0] == 7
+        numbers.push(seq(frame))
+    }
+    assert numbers == [65534, 65535, 0, 1]
+}
+
+test "A-183 the first frames are paced" {
+    let r = bench(0)
+    let started = r.now
+    let _ = feed(mut r, BLOCK * 100, 600)?
+    assert no_more_than_eight_in_60_ms(r.times)
+    let first: u64 = 0
+    for time in r.times {
+        if time == started { first += 1 }
+    }
+    assert first == 8
+}
+
+test "A-183 at most 400 ms are sent ahead of the clock" {
+    let r = bench(0)
+    // 995 ms have run when the last one is taken.
+    let written = feed(mut r, BLOCK * 200, 1000)?
+    assert written >= 24 * (995 + 380) && written <= 24 * (995 + 400)
+}
+
+test "A-184 the position follows the clock behind the badge" {
+    let r = bench(0)
+    write(mut r, BLOCK * 2 * 8)
+    assert position(mut r)? == 0
+    after(mut r, 220)
+    assert position(mut r)? == 0
+    after(mut r, 300)
+    assert position(mut r)? == 80 * 24
+    after(mut r, 380)
+    assert position(mut r)? == 160 * 24
+    after(mut r, 5000)
+    assert position(mut r)? == 160 * 24
+}
+
+test "A-184 A-186 the position never goes back" {
+    let r = bench(0)
+    write(mut r, 960)
+    after(mut r, 1000)
+    assert position(mut r)? == 480
+    // Ran dry: the badge gathers its reserve again.
+    write(mut r, 960)
+    assert position(mut r)? == 480
+    after(mut r, 1240)
+    assert position(mut r)? == 960
+}
+
+test "A-184 a short hole does not make the badge gather its reserve again" {
+    let r = bench(0)
+    write(mut r, BLOCK * 2 * 8)
+    after(mut r, 480)
+    write(mut r, BLOCK * 2 * 8)
+    after(mut r, 700)
+    assert position(mut r)? == 160 * 24
+    after(mut r, 780)
+    assert position(mut r)? == 240 * 24
+}
+
+test "A-183 several pauses do not loosen the pace" {
+    let r = bench(0)
+    for _ in 0..10 {
+        write(mut r, 20)
+        r.now += 150 * MS_NS
+        let _ = position(mut r)?
+    }
+    r.now += 1000 * MS_NS
+    let _ = feed(mut r, BLOCK * 100, 600)?
+    assert no_more_than_eight_in_60_ms(r.times)
+}
+
+test "A-185 the last part of a block is completed with silence" {
+    let r = bench(0)
+    write(mut r, 1000)
+    assert r.frames.len() == 1
+    after(mut r, 50)
+    let _ = position(mut r)?
+    assert r.frames.len() == 1
+    after(mut r, 150)
+    let _ = position(mut r)?
+    assert r.frames.len() == 2
+    after(mut r, 1000)
+    assert position(mut r)? == 500
+}
+
+test "A-187 A-188 a voice cut short is stopped, once" {
+    let r = bench(0)
+    write(mut r, BLOCK * 2 * 8)
+    after(mut r, 300)
+    shut(mut r)
+    assert r.hushed.len() == 1
+    let .Some(stop) = r.hushed[0] else {
+        assert false
+        return
+    }
+    assert stop.len() == 9
+    assert seq(stop) == 8
+    shut(mut r)
+    assert r.hushed.len() == 1
+}
+
+test "A-187 a voice heard to its end is not stopped" {
+    let r = bench(0)
+    write(mut r, 960)
+    after(mut r, 1000)
+    shut(mut r)
+    assert r.hushed.len() == 1 && r.hushed[0].is_none()
+}
+
+test "A-187 a voice that never left needs no stop" {
+    let r = bench(0)
+    write(mut r, 100)
+    shut(mut r)
+    assert r.hushed.len() == 1 && r.hushed[0].is_none()
+    assert r.frames.is_empty()
+}
+
+test "A-187 a killed line is lost to the speaker and still stops" {
+    let r = bench(0)
+    write(mut r, 960)
+    r.line.kill()
+    let room = try free(mut r)
+    assert room.is_err()
+    let played = try position(mut r)
+    assert played.is_err()
+    shut(mut r)
+    let .Some(stop) = r.hushed[0] else {
+        assert false
+        return
+    }
+    assert stop.len() == 9
+}
+
+priv service Heard {
+    fn frames() -> u64;
+    /// The length of each stop sent, 0 for none.
+    fn stops() -> Vec<u64>;
+    fn pass(ms: i64);
+}
+
+priv struct Spoken {
+    rig: Bench
+}
+
+/// The outputs of the speaker, each a new line of the badge.
+priv layer BadgeOutputs: call.Outputs, Heard {
+    let state: std.sync.Mutex<Spoken> = std.sync.Mutex.new(Spoken { rig: bench(0) })
+
+    fn open() -> Option<u64> {
+        state.with({ (mut s: Spoken) -> () =>
+            s.rig.line = BadgeLine.new(7, 0)
+        })
+        .Some(1)
+    }
+
+    fn free(line: u64) -> i64 fails { call.LineLost } {
+        let room: Result<i64, call.LineLost> = state.with({ (mut s: Spoken) -> Result<i64, call.LineLost> => try free(mut s.rig) })
+        room?
+    }
+
+    fn position(line: u64) -> i64 fails { call.LineLost } {
+        let played: Result<i64, call.LineLost> = state.with({ (mut s: Spoken) -> Result<i64, call.LineLost> => try position(mut s.rig) })
+        played?
+    }
+
+    fn write(line: u64, pcm: [u8]) fails { call.LineLost } {
+        state.with({ (mut s: Spoken) -> () =>
+            let out: Vec<ToBadge> = []
+            s.rig.line.write(pcm, s.rig.now, mut out)
+            taken(mut s.rig, out)
+        })
+    }
+
+    fn close(line: u64) {
+        state.with({ (mut s: Spoken) -> () => shut(mut s.rig) })
+    }
+
+    fn present() -> bool {
+        true
+    }
+
+    fn nanos() -> i64 {
+        state.with({ (mut s: Spoken) -> i64 => s.rig.now })
+    }
+
+    fn frames() -> u64 {
+        state.with({ (mut s: Spoken) -> u64 => s.rig.frames.len() })
+    }
+
+    fn stops() -> Vec<u64> {
+        state.with({ (mut s: Spoken) -> Vec<u64> =>
+            let lengths: Vec<u64> = []
+            for stop in s.rig.hushed {
+                lengths.push(if stop is .Some(frame) { frame.len() } else { 0 })
+            }
+            lengths
+        })
+    }
+
+    fn pass(ms: i64) {
+        state.with({ (mut s: Spoken) -> () =>
+            s.rig.now += ms * MS_NS
+        })
+    }
+}
+
+priv fn turn(mut speaker: call.LineSpeaker) needs { call.Outputs } {
+    if speaker.wants() is .Some(real) {
+        let line: Option<u64> = if real { call.Outputs.open() } else { .None }
+        speaker.opened(line)
+    }
+    let _ = speaker.move_on()
+    for line in speaker.left() {
+        call.Outputs.close(line)
+    }
+}
+
+priv fn run(mut speaker: call.LineSpeaker, ms: i64) needs { call.Outputs, Heard } {
+    for _ in 0..ms / 5 {
+        turn(mut speaker)
+        Heard.pass(5)
+    }
+}
+
+test "A-184 A-186 A-187 the speaker hears the whole voice and a stop keeps what was heard" {
+    provide { BadgeOutputs } {
+        let speaker = call.LineSpeaker.new()
+        speaker.play(Vec.filled(24000 * 2 + 100, 0))
+        run(mut speaker, 2000)
+        assert speaker.played_samples() == 24050
+        assert Heard.frames() == 51
+        run(mut speaker, 1500)
+        assert Heard.stops() == [0]
+
+        speaker.play(Vec.filled(24000 * 2, 0))
+        run(mut speaker, 520)
+        speaker.stop()
+        turn(mut speaker)
+        let kept = speaker.played_samples() - 24050
+        assert kept >= 24 * 280 && kept <= 24 * 300
+        let stops = Heard.stops()
+        assert stops[stops.len() - 1] == 9
+    }
+}

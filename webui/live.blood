@@ -1,0 +1,339 @@
+/// The live signals of the server: the part of socket.io that they need, over one WebSocket. It never sends
+/// `heartbeat`, which would mark the account as active. This is a state machine: the host owns the socket,
+/// the timers and the renewal of the token, and answers each effect with an event.
+namespace webui.live
+
+@derive(Copy, Eq, Show)
+pub enum Change { Blocked, Finished, Failed, Output, Read }
+
+@derive(Eq, Show)
+pub enum Signal {
+    /// The account is joined: what happened before is to be read again.
+    Joined
+    Lost
+    /// The same `.Finished` may come several times: the conversation is read again.
+    Changed { chat_id: str, message_id: Option<str>, change: Change }
+}
+
+pub enum Event {
+    Start
+    /// The device wakes up: a connection silent for too long is closed, an attempt that is due starts.
+    Check
+    Frame { link: u64, text: str }
+    /// The connection could not be opened, or is over.
+    Closed { link: u64 }
+    /// The answer to `.Connect` when there is no session left, so no server to open.
+    NoSession { link: u64 }
+    /// The answer to `.Token`.
+    Token { link: u64, ask: u64, token: Result<str, net.Problem> }
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Opens `<server>/ws/socket.io/?EIO=4&transport=websocket`, the server being the one of the session.
+    Connect { link: u64 }
+    Send { link: u64, text: str }
+    /// Drops the connection at once. Nothing of it is reported any more.
+    Cut { link: u64 }
+    /// An access token valid for 2 minutes. It is always answered, even after a `.Cut` of the link.
+    Token { link: u64, ask: u64 }
+    /// An `Event.Timer` after this time. A timer that no longer matters is ignored by its id.
+    After { ms: i64, id: u64 }
+    /// For whom reads the socket: told before `Tell`, so that the device can be kept awake.
+    Heard { signal: Signal }
+    Tell { signal: Signal }
+    /// The session is over: nothing more comes.
+    Expired
+}
+
+/// Waits between two attempts; the last one is repeated.
+priv const RETRY_MS: [i64; 6] = [1000, 2000, 5000, 15000, 30000, 60000]
+
+/// How long a server may say nothing before it has announced its own delays.
+priv const OPENING_MS: i64 = 45000
+
+priv const REJOIN_MS: i64 = 60000
+
+/// The connection under way.
+priv struct Link {
+    id: u64
+    /// When the last frame arrived.
+    heard_at: i64
+    silence_ms: i64 = OPENING_MS
+    /// Nothing more will be read after the queued frames.
+    closed: bool = false
+    /// Frames that wait while the token of the opening is asked.
+    frames: std.VecDeque<str>
+    opening: Option<u64> = .None
+    /// A first `40` started the joins.
+    joins: bool = false
+    joining: Option<u64> = .None
+    /// Another join is wanted after the one under way.
+    again: bool = false
+    asked_at: i64 = 0
+    sent: u64 = 0
+    joined: bool = false
+    silence_timer: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Retry { at: i64, timer: u64 }
+
+pub struct State {
+    priv started: bool = false
+    priv link: Option<Link> = .None
+    priv retry: Option<Retry> = .None
+    /// The token of a join that the end of a connection still waits for: its link and its ask.
+    priv ending: Option<(u64, u64)> = .None
+    /// Losses since the last link that lasted.
+    priv attempt: u64 = 0
+    /// The last number given to a link, a token request or a timer.
+    priv number: u64 = 0
+}
+
+pub fn State.new() -> State { State {} }
+
+priv fn next(mut s: State) -> u64 {
+    s.number += 1
+    s.number
+}
+
+pub fn step(mut s: State, move event: Event, now: net.Now, mut effects: Vec<Effect>) {
+    match move event {
+        .Start => {
+            if !s.started {
+                s.started = true
+                connect(mut s, now, mut effects)
+            }
+        }
+        .Check => check(mut s, now, mut effects)
+        .Frame { link, text } => {
+            if take(mut s, link) is .Some(current) { receive(mut s, move current, move text, now, mut effects) }
+        }
+        .Closed { link } => {
+            if take(mut s, link) is .Some(current) {
+                effects.push(.Heard { signal: .Lost })
+                close(mut s, move current, now, mut effects)
+            }
+        }
+        .NoSession { link } => {
+            if take(mut s, link) is .Some(_) { effects.push(.Expired) }
+        }
+        .Token { link, ask, token } => answer(mut s, link, ask, move token, now, mut effects)
+        .Timer { id } => timer(mut s, id, now, mut effects)
+    }
+}
+
+/// Takes the connection out of the state when it has this id.
+priv fn take(mut s: State, id: u64) -> Option<Link> {
+    let found = if s.link is .Some(link) { link.id == id } else { false }
+    if found { std.mem.replace(mut s.link, .None) } else { .None }
+}
+
+priv fn connect(mut s: State, now: net.Now, mut effects: Vec<Effect>) {
+    let id = next(mut s)
+    effects.push(.Connect { link: id })
+    let link = Link { id, heard_at: now.ticks_ms, frames: std.VecDeque.new() }
+    wait_frame(mut s, move link, mut effects)
+}
+
+/// Keeps the connection and starts to count its silence again.
+priv fn wait_frame(mut s: State, move link: Link, mut effects: Vec<Effect>) {
+    let id = next(mut s)
+    link.silence_timer = .Some(id)
+    effects.push(.After { ms: link.silence_ms, id })
+    s.link = .Some(move link)
+}
+
+priv fn check(mut s: State, now: net.Now, mut effects: Vec<Effect>) {
+    if std.mem.replace(mut s.link, .None) is .Some(link) {
+        if now.ticks_ms - link.heard_at >= link.silence_ms {
+            close(mut s, move link, now, mut effects)
+        } else {
+            s.link = .Some(move link)
+        }
+    } else if s.retry is .Some(retry) {
+        if now.ticks_ms >= retry.at {
+            s.retry = .None
+            connect(mut s, now, mut effects)
+        }
+    }
+}
+
+priv fn timer(mut s: State, id: u64, now: net.Now, mut effects: Vec<Effect>) {
+    if std.mem.replace(mut s.link, .None) is .Some(link) {
+        if link.silence_timer == .Some(id) {
+            drop_link(mut s, move link, now, mut effects)
+        } else {
+            s.link = .Some(move link)
+        }
+    } else if s.retry is .Some(retry) {
+        if retry.timer == id {
+            s.retry = .None
+            connect(mut s, now, mut effects)
+        }
+    }
+}
+
+priv fn receive(mut s: State, move link: Link, move text: str, now: net.Now, mut effects: Vec<Effect>) {
+    link.heard_at = now.ticks_ms
+    if text.starts_with("42") {
+        if changed(text) is .Some(signal) { effects.push(.Heard { signal }) }
+    }
+    if !link.closed { link.frames.push_back(move text) }
+    if link.opening.is_some() {
+        s.link = .Some(move link)
+    } else {
+        read(mut s, move link, now, mut effects)
+    }
+}
+
+/// No frame will come any more: the connection ends once the queued ones are read.
+priv fn close(mut s: State, move link: Link, now: net.Now, mut effects: Vec<Effect>) {
+    link.closed = true
+    if link.opening.is_some() {
+        s.link = .Some(move link)
+    } else {
+        drop_link(mut s, move link, now, mut effects)
+    }
+}
+
+/// Reads the queued frames, until one needs the token of the opening or ends the connection.
+priv fn read(mut s: State, move link: Link, now: net.Now, mut effects: Vec<Effect>) {
+    while link.opening.is_none() {
+        if link.silence_ms <= 0 {
+            drop_link(mut s, move link, now, mut effects)
+            return
+        }
+        let .Some(frame) = link.frames.pop_front() else {
+            if link.closed {
+                drop_link(mut s, move link, now, mut effects)
+            } else {
+                wait_frame(mut s, move link, mut effects)
+            }
+            return
+        }
+        if !handle(mut s, mut link, frame, now, mut effects) {
+            drop_link(mut s, move link, now, mut effects)
+            return
+        }
+    }
+    link.silence_timer = .None
+    s.link = .Some(move link)
+}
+
+/// One frame of the server. False when it ends the connection.
+priv fn handle(mut s: State, mut link: Link, frame: str, now: net.Now, mut effects: Vec<Effect>) -> bool {
+    if frame == "2" {
+        effects.push(.Send { link: link.id, text: "3" })
+        // The server's pings wake a sleeping device: the session is renewed on them.
+        if link.joins && now.ticks_ms - link.asked_at >= REJOIN_MS { join(mut s, mut link, now, mut effects) }
+    } else if frame.starts_with("0") {
+        let .Some(silence) = silence_allowed(frame) else { return false }
+        link.silence_ms = silence
+        link.opening = .Some(ask_token(mut s, link.id, mut effects))
+    } else if frame.starts_with("40") {
+        if !link.joins {
+            link.joins = true
+            join(mut s, mut link, now, mut effects)
+        }
+    } else if frame.starts_with("41") || frame.starts_with("44") {
+        return false
+    } else if frame.starts_with("43") {
+        if accepted(frame) is .Some(account_given) {
+            if !account_given { return false }
+            if link.joined {
+                // The link lasted until the next join.
+                s.attempt = 0
+            } else {
+                link.joined = true
+                effects.push(.Heard { signal: .Joined })
+                effects.push(.Tell { signal: .Joined })
+            }
+        }
+    } else if frame.starts_with("42") {
+        if changed(frame) is .Some(signal) { effects.push(.Tell { signal }) }
+    }
+    true
+}
+
+priv fn ask_token(mut s: State, link: u64, mut effects: Vec<Effect>) -> u64 {
+    let ask = next(mut s)
+    effects.push(.Token { link, ask })
+    ask
+}
+
+/// The server forgets a connection that does not join again. The joins do not hold the other frames.
+priv fn join(mut s: State, mut link: Link, now: net.Now, mut effects: Vec<Effect>) {
+    link.asked_at = now.ticks_ms
+    if link.joining.is_some() {
+        link.again = true
+    } else {
+        link.joining = .Some(ask_token(mut s, link.id, mut effects))
+    }
+}
+
+priv fn answer(mut s: State, id: u64, ask: u64, move token: Result<str, net.Problem>, now: net.Now, mut effects: Vec<Effect>) {
+    if s.ending == .Some((id, ask)) {
+        s.ending = .None
+        if token is .Err(.SessionExpired) { effects.push(.Expired) } else { lose(mut s, now, mut effects) }
+        return
+    }
+    let .Some(link) = take(mut s, id) else { return }
+    let opening = link.opening == .Some(ask)
+    if !opening && link.joining != .Some(ask) {
+        s.link = .Some(move link)
+        return
+    }
+    if opening { link.opening = .None } else { link.joining = .None }
+    match move token {
+        .Ok(value) => {
+            if opening {
+                effects.push(.Send { link: id, text: "40${auth(value)}" })
+                read(mut s, move link, now, mut effects)
+            } else {
+                effects.push(.Send { link: id, text: "42${link.sent}[\"user-join\",{\"auth\":${auth(value)}}]" })
+                link.sent += 1
+                if link.again {
+                    link.again = false
+                    link.joining = .Some(ask_token(mut s, id, mut effects))
+                }
+                s.link = .Some(move link)
+            }
+        }
+        .Err(.SessionExpired) => {
+            effects.push(.Cut { link: id })
+            effects.push(.Expired)
+        }
+        // A renewal that fails now may pass later.
+        .Err(_) => drop_link(mut s, move link, now, mut effects)
+    }
+}
+
+priv fn auth(token: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"token":"#)
+    std.json.push_str(mut out, token)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Cuts the connection. A join under way is finished before the loss is told, as its renewal cannot be stopped.
+priv fn drop_link(mut s: State, move link: Link, now: net.Now, mut effects: Vec<Effect>) {
+    effects.push(.Cut { link: link.id })
+    if link.joining is .Some(ask) {
+        s.ending = .Some((link.id, ask))
+    } else {
+        lose(mut s, now, mut effects)
+    }
+}
+
+priv fn lose(mut s: State, now: net.Now, mut effects: Vec<Effect>) {
+    let ms = RETRY_MS[std.num.min(s.attempt, 5)]
+    s.attempt += 1
+    let timer = next(mut s)
+    s.retry = .Some(Retry { at: now.ticks_ms + ms, timer })
+    effects.push(.Heard { signal: .Lost })
+    effects.push(.Tell { signal: .Lost })
+    effects.push(.After { ms, id: timer })
+}

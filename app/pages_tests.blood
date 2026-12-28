@@ -1,0 +1,623 @@
+namespace app
+
+priv const SCAN: str = "android.permission.BLUETOOTH_SCAN"
+priv const CONNECT: str = "android.permission.BLUETOOTH_CONNECT"
+priv const NOTIFY: str = "android.permission.POST_NOTIFICATIONS"
+priv const MIC: str = "android.permission.RECORD_AUDIO"
+
+priv fn seen() -> PagesInputs {
+    PagesInputs {
+        now_ms: 1000000
+        account: signed_in()
+        status: .Waiting
+        problem: .None
+        link_test: .Idle
+        version: .None
+        sign_in_error: .None
+        trial: .Idle
+        outputs: []
+        font_scale: 1.0
+        granted: []
+        rationale: []
+        sdk: 35
+    }
+}
+
+priv fn signed_out() -> PagesInputs {
+    let now = seen()
+    now.account = .None
+    now
+}
+
+priv fn approval() -> PagesInputs {
+    let now = seen()
+    now.account = .Waiting { url: "https://relais.example/approve" }
+    now
+}
+
+priv fn talking(level: i64) -> PagesInputs {
+    let now = seen()
+    now.trial = .Talking { level }
+    now
+}
+
+priv fn feed(mut p: Pages, move event: PagesEvent, now: PagesInputs) -> Vec<PagesEffect> needs { core.Prefs } {
+    let out: Vec<PagesEffect> = []
+    p.step(move event, now, mut out)
+    out
+}
+
+/// The effects, the save apart.
+priv fn did(mut p: Pages, move event: PagesEvent, now: PagesInputs) -> Vec<PagesEffect> needs { core.Prefs } {
+    let out = feed(mut p, move event, now)
+    out.retain({ effect => !(effect is .Save) })
+    out
+}
+
+priv fn tap(mut p: Pages, move action: core.Action, now: PagesInputs) -> Vec<PagesEffect> needs { core.Prefs } {
+    did(mut p, .Act { activity: 1, action }, now)
+}
+
+priv fn front(p: Pages, now: PagesInputs) -> core.ScreenModel needs { core.Prefs, core.Zone } {
+    let model = p.screen(now)
+    assert model.is_some()
+    model ?? model_of(p.activities[0], false, now)
+}
+
+/// The screen of the only activity, started or not.
+priv fn held(p: Pages, now: PagesInputs) -> core.ScreenModel needs { core.Prefs, core.Zone } {
+    model_of(p.activities[0], false, now)
+}
+
+priv fn health(bluetooth: bool) -> core.Health { core.Health { bluetooth, notifications: true, battery: true } }
+
+/// Pages of an activity made from nothing, started and resumed.
+priv fn resumed(now: PagesInputs) -> Pages needs { core.Prefs } {
+    let p = Pages.new()
+    let _ = feed(mut p, .Created { activity: 1, saved: .None, action: .None, from_history: false }, now)
+    let _ = feed(mut p, .Started { activity: 1 }, now)
+    let _ = feed(mut p, .Resumed { activity: 1, health: health(true) }, now)
+    p
+}
+
+priv fn made(saved: Option<Saved>, action: Option<str>, from_history: bool) -> PagesEvent {
+    .Created { activity: 1, saved: saved.clone(), action: action.clone(), from_history }
+}
+
+priv fn answer(code: i32, permissions: Vec<str>, granted: bool, rationale: bool, bluetooth: bool) -> PagesEvent {
+    let grants: Vec<bool> = []
+    let reasons: Vec<bool> = []
+    for i in 0..permissions.len() {
+        grants.push(granted)
+        reasons.push(rationale)
+    }
+    .Permissions { activity: 1, code, permissions: permissions.clone(), granted: grants, rationale: reasons, health: health(bluetooth) }
+}
+
+priv fn kept_on_model_sheet() -> Saved {
+    Saved { page: "CONVERSATION", sheet: .Some("MODEL"), address: .Some("https://typed.example"), silent: [] }
+}
+
+test "A-019 A-020 to associate asks for the nearby devices, and for the notifications from Android 13" {
+    provide { PagePrefs, NoOffset } {
+        assert ASK_TO_ASSOCIATE == 1 && ASK_BLUETOOTH == 2 && ASK_NOTIFICATIONS == 3 && ASK_MICROPHONE == 4
+        let p = resumed(seen())
+        assert tap(mut p, .Associate, seen()) == [.Ask { activity: 1, code: 1, permissions: [SCAN.clone(), CONNECT.clone(), NOTIFY.clone()] }]
+        let old = seen()
+        old.sdk = 32
+        assert tap(mut p, .Associate, old) == [.Ask { activity: 1, code: 1, permissions: [SCAN.clone(), CONNECT.clone()] }]
+    }
+}
+
+test "A-021 A-022 a permission refused for good opens the settings of the app" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let both: Vec<str> = [SCAN.clone(), CONNECT.clone()]
+        // Never asked before: a plain refusal.
+        let _ = tap(mut p, .Associate, seen())
+        assert core.asked(SCAN) && core.asked(NOTIFY)
+        assert did(mut p, answer(1, both, false, false, false), seen()).is_empty()
+        assert front(p, seen()).problem == .Some("Autorise les appareils à proximité.")
+        // Asked before and not explained: Android does not ask any more.
+        let _ = tap(mut p, .Associate, seen())
+        assert front(p, seen()).problem.is_none()
+        assert did(mut p, answer(1, both, false, false, false), seen()) == [.Open { activity: 1, target: .AppSettings }]
+        // Still explained before the request: it was asked.
+        let explained = seen()
+        explained.rationale = [SCAN.clone(), CONNECT.clone()]
+        let _ = tap(mut p, .Associate, explained)
+        assert did(mut p, answer(1, both, false, false, false), seen()).is_empty()
+    }
+}
+
+test "A-023 an interrupted request says nothing" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert did(mut p, answer(1, [], false, false, false), seen()).is_empty()
+        assert front(p, seen()).problem.is_none()
+        assert front(p, seen()).health.bluetooth
+    }
+}
+
+test "A-024 once nearby devices are allowed the association starts" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Associate, seen())
+        assert did(mut p, answer(1, [SCAN.clone(), CONNECT.clone()], true, false, true), seen()) == [.Associate]
+    }
+}
+
+test "A-025 the answers for Bluetooth and notifications always refresh the service" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert did(mut p, answer(2, [SCAN.clone()], false, true, false), seen()) == [.Refresh]
+        assert did(mut p, answer(3, [NOTIFY.clone()], false, true, false), seen()) == [.Refresh]
+        assert did(mut p, answer(3, [NOTIFY.clone()], true, false, true), seen()) == [.SoundChanged, .Refresh]
+    }
+}
+
+test "A-026 the trial starts even once the microphone is refused, to say why" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert did(mut p, answer(4, [MIC.clone()], false, true, true), seen()) == [.StartTrial]
+        core.mark_asked([MIC.clone()])
+        let _ = tap(mut p, .StartTrial, seen())
+        assert did(mut p, answer(4, [MIC.clone()], false, false, true), seen()) == [.StartTrial, .Open { activity: 1, target: .AppSettings }]
+    }
+}
+
+test "A-027 the trial asks for the microphone, and for the notifications once in the life of the app" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert tap(mut p, .StartTrial, seen()) == [.Ask { activity: 1, code: 4, permissions: [MIC.clone(), NOTIFY.clone()] }]
+        assert tap(mut p, .StartTrial, seen()) == [.Ask { activity: 1, code: 4, permissions: [MIC.clone()] }]
+        let allowed = seen()
+        allowed.granted = [MIC.clone()]
+        assert tap(mut p, .StartTrial, allowed) == [.StartTrial]
+    }
+}
+
+test "A-028 A-029 the phone is read on each resume, and a Bluetooth allowed meanwhile takes the refusal back" {
+    provide { PagePrefs, NoOffset } {
+        let p = Pages.new()
+        let _ = feed(mut p, made(.None, .None, false), seen())
+        let _ = feed(mut p, .Started { activity: 1 }, seen())
+        assert did(mut p, .Resumed { activity: 1, health: health(false) }, seen()) == [.Refresh]
+        let _ = tap(mut p, .Associate, seen())
+        let _ = feed(mut p, answer(1, [SCAN.clone()], false, true, false), seen())
+        assert front(p, seen()).problem.is_some()
+        let _ = feed(mut p, .Paused { activity: 1 }, seen())
+        assert did(mut p, .Resumed { activity: 1, health: health(true) }, seen()) == [.SoundChanged, .Refresh]
+        assert front(p, seen()).problem.is_none() && front(p, seen()).health.bluetooth
+        assert did(mut p, .Resumed { activity: 1, health: health(true) }, seen()) == [.Refresh]
+    }
+}
+
+test "A-030 to correct the notifications asks for them, else opens their settings" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert tap(mut p, .Fix { fix: .Notifications }, seen()) == [.Ask { activity: 1, code: 3, permissions: [NOTIFY.clone()] }]
+        let allowed = seen()
+        allowed.granted = [NOTIFY.clone()]
+        assert tap(mut p, .Fix { fix: .Notifications }, allowed) == [.Open { activity: 1, target: .NotificationSettings }]
+        let old = seen()
+        old.sdk = 32
+        assert tap(mut p, .Fix { fix: .Notifications }, old) == [.Open { activity: 1, target: .NotificationSettings }]
+        assert tap(mut p, .Fix { fix: .Bluetooth }, seen()) == [.Ask { activity: 1, code: 2, permissions: [SCAN.clone(), CONNECT.clone()] }]
+    }
+}
+
+test "A-031 A-032 the pages of Android, their intents and their fallbacks" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert tap(mut p, .Fix { fix: .Battery }, seen()) == [.Open { activity: 1, target: .BatteryExemption }]
+        assert tap(mut p, .AppSettings, seen()) == [.Open { activity: 1, target: .AppSettings }]
+    }
+    let package = "top.supergeoff.relais"
+    assert External.BatteryExemption.intent(package) == Intent {
+        action: "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", data: .Some("package:top.supergeoff.relais"), package_extra: .None,
+    }
+    assert External.BatteryExemption.fallback() == .Some(.BatteryList)
+    assert External.BatteryList.intent(package).action == "android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS"
+    assert External.BatteryList.fallback() == .Some(.AppSettings)
+    assert External.AppSettings.intent(package).action == "android.settings.APPLICATION_DETAILS_SETTINGS"
+    assert External.AppSettings.intent(package).data == .Some("package:top.supergeoff.relais")
+    assert External.AppSettings.fallback().is_none()
+    assert External.NotificationSettings.intent(package).package_extra == .Some(package.clone())
+    assert External.NotificationSettings.fallback() == .Some(.AppSettings)
+}
+
+test "A-225 A-226 the page, the sheet, the address and the silent permissions are saved and come back" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Open { page: .Conversation }, seen())
+        let _ = tap(mut p, .Sheet { sheet: .Some(.Device) }, seen())
+        core.mark_asked([SCAN.clone()])
+        let _ = tap(mut p, .Fix { fix: .Bluetooth }, seen())
+        let out = feed(mut p, .Act { activity: 1, action: .Typed { address: "https://a" } }, seen())
+        let kept = Saved { page: "CONVERSATION", sheet: .Some("DEVICE"), address: .Some("https://a"), silent: [SCAN.clone()] }
+        assert out == [.Save { activity: 1, saved: kept }]
+        // Another process: the state comes back from Android.
+        let again = Pages.new()
+        let restored = Saved { page: "CONVERSATION", sheet: .Some("DEVICE"), address: .Some("https://a"), silent: [SCAN.clone()] }
+        let _ = feed(mut again, made(.Some(restored), .None, false), seen())
+        let model = held(again, seen())
+        assert model.page == .Conversation && model.sheet == .Some(.Device) && model.address == "https://a"
+        // The answer of the request under way still knows what was silent.
+        assert did(mut again, answer(2, [SCAN.clone()], false, false, false), seen()) == [.Open { activity: 1, target: .AppSettings }, .Refresh]
+    }
+}
+
+test "A-226 a process started again with a sheet open asks for its list again" {
+    provide { PagePrefs, NoOffset } {
+        let p = Pages.new()
+        let _ = feed(mut p, made(.Some(kept_on_model_sheet()), .Some(ACTION_ACCOUNT.clone()), false), seen())
+        assert did(mut p, .Started { activity: 1 }, seen()) == [.RefreshVersion, .AskModels { activity: 1, asked: 1 }]
+        let model = front(p, seen())
+        assert model.sheet == .Some(.Model) && model.models == .Loading
+        let _ = feed(mut p, .Models { activity: 1, asked: 1, models: .Listed { ids: ["m"] } }, seen())
+        assert front(p, seen()).models == .Listed { ids: ["m"] }
+    }
+}
+
+test "A-226 an answer of the models that is late or for a screen left is ignored" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert tap(mut p, .Sheet { sheet: .Some(.Model) }, seen()) == [.AskModels { activity: 1, asked: 1 }]
+        assert tap(mut p, .Sheet { sheet: .Some(.Model) }, seen()) == [.AskModels { activity: 1, asked: 2 }]
+        let _ = feed(mut p, .Models { activity: 1, asked: 1, models: .Failed }, seen())
+        assert held(p, seen()).models == .Loading
+        let _ = feed(mut p, .Stopped { activity: 1, changing: false }, seen())
+        let _ = feed(mut p, .Models { activity: 1, asked: 2, models: .Failed }, seen())
+        assert held(p, seen()).models == .Loading
+        // Without a screen nothing is asked.
+        assert tap(mut p, .Sheet { sheet: .Some(.Model) }, seen()).is_empty()
+        assert tap(mut p, .Model { model: .Some("m") }, seen()).is_empty()
+        assert held(p, seen()).sheet.is_none() && held(p, seen()).model == .Some("m")
+    }
+}
+
+test "A-228 a notification opens its page, but not on a restored or recent activity" {
+    provide { PagePrefs, NoOffset } {
+        let p = Pages.new()
+        assert did(mut p, made(.None, .Some(ACTION_ACCOUNT.clone()), false), seen()) == [.RefreshVersion]
+        assert held(p, seen()).page == .Account
+        // Kept at once: a rotation that follows must not bring the former page back.
+        let said = feed(mut p, .NewIntent { activity: 1, action: .Some(ACTION_HOME.clone()) }, seen())
+        assert said.contains(.Save { activity: 1, saved: Saved { page: "HOME", sheet: .None, address: .None, silent: [] } })
+        assert held(p, seen()).page == .Home
+        let _ = feed(mut p, made(.None, .Some(ACTION_ACCOUNT.clone()), true), seen())
+        assert held(p, seen()).page == .Home
+        let kept = Saved { page: "HELP", sheet: .None, address: .None, silent: [] }
+        let _ = feed(mut p, made(.Some(kept), .Some(ACTION_ACCOUNT.clone()), false), seen())
+        assert held(p, seen()).page == .Help
+    }
+}
+
+test "A-229 the screen only differs when something shown does" {
+    provide { PagePrefs, NoOffset } {
+        associated()
+        core.set(.LastWake { at_ms: .Some(1000000) })
+        let p = resumed(seen())
+        let first = front(p, seen())
+        assert did(mut p, .Tick, seen()).is_empty()
+        assert front(p, seen()) == first
+        let later = seen()
+        // Two days later the time of the last wake is told with its date.
+        later.now_ms += 172800000
+        assert front(p, later) != first
+    }
+}
+
+test "A-230 the screen stays on while the phrase is said" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert did(mut p, .Changed, talking(1)) == [.KeepScreenOn { activity: 1, on: true }]
+        assert did(mut p, .Changed, talking(2)).is_empty()
+        assert did(mut p, .Changed, seen()) == [.KeepScreenOn { activity: 1, on: false }]
+        // A rotation in the middle: the new window asks for it again.
+        let _ = feed(mut p, .Changed, talking(1))
+        let _ = feed(mut p, made(.None, .None, false), talking(1))
+        let _ = feed(mut p, .Started { activity: 1 }, talking(1))
+        assert did(mut p, .Resumed { activity: 1, health: health(true) }, talking(1))[2] == .KeepScreenOn { activity: 1, on: true }
+    }
+}
+
+test "A-232 to leave the diagnostic during the phrase closes the microphone" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Open { page: .Diagnostic }, seen())
+        let trial = core.Trial.new()
+        let effects: Vec<core.TrialEffect> = []
+        trial.step(.Start, 0, mut effects)
+        trial.step(.Borrowed { run: 1, link: .Some(1) }, 0, mut effects)
+        assert trial.state is .Talking
+        let _ = feed(mut p, .Changed, talking(5))
+        let out = tap(mut p, .Open { page: .Home }, talking(5))
+        assert out[0] == .PauseTrial
+        effects.clear()
+        trial.step(.Pause, 10, mut effects)
+        assert trial.state is .Idle && effects[0] is .CloseMic
+        assert did(mut p, .Changed, seen()) == [.KeepScreenOn { activity: 1, on: false }]
+        // From another page, or towards the diagnostic itself, nothing is paused.
+        assert tap(mut p, .Open { page: .Help }, seen()).is_empty()
+        let _ = tap(mut p, .Open { page: .Diagnostic }, seen())
+        assert tap(mut p, .Open { page: .Diagnostic }, seen()).is_empty()
+    }
+}
+
+test "A-232 to leave the app closes the microphone, a rotation does not" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert did(mut p, .Stopped { activity: 1, changing: true }, seen()).is_empty()
+        assert did(mut p, .Stopped { activity: 1, changing: false }, seen()) == [.PauseTrial]
+        assert did(mut p, .Changed, talking(1)).is_empty()
+    }
+}
+
+test "A-229 the last sixteen levels of the microphone on the diagnostic, without a new page for each" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = feed(mut p, .Changed, talking(9))
+        assert front(p, talking(9)).levels.is_empty()
+        let _ = tap(mut p, .Open { page: .Diagnostic }, seen())
+        for i in 0..20 {
+            let _ = feed(mut p, .Changed, talking(i.to_i64()))
+        }
+        let model = front(p, talking(19))
+        assert model.levels.len() == 16 && model.levels[0] == 4 && model.levels[15] == 19
+        assert model.trial == .Talking { level: 0 }
+        let _ = feed(mut p, .Changed, seen())
+        assert front(p, seen()).levels.is_empty()
+    }
+}
+
+test "A-066 the address is trimmed as Kotlin does, unbreakable spaces too, and the typed one wins over the saved one" {
+    provide { PagePrefs, NoOffset } {
+        core.set(.Server { server: .Some("https://saved.example") })
+        let p = resumed(signed_out())
+        assert tap(mut p, .SignIn, signed_out()) == [.SignIn { address: "https://saved.example" }]
+        let _ = tap(mut p, .Typed { address: " \t\u{a0}\u{2007}é.example\u{202f}\u{3000}\u{1c}\n" }, signed_out())
+        assert tap(mut p, .SignIn, signed_out()) == [.SignIn { address: "é.example" }]
+        let _ = tap(mut p, .Typed { address: "  " }, signed_out())
+        assert tap(mut p, .SignIn, signed_out()) == [.SignIn { address: "" }]
+    }
+}
+
+test "A-226 a rotation during a sign-in still opens the browser, once" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(signed_out())
+        let _ = tap(mut p, .SignIn, signed_out())
+        assert front(p, signed_out()).connecting
+        let _ = feed(mut p, .Paused { activity: 1 }, signed_out())
+        let _ = feed(mut p, .Stopped { activity: 1, changing: true }, signed_out())
+        let kept = Saved { page: "HOME", sheet: .None, address: .None, silent: [] }
+        let _ = feed(mut p, made(.Some(kept), .None, false), approval())
+        // Not before the activity is resumed.
+        assert did(mut p, .Started { activity: 1 }, approval()) == [.RefreshVersion]
+        assert did(mut p, .Changed, approval()).is_empty()
+        assert did(mut p, .Resumed { activity: 1, health: health(true) }, approval()) == [
+            .SoundChanged
+            .Refresh
+            .Open { activity: 1, target: .Url { url: "https://relais.example/approve" } }
+        ]
+        assert did(mut p, .Changed, approval()).is_empty()
+        assert External.Url { url: "u" }.intent("p") == Intent { action: "android.intent.action.VIEW", data: .Some("u"), package_extra: .None }
+    }
+}
+
+test "A-226 the wish for the browser dies with the process, and a cancel drops it" {
+    provide { PagePrefs, NoOffset } {
+        let fresh = resumed(approval())
+        assert did(mut fresh, .Changed, approval()).is_empty()
+        let p = resumed(signed_out())
+        let _ = tap(mut p, .SignIn, signed_out())
+        assert tap(mut p, .CancelSignIn, signed_out()) == [.CancelSignIn]
+        assert did(mut p, .Changed, approval()).is_empty()
+    }
+}
+
+test "A-066 no browser is said until the sign-in succeeds, and the page can be opened again" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(signed_out())
+        let _ = tap(mut p, .SignIn, signed_out())
+        let _ = feed(mut p, .Changed, approval())
+        let _ = feed(mut p, .NoBrowser { activity: 1 }, approval())
+        assert front(p, approval()).sign_in_error == .Some("Aucun navigateur sur ce téléphone.")
+        assert tap(mut p, .ReopenBrowser, approval()) == [.Open { activity: 1, target: .Url { url: "https://relais.example/approve" } }]
+        assert front(p, approval()).sign_in_error.is_none()
+        let _ = feed(mut p, .NoBrowser { activity: 1 }, approval())
+        let _ = feed(mut p, .Changed, seen())
+        assert front(p, signed_out()).sign_in_error.is_none()
+        assert tap(mut p, .ReopenBrowser, seen()).is_empty()
+    }
+}
+
+test "A-080 A-114 to sign out or forget goes back home" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Open { page: .Account }, seen())
+        let _ = tap(mut p, .Typed { address: "x" }, seen())
+        assert tap(mut p, .SignOut, seen()) == [.SignOut]
+        assert front(p, seen()).page == .Home && front(p, seen()).address == ""
+        let _ = tap(mut p, .Open { page: .Badge }, seen())
+        assert tap(mut p, .Forget, seen()) == [.Forget]
+        assert front(p, seen()).page == .Home
+    }
+}
+
+test "A-097 A-113 A-225 what the other choices of the pages do" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert tap(mut p, .KeepLink { on: false }, seen()) == [.Refresh]
+        assert !core.Settings.read().link_on
+        assert tap(mut p, .Beep { beep: .Phone }, seen()) == [.Refresh]
+        assert tap(mut p, .Answer { answer: .Phone }, seen()) == [.SoundChanged]
+        assert tap(mut p, .Device { device: .Some(core.Chosen { address: "a", name: "n" }) }, seen()) == [.SoundChanged]
+        assert tap(mut p, .Idle { seconds: 40 }, seen()).is_empty()
+        let settings = core.Settings.read()
+        assert settings.beep == .Phone && settings.answer == .Phone && settings.idle_seconds == 40 && settings.device.is_some()
+        assert tap(mut p, .CancelAssociation, seen()) == [.CancelAssociation]
+        assert tap(mut p, .TryLink, seen()) == [.TryLink]
+        assert tap(mut p, .SendTrial, seen()) == [.SendTrial]
+        assert tap(mut p, .CloseTrial, seen()) == [.CloseTrial]
+        let allowed = seen()
+        allowed.granted = [MIC.clone(), NOTIFY.clone()]
+        assert tap(mut p, .Fix { fix: .TryCall }, allowed) == [.StartTrial]
+        assert front(p, seen()).page == .Diagnostic
+    }
+}
+
+test "A-229 the phone itself is not among the outputs shown" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let now = seen()
+        now.outputs = [
+            core.Output { id: 1, kind: .Phone, address: "", name: "phone" }
+            core.Output { id: 2, kind: .Earphones, address: "a", name: "buds" }
+        ]
+        let model = front(p, now)
+        assert model.outputs.len() == 1 && model.outputs[0].id == 2
+    }
+}
+
+/// A second activity over the first: created, started and resumed, then the first one stops.
+priv fn second(mut p: Pages, now: PagesInputs) needs { core.Prefs } {
+    let _ = feed(mut p, .Paused { activity: 1 }, now)
+    let _ = feed(mut p, .Created { activity: 2, saved: .None, action: .Some(ACTION_HOME.clone()), from_history: false }, now)
+    let _ = feed(mut p, .Started { activity: 2 }, now)
+    let _ = feed(mut p, .Resumed { activity: 2, health: health(true) }, now)
+    let _ = feed(mut p, .Stopped { activity: 1, changing: false }, now)
+}
+
+test "A-226 A-227 each activity keeps its own page, shown again on the way back" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Open { page: .Help }, seen())
+        // Both are started for a moment: the last one is in front.
+        let _ = feed(mut p, made2(), seen())
+        let _ = feed(mut p, .Started { activity: 2 }, seen())
+        assert front(p, seen()).page == .Home
+        let _ = feed(mut p, .Stopped { activity: 1, changing: false }, seen())
+        let _ = feed(mut p, .Paused { activity: 2 }, seen())
+        let _ = feed(mut p, .Started { activity: 1 }, seen())
+        let _ = feed(mut p, .Resumed { activity: 1, health: health(true) }, seen())
+        let _ = feed(mut p, .Stopped { activity: 2, changing: false }, seen())
+        let _ = feed(mut p, .Gone { activity: 2 }, seen())
+        assert front(p, seen()).page == .Help
+        // Forgotten: nothing answers to it any more.
+        assert feed(mut p, .Act { activity: 2, action: .Open { page: .Badge } }, seen()).is_empty()
+        let _ = feed(mut p, .Stopped { activity: 1, changing: false }, seen())
+        assert p.screen(seen()).is_none()
+    }
+}
+
+test "A-226 the old activity that stops after the new one is resumed takes nothing from it" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        second(mut p, seen())
+        assert did(mut p, .Act { activity: 2, action: .Sheet { sheet: .Some(.Model) } }, seen()) == [.AskModels { activity: 2, asked: 1 }]
+        let _ = feed(mut p, .Models { activity: 2, asked: 1, models: .Listed { ids: ["m"] } }, seen())
+        assert front(p, seen()).models == .Listed { ids: ["m"] }
+        assert did(mut p, .Changed, talking(1)) == [.KeepScreenOn { activity: 2, on: true }]
+    }
+}
+
+test "A-229 nothing moves on a tick or a change while the activity is not there to show it" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = feed(mut p, .Paused { activity: 1 }, seen())
+        assert did(mut p, .Tick, talking(1)).is_empty()
+        let _ = feed(mut p, .Resumed { activity: 1, health: health(true) }, seen())
+        assert did(mut p, .Tick, talking(1)) == [.KeepScreenOn { activity: 1, on: true }]
+        // Nothing new to keep.
+        assert feed(mut p, .Changed, talking(2)).is_empty()
+    }
+}
+
+test "A-225 to open a page closes the sheet, and a list asked again is loading again" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Sheet { sheet: .Some(.Model) }, seen())
+        let _ = feed(mut p, .Models { activity: 1, asked: 1, models: .Failed }, seen())
+        let _ = tap(mut p, .Sheet { sheet: .Some(.Model) }, seen())
+        assert front(p, seen()).models == .Loading
+        let _ = tap(mut p, .Open { page: .Badge }, seen())
+        assert front(p, seen()).sheet.is_none()
+        let _ = tap(mut p, .Sheet { sheet: .Some(.Device) }, seen())
+        let _ = tap(mut p, .Device { device: .None }, seen())
+        assert front(p, seen()).sheet.is_none()
+    }
+}
+
+test "A-022 a refusal is for good only when refused, asked for, silent before and still not explained" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        core.mark_asked([SCAN.clone(), NOTIFY.clone(), MIC.clone()])
+        let both: Vec<str> = [MIC.clone(), NOTIFY.clone()]
+        // Explained after the answer: Android still asks.
+        let _ = tap(mut p, .Fix { fix: .Bluetooth }, seen())
+        assert did(mut p, answer(2, [SCAN.clone()], false, true, false), seen()) == [.Refresh]
+        // Granted.
+        let _ = tap(mut p, .Fix { fix: .Bluetooth }, seen())
+        assert did(mut p, answer(2, [SCAN.clone()], true, false, false), seen()) == [.Refresh]
+        let _ = tap(mut p, .Fix { fix: .Notifications }, seen())
+        assert did(mut p, answer(3, [NOTIFY.clone()], false, false, true), seen()) == [
+            .SoundChanged
+            .Open { activity: 1, target: .AppSettings }
+            .Refresh
+        ]
+        // Only the microphone matters to the trial.
+        let _ = tap(mut p, .StartTrial, seen())
+        let mixed: PagesEvent = .Permissions {
+            activity: 1, code: 4, permissions: both, granted: [true, false], rationale: [false, false], health: health(true),
+        }
+        assert did(mut p, mixed, seen()) == [.StartTrial]
+    }
+}
+
+test "A-066 A-067 a new tap or a cancel forgets that there was no browser, and an error ends the wait" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(signed_out())
+        let _ = feed(mut p, .NoBrowser { activity: 1 }, signed_out())
+        let _ = tap(mut p, .SignIn, signed_out())
+        assert front(p, signed_out()).sign_in_error.is_none()
+        let _ = feed(mut p, .NoBrowser { activity: 1 }, signed_out())
+        let _ = tap(mut p, .CancelSignIn, signed_out())
+        assert front(p, signed_out()).sign_in_error.is_none()
+        let _ = tap(mut p, .SignIn, signed_out())
+        let failed = signed_out()
+        failed.sign_in_error = .Some("La connexion a été refusée. Recommence.")
+        assert !front(p, failed).connecting
+    }
+}
+
+test "A-024 the refusal of the last request is said before the problem of the link" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        let _ = tap(mut p, .Associate, seen())
+        let _ = feed(mut p, answer(1, [SCAN.clone()], false, true, false), seen())
+        let now = seen()
+        now.problem = .Some("Badge introuvable.")
+        assert front(p, now).problem == .Some(core.PERMISSION_TEXT.clone())
+        assert front(resumed(now), now).problem == .Some("Badge introuvable.")
+    }
+}
+
+priv fn made2() -> PagesEvent { .Created { activity: 2, saved: .None, action: .None, from_history: false } }
+
+test "A-226 nothing is saved again while the state kept does not change" {
+    provide { PagePrefs, NoOffset } {
+        let p = resumed(seen())
+        assert feed(mut p, .Act { activity: 1, action: .Idle { seconds: 40 } }, seen()).is_empty()
+    }
+}
+
+test "A-022 only the microphone decides for the answer of the trial" {
+    provide { PagePrefs, NoOffset } {
+        let p = Pages.new()
+        let kept = Saved { page: "HOME", sheet: .None, address: .None, silent: [NOTIFY.clone()] }
+        let _ = feed(mut p, made(.Some(kept), .None, false), seen())
+        assert did(mut p, answer(4, [NOTIFY.clone()], false, false, true), seen()) == [.SoundChanged, .StartTrial]
+    }
+}

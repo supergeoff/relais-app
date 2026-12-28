@@ -1,0 +1,231 @@
+/// The phone itself, the one activity and the service, as the application uses them.
+namespace droid
+
+priv const MANAGER_KIND: str = "android/app/NotificationManager"
+priv const NOTICE: str = "android/app/Notification$$Builder"
+priv const FLAG_IMMUTABLE: i32 = 67108864
+priv const CONNECTED_DEVICE: i32 = 16
+priv const START_ACTIVITY: str = "android/content/Context.startActivity(Landroid/content/Intent;)V"
+priv const PUT_TEXT: str = "android/content/Intent.putExtra(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"
+
+// --- The phone ---
+
+/// The name of the phone, as its maker gives it.
+pub fn phone_name() -> str needs { Java } {
+    scoped() { try { Java.text(Java.static_field("android/os/Build.MODEL:Ljava/lang/String;")?.as_obj()) } catch { e => died(e) } }
+}
+
+/// The language of the phone, as `fr-FR`.
+pub fn language() -> str needs { Java } {
+    scoped() {
+        try {
+            let locale = Java.static_call("java/util/Locale.getDefault()Ljava/util/Locale;", [])?.as_obj()
+            text(locale, "java/util/Locale.toLanguageTag()Ljava/lang/String;", [])? ?? ""
+        } catch { e => died(e) }
+    }
+}
+
+priv fn package() -> str needs { Java } fails { Thrown } { Java.text(obj(Java.app(), "android/content/Context.getPackageName()Ljava/lang/String;", [])?) }
+
+/// Whether notifications make a sound.
+pub layer Audible.Live: phone.alerts.Audible needs { Java } {
+    fn audible() -> bool {
+        // INTERRUPTION_FILTER_ALL.
+        scoped() { try { int(service("notification")?, "$MANAGER_KIND.getCurrentInterruptionFilter()I", [])? == 1 } catch { e => {
+            logged(e)
+            false
+        } } }
+    }
+}
+
+/// The settings of the phone that the home page tells about.
+pub fn health() -> core.Health needs { Java } {
+    let bluetooth = bluetooth_health()
+    scoped() {
+        try {
+            core.Health {
+                bluetooth
+                notifications: bool(service("notification")?, "$MANAGER_KIND.areNotificationsEnabled()Z", [])?
+                battery: bool(service("power")?, "android/os/PowerManager.isIgnoringBatteryOptimizations(Ljava/lang/String;)Z", [.Text { s: package()? }])?
+            }
+        } catch { e => died(e) }
+    }
+}
+
+/// Runs `job`, a `Runnable`, on the main thread, after what already waits there.
+pub fn on_main(job: Obj) needs { Java } fails { Thrown } {
+    let looper = Java.static_call("android/os/Looper.getMainLooper()Landroid/os/Looper;", [])?.as_obj()
+    let handler = Java.make("android/os/Handler(Landroid/os/Looper;)", [.Obj { o: looper }])?
+    let _ = bool(handler, "android/os/Handler.post(Ljava/lang/Runnable;)Z", [.Obj { o: job }])?
+}
+
+// --- Intents and what an activity keeps ---
+
+pub fn intent_action(intent: Obj) -> Option<str> needs { Java } fails { Thrown } {
+    // A service started again by Android has none.
+    if intent.is_null() { return .None }
+    text(intent, "android/content/Intent.getAction()Ljava/lang/String;", [])?
+}
+
+/// Whether the activity comes back from the recent apps.
+pub fn from_history(intent: Obj) -> bool needs { Java } fails { Thrown } {
+    int(intent, "android/content/Intent.getFlags()I", [])? & 0x100000 != 0
+}
+
+pub fn bundle_text(bundle: Obj, key: str) -> Option<str> needs { Java } fails { Thrown } {
+    text(bundle, "android/os/Bundle.getString(Ljava/lang/String;)Ljava/lang/String;", [.Text { s: key.clone() }])?
+}
+
+pub fn bundle_texts(bundle: Obj, key: str) -> Vec<str> needs { Java } fails { Thrown } {
+    let array = obj(bundle, "android/os/Bundle.getStringArray(Ljava/lang/String;)[Ljava/lang/String;", [.Text { s: key.clone() }])?
+    if array.is_null() { return [] }
+    texts(array)
+}
+
+pub fn keep_text(bundle: Obj, key: str, value: Option<str>) needs { Java } fails { Thrown } {
+    unit(bundle, "android/os/Bundle.putString(Ljava/lang/String;Ljava/lang/String;)V", [.Text { s: key.clone() }, .MaybeText { s: value.clone() }])?
+}
+
+pub fn keep_texts(bundle: Obj, key: str, values: Vec<str>) needs { Java } fails { Thrown } {
+    unit(bundle, "android/os/Bundle.putStringArray(Ljava/lang/String;[Ljava/lang/String;)V", [.Text { s: key.clone() }, .Obj { o: text_array(values)? }])?
+}
+
+/// The strings of a `String[]`.
+pub fn texts(array: Obj) -> Vec<str> needs { Java } {
+    let out: Vec<str> = []
+    for item in Java.items(array) { out.push(Java.text(item)) }
+    out
+}
+
+priv fn text_array(values: Vec<str>) -> Obj needs { Java } fails { Thrown } {
+    let items: Vec<Obj> = []
+    for value in values { items.push(Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: value.clone() }])?) }
+    Java.new_array("java/lang/String", items)?
+}
+
+priv fn intent_to(class: str, action: Option<str>) -> Obj needs { Java } fails { Thrown } {
+    let to = Java.class("top/supergeoff/relais/$class")?
+    let intent = Java.make("android/content/Intent(Landroid/content/Context;Ljava/lang/Class;)", [.Obj { o: Java.app() }, .Obj { o: to }])?
+    obj(intent, "android/content/Intent.setAction(Ljava/lang/String;)Landroid/content/Intent;", [.MaybeText { s: action.clone() }])?
+}
+
+// --- The activity, on the main thread ---
+
+pub fn ask_permissions(activity: Obj, code: i32, permissions: Vec<str>) needs { Java } fails { Thrown } {
+    unit(activity, "android/app/Activity.requestPermissions([Ljava/lang/String;I)V", [.Obj { o: text_array(permissions)? }, .Int { v: code }])?
+}
+
+/// Whether Android would explain `permission` before asking again. From any thread.
+pub fn explains(activity: Obj, permission: str) -> bool needs { Java } {
+    scoped() {
+        try { bool(activity, "android/app/Activity.shouldShowRequestPermissionRationale(Ljava/lang/String;)Z", [.Text { s: permission.clone() }])? } catch { e => died(e) }
+    }
+}
+
+/// Opens a page of Android or of another app. False when nothing answers.
+pub fn open_page(activity: Obj, action: str, data: Option<str>, package_extra: Option<str>) -> bool needs { Java } fails { Thrown } {
+    let intent = Java.make("android/content/Intent(Ljava/lang/String;)", [.Text { s: action.clone() }])?
+    if data is .Some(address) {
+        let uri = Java.static_call("android/net/Uri.parse(Ljava/lang/String;)Landroid/net/Uri;", [.Text { s: address.clone() }])?.as_obj()
+        let _ = obj(intent, "android/content/Intent.setData(Landroid/net/Uri;)Landroid/content/Intent;", [.Obj { o: uri }])?
+    }
+    if package_extra is .Some(name) {
+        let _ = obj(intent, PUT_TEXT, [.Text { s: "android.provider.extra.APP_PACKAGE" }, .Text { s: name.clone() }])?
+    }
+    match move try unit(activity, START_ACTIVITY, [.Obj { o: intent }]) {
+        .Ok(_) => true
+        .Err(e) => if e.class == "android.content.ActivityNotFoundException" { false } else { fail e }
+    }
+}
+
+pub fn keep_screen_on(activity: Obj, on: bool) needs { Java } fails { Thrown } {
+    let window = obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?
+    let verb = if on { "add" } else { "clear" }
+    // FLAG_KEEP_SCREEN_ON.
+    unit(window, "android/view/Window.${verb}Flags(I)V", [.Int { v: 128 }])?
+}
+
+pub fn package_name() -> str needs { Java } { scoped() { try { package()? } catch { e => died(e) } } }
+
+// --- The service ---
+
+/// False when Android refuses it, from the background.
+pub fn start_service(action: Option<str>) -> bool needs { Java } {
+    scoped() {
+        try {
+            let intent = intent_to("RelayService", action)?
+            match move try obj(Java.app(), "android/content/Context.startForegroundService(Landroid/content/Intent;)Landroid/content/ComponentName;", [.Obj { o: intent }]) {
+                .Ok(_) => true
+                .Err(e) => if refusal(e)? { false } else { fail e }
+            }
+        } catch { e => died(e) }
+    }
+}
+
+/// An `IllegalStateException` or a `SecurityException`, or one of their subclasses.
+priv fn refusal(e: Thrown) -> bool needs { Java } fails { Thrown } {
+    let own = Java.class(e.class.replace(".", "/"))?
+    let known: Vec<str> = ["java/lang/IllegalStateException", "java/lang/SecurityException"]
+    for name in known {
+        if bool(Java.class(name)?, "java/lang/Class.isAssignableFrom(Ljava/lang/Class;)Z", [.Obj { o: own }])? { return true }
+    }
+    false
+}
+
+pub fn make_channel(id: str, name: str, importance: i32) needs { Java } fails { Thrown } {
+    let channel = Java.make("android/app/NotificationChannel(Ljava/lang/String;Ljava/lang/CharSequence;I)", [.Text { s: id.clone() }, .Text { s: name.clone() }, .Int { v: importance }])?
+    unit(service("notification")?, "$MANAGER_KIND.createNotificationChannel(Landroid/app/NotificationChannel;)V", [.Obj { o: channel }])?
+}
+
+/// The button of the permanent notification: it opens the home page, or starts the service with `starts`.
+pub struct NoticeButton { pub label: str, pub starts: Option<str> }
+
+/// The permanent notification, silent and always there. Touching it opens the app with the action `home`.
+priv fn permanent(channel: str, title: str, button: Option<NoticeButton>, home: str) -> Obj needs { Java } fails { Thrown } {
+    let open = Java.static_call("$PENDING.getActivity(Landroid/content/Context;ILandroid/content/Intent;I)L$PENDING;",
+        [.Obj { o: Java.app() }, .Int { v: 0 }, .Obj { o: intent_to("MainActivity", .Some(home.clone()))? }, .Int { v: FLAG_IMMUTABLE }])?.as_obj()
+    let builder = Java.make("$NOTICE(Landroid/content/Context;Ljava/lang/String;)", [.Obj { o: Java.app() }, .Text { s: channel.clone() }])?
+    let _ = obj(builder, "$NOTICE.setSmallIcon(I)L$NOTICE;", [.Int { v: icon()? }])?
+    let _ = obj(builder, "$NOTICE.setContentTitle(Ljava/lang/CharSequence;)L$NOTICE;", [.Text { s: title.clone() }])?
+    let _ = obj(builder, "$NOTICE.setContentIntent(L$PENDING;)L$NOTICE;", [.Obj { o: open }])?
+    let _ = obj(builder, "$NOTICE.setOngoing(Z)L$NOTICE;", [.Bool { v: true }])?
+    let _ = obj(builder, "$NOTICE.setOnlyAlertOnce(Z)L$NOTICE;", [.Bool { v: true }])?
+    if button is .Some(b) {
+        let does = if b.starts is .Some(action) {
+            Java.static_call("$PENDING.getService(Landroid/content/Context;ILandroid/content/Intent;I)L$PENDING;",
+                [.Obj { o: Java.app() }, .Int { v: 0 }, .Obj { o: intent_to("RelayService", .Some(action.clone()))? }, .Int { v: FLAG_IMMUTABLE }])?.as_obj()
+        } else {
+            open
+        }
+        let picture = Java.static_call("android/graphics/drawable/Icon.createWithResource(Landroid/content/Context;I)Landroid/graphics/drawable/Icon;", [.Obj { o: Java.app() }, .Int { v: icon()? }])?.as_obj()
+        let maker = Java.make("$ACTION(Landroid/graphics/drawable/Icon;Ljava/lang/CharSequence;L$PENDING;)", [.Obj { o: picture }, .Text { s: b.label.clone() }, .Obj { o: does }])?
+        let made = obj(maker, "$ACTION.build()Landroid/app/Notification$$Action;", [])?
+        let _ = obj(builder, "$NOTICE.addAction(Landroid/app/Notification$$Action;)L$NOTICE;", [.Obj { o: made }])?
+    }
+    obj(builder, "$NOTICE.build()Landroid/app/Notification;", [])?
+}
+
+pub fn show_permanent(id: i32, channel: str, title: str, button: Option<NoticeButton>, home: str) needs { Java } {
+    scoped() {
+        try {
+            let built = permanent(channel, title, button, home)?
+            unit(service("notification")?, "$MANAGER_KIND.notify(ILandroid/app/Notification;)V", [.Int { v: id }, .Obj { o: built }])?
+        } catch { e => died(e) }
+    }
+}
+
+/// `startForeground`, for a connected device. False when Android refuses it.
+pub fn go_foreground(service: Obj, id: i32, channel: str, title: str, button: Option<NoticeButton>, home: str) -> bool needs { Java } fails { Thrown } {
+    let built = permanent(channel, title, button, home)?
+    match move try unit(service, "android/app/Service.startForeground(ILandroid/app/Notification;I)V", [.Int { v: id }, .Obj { o: built }, .Int { v: CONNECTED_DEVICE }]) {
+        .Ok(_) => true
+        .Err(e) => if refusal(e)? { false } else { fail e }
+    }
+}
+
+/// Stops the service unless a newer start than `start_id` came. The notification goes only if it stops.
+pub fn stop_service(service: Obj, start_id: i32) needs { Java } fails { Thrown } {
+    if !bool(service, "android/app/Service.stopSelfResult(I)Z", [.Int { v: start_id }])? { return }
+    // STOP_FOREGROUND_REMOVE.
+    unit(service, "android/app/Service.stopForeground(I)V", [.Int { v: 1 }])?
+}

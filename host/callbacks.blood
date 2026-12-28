@@ -1,0 +1,169 @@
+/// What the objects made by the app hear from Android: one function for each native method of the generated classes.
+/// They only put an event in the channel of the engine, except for what must stop a voice at once.
+namespace host
+
+@export("Java_top_supergeoff_relais_Receiver_onReceive")
+pub fn receiver_heard(env: u64, this: u64, _context: u64, intent: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.received(engine, droid.Obj.from_raw(this), droid.Obj.from_raw(intent))
+        }
+    } }
+}
+
+/// The alarm that checks the live link while the phone sleeps.
+@export("Java_top_supergeoff_relais_AlarmReceiver_onReceive")
+pub fn alarm_rang(env: u64, _this: u64, _context: u64, _intent: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            droid.stay_awake()
+            app.post(engine, .Alarm)
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Network_onAvailable")
+pub fn network_available(env: u64, _this: u64, _network: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Online)
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Gatt_onConnectionStateChange")
+pub fn gatt_connection(env: u64, this: u64, _gatt: u64, status: i32, state: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.gatt_connection(droid.Obj.from_raw(this), status, state) })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Gatt_onMtuChanged")
+pub fn gatt_mtu(env: u64, this: u64, _gatt: u64, mtu: i32, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.gatt_mtu(droid.Obj.from_raw(this), mtu, status) })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Gatt_onServicesDiscovered")
+pub fn gatt_services(env: u64, this: u64, _gatt: u64, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.gatt_services(droid.Obj.from_raw(this), status) })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Gatt_onDescriptorWrite")
+pub fn gatt_described(env: u64, this: u64, _gatt: u64, _descriptor: u64, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.gatt_written(droid.Obj.from_raw(this), status) })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Gatt_onCharacteristicWrite")
+pub fn gatt_written(env: u64, this: u64, _gatt: u64, _characteristic: u64, status: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.gatt_written(droid.Obj.from_raw(this), status) })
+        }
+    } }
+}
+
+/// Android 13 and later.
+@export("Java_top_supergeoff_relais_Gatt_onCharacteristicChanged__Landroid_bluetooth_BluetoothGatt_2Landroid_bluetooth_BluetoothGattCharacteristic_2_3B")
+pub fn gatt_changed(env: u64, this: u64, _gatt: u64, characteristic: u64, value: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.gatt_changed(droid.Obj.from_raw(this), droid.Obj.from_raw(characteristic), droid.Obj.from_raw(value)) })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Gatt_onCharacteristicChanged__Landroid_bluetooth_BluetoothGatt_2Landroid_bluetooth_BluetoothGattCharacteristic_2")
+pub fn gatt_changed_before_33(env: u64, this: u64, _gatt: u64, characteristic: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            if droid.ble.gatt_changed_before_33(droid.Obj.from_raw(this), droid.Obj.from_raw(characteristic)) is .Some(event) {
+                app.post(engine, .Ble { event })
+            }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Scan_onScanResult")
+pub fn scan_result(env: u64, this: u64, _kind: i32, result: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            if droid.ble.scan_result(droid.Obj.from_raw(this), droid.Obj.from_raw(result)) is .Some(event) { app.post(engine, .Ble { event }) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Scan_onScanFailed")
+pub fn scan_failed(env: u64, this: u64, code: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .Ble { event: droid.ble.scan_failed(droid.Obj.from_raw(this), code) })
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Devices_onAudioDevicesAdded")
+pub fn devices_added(env: u64, _this: u64, _devices: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            app.post(engine, .DevicesAdded)
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Devices_onAudioDevicesRemoved")
+pub fn devices_removed(env: u64, _this: u64, devices: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            // The array is only good during this call.
+            provide { droid.Audio.Live } { app.post(engine, .DevicesRemoved { ids: droid.Audio.sinks(droid.Obj.from_raw(devices)) }) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Focus_onAudioFocusChange")
+pub fn focus_changed(env: u64, this: u64, change: i32) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.Audio.Live } { app.focus_changed(engine, droid.Obj.from_raw(this), change) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_Routed_onRoutingChanged")
+pub fn routing_changed(env: u64, this: u64, _routing: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            provide { droid.Audio.Live } { app.routing_changed(engine, droid.Obj.from_raw(this)) }
+        }
+    } }
+}

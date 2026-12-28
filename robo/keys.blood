@@ -1,0 +1,68 @@
+/// Robolectric has no Android Keystore: these two Java classes stand for it. The key is made in memory and kept by
+/// the properties of the VM, and the ciphers are those of the machine.
+namespace robo
+
+priv fn kept(name: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let all = droid.Java.static_call("java/lang/System.getProperties()Ljava/util/Properties;", [])?.as_obj()
+    droid.obj(all, "java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+priv fn keep(name: str, o: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let all = droid.Java.static_call("java/lang/System.getProperties()Ljava/util/Properties;", [])?.as_obj()
+    let _ = droid.obj(all, "java/util/Map.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: name.clone() }, .Obj { o }])?
+}
+priv fn forget(name: str) needs { droid.Java } fails { droid.Thrown } {
+    let all = droid.Java.static_call("java/lang/System.getProperties()Ljava/util/Properties;", [])?.as_obj()
+    let _ = droid.obj(all, "java/util/Map.remove(Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+
+/// Puts the two classes behind the real provider `AndroidKeyStore`, with no key.
+priv fn install_keystore() needs { droid.Java } fails { droid.Thrown } {
+    let provider = droid.Java.make("android/security/keystore2/AndroidKeyStoreProvider()", [])?
+    for (service, class) in [("KeyStore.AndroidKeyStore", "KeyStoreDouble"), ("KeyGenerator.AES", "KeyMakerDouble")] {
+        let _ = droid.obj(provider, "java/security/Provider.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", [.Text { s: service.clone() }, .Text { s: "top.supergeoff.relais.$class" }])?
+    }
+    remove_keystore()?
+    let _ = droid.Java.static_call("java/security/Security.addProvider(Ljava/security/Provider;)I", [.Obj { o: provider }])?
+    forget("robo.key.session")?
+    forget("robo.spec")?
+}
+priv fn remove_keystore() needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.Java.static_call("java/security/Security.removeProvider(Ljava/lang/String;)V", [.Text { s: "AndroidKeyStore" }])?
+}
+
+@export("Java_top_supergeoff_relais_KeyStoreDouble_engineLoad")
+pub fn double_load(_env: u64, _this: u64, _from: u64) {}
+
+@export("Java_top_supergeoff_relais_KeyStoreDouble_engineGetKey")
+pub fn double_get_key(env: u64, _this: u64, alias: u64, _password: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { kept("robo.key.${droid.Java.text(droid.Obj.from_raw(alias))}")?.raw() } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_KeyMakerDouble_engineInit")
+pub fn double_init(env: u64, _this: u64, spec: u64, _random: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try { keep("robo.spec", droid.Obj.from_raw(spec))? } catch { e => droid.died(e) } }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_KeyMakerDouble_engineGenerateKey")
+pub fn double_generate(env: u64, _this: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let spec = kept("robo.spec")?
+            let alias = droid.text(spec, "android/security/keystore/KeyGenParameterSpec.getKeystoreAlias()Ljava/lang/String;", [])? ?? ""
+            let made = droid.Java.static_call("javax/crypto/KeyGenerator.getInstance(Ljava/lang/String;)Ljavax/crypto/KeyGenerator;", [.Text { s: "AES" }])?.as_obj()
+            droid.unit(made, "javax/crypto/KeyGenerator.init(I)V", [.Int { v: droid.int(spec, "android/security/keystore/KeyGenParameterSpec.getKeySize()I", [])? }])?
+            let key = droid.obj(made, "javax/crypto/KeyGenerator.generateKey()Ljavax/crypto/SecretKey;", [])?
+            keep("robo.key.$alias", key)?
+            key.raw()
+        } catch { e => droid.died(e) } }
+    } }
+}

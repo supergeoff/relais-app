@@ -1,0 +1,26 @@
+namespace droid
+
+test "A-033 the writes go together to the file relais, with apply" {
+    provide { Java.StoreFake, Prefs.Live } {
+        core.Prefs.write([.Text { key: "errorText", value: "no" }, .Long { key: "errorTime", value: 7 }, .Remove { key: "battery" }])
+        let log = StorePhone.log()
+    assert log[0] == "Context.getSharedPreferences relais,0"
+    assert log[1] == "SharedPreferences.edit "
+    assert log[2] == "SharedPreferences$$Editor.putString errorText,no"
+    assert log[3] == "SharedPreferences$$Editor.putLong errorTime,7"
+    assert log[4] == "SharedPreferences$$Editor.remove battery"
+    assert log[5] == "SharedPreferences$$Editor.apply "
+        assert log.len() == 6
+    }
+}
+
+test "A-033 an absent key and a value of another type read as absent" {
+    provide { Java.StoreFake, Prefs.Live } {
+        assert core.Prefs.int("battery").is_none()
+        assert core.Prefs.flag("linkOn").is_none()
+        StorePhone.reply("SharedPreferences.contains", .Bool { v: true })
+        assert core.Prefs.int("battery") == .Some(0)
+        StorePhone.throws("SharedPreferences.getInt", "java.lang.ClassCastException")
+        assert core.Prefs.int("battery").is_none()
+    }
+}

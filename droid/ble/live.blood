@@ -1,0 +1,359 @@
+/// The radio of Android: with `callbacks.blood`, the only part of the link that knows Java.
+namespace droid.ble
+
+/// The `id` of the `Receiver` of the Bluetooth broadcasts.
+pub const RECEIVER: i64 = 2
+
+priv const ADAPTER: str = "android/bluetooth/BluetoothAdapter"
+priv const DEVICE: str = "android/bluetooth/BluetoothDevice"
+priv const GATT: str = "android/bluetooth/BluetoothGatt"
+priv const CHARACTERISTIC: str = "android/bluetooth/BluetoothGattCharacteristic"
+priv const WAKE_LOCK: str = "android/os/PowerManager$$WakeLock"
+priv const CCCD: str = "00002902-0000-1000-8000-00805f9b34fb"
+
+priv const SCAN_MODE_LOW_LATENCY: i32 = 2
+priv const TRANSPORT_LE: i32 = 2
+priv const PHY_LE_1M_MASK: i32 = 1
+priv const PRIORITY_HIGH: i32 = 1
+priv const WRITE_DEFAULT: i32 = 2
+priv const WRITE_NO_RESPONSE: i32 = 1
+priv const ADDRESS_TYPE_RANDOM: i32 = 1
+priv const RECEIVER_EXPORTED: i32 = 2
+priv const PARTIAL_WAKE_LOCK: i32 = 1
+
+/// The Java objects kept between two calls. A connection and a search have their number, so that a late close or
+/// stop does nothing.
+priv struct Held {
+    receiver: droid.Obj = droid.NULL
+    handler: droid.Obj = droid.NULL
+    session_lock: droid.Obj = droid.NULL
+    retry_lock: droid.Obj = droid.NULL
+    gatt: droid.Obj = droid.NULL
+    connection: u64 = 0
+    scan: droid.Obj = droid.NULL
+    search: u64 = 0
+    numbers: u64 = 0
+}
+
+/// To provide once around the whole life of the engine: it keeps the objects of Java.
+pub layer Radio.Live: Radio needs { droid.Java } {
+    let state: std.sync.Mutex<Held> = std.sync.Mutex.new(Held {})
+
+    fn allowed() -> bool { granted("android.permission.BLUETOOTH_CONNECT") }
+    fn may_scan() -> bool { granted("android.permission.BLUETOOTH_SCAN") }
+    fn enabled() -> bool { droid.scoped() { try { adapter_on()?.is_null() == false } catch { e => droid.died(e) } } }
+
+    fn watch() {
+        let handler = state.with({ (mut h: Held) -> droid.Obj => h.handler })
+        let (receiver, made) = droid.scoped() { try { register(handler)? } catch { e => droid.died(e) } }
+        state.with({ (mut h: Held) -> () =>
+            h.receiver = receiver
+            h.handler = made
+        })
+    }
+
+    fn unwatch() {
+        let receiver = state.with({ (mut h: Held) -> droid.Obj => std.mem.replace(mut h.receiver, droid.NULL) })
+        if receiver.is_null() { return }
+        droid.scoped() { try { droid.unit(droid.Java.app(), "android/content/Context.unregisterReceiver(Landroid/content/BroadcastReceiver;)V", [.Obj { o: receiver }])? } catch { e => droid.died(e) } }
+        droid.Java.release(receiver)
+    }
+
+    fn start_scan() -> Option<u64> {
+        let number = state.with({ (mut h: Held) -> u64 =>
+            h.numbers += 1
+            h.numbers
+        })
+        let callback = droid.scoped() { try { search(number)? } catch { e => droid.died(e) } }
+        if callback.is_null() { return .None }
+        state.with({ (mut h: Held) -> () =>
+            h.scan = callback
+            h.search = number
+        })
+        .Some(number)
+    }
+
+    fn stop_scan(scan: u64) {
+        let callback = state.with({ (mut h: Held) -> droid.Obj =>
+            if h.search == scan { std.mem.replace(mut h.scan, droid.NULL) } else { droid.NULL }
+        })
+        if callback.is_null() { return }
+        droid.scoped() { try { end_search(callback)? } catch { e => droid.died(e) } }
+        droid.Java.release(callback)
+    }
+
+    fn drop_scan(scan: u64) {
+        let callback = state.with({ (mut h: Held) -> droid.Obj =>
+            if h.search == scan { std.mem.replace(mut h.scan, droid.NULL) } else { droid.NULL }
+        })
+        if !callback.is_null() { droid.Java.release(callback) }
+    }
+
+    fn connect(address: str, device: u64, auto: bool) -> Option<u64> {
+        let (number, handler) = state.with({ (mut h: Held) -> (u64, droid.Obj) =>
+            h.numbers += 1
+            (h.numbers, h.handler)
+        })
+        let gatt = droid.scoped() { try { open_gatt(address, device, auto, number, handler)? } catch { e => droid.died(e) } }
+        if gatt.is_null() { return .None }
+        state.with({ (mut h: Held) -> () =>
+            h.gatt = gatt
+            h.connection = number
+        })
+        .Some(number)
+    }
+
+    fn close(connection: u64) {
+        let gatt = state.with({ (mut h: Held) -> droid.Obj =>
+            if h.connection == connection { std.mem.replace(mut h.gatt, droid.NULL) } else { droid.NULL }
+        })
+        if gatt.is_null() { return }
+        droid.scoped() {
+            try {
+                droid.unit(gatt, "$GATT.disconnect()V", [])?
+                droid.unit(gatt, "$GATT.close()V", [])?
+            } catch { e => droid.died(e) }
+        }
+        droid.Java.release(gatt)
+    }
+
+    fn release_device(device: u64) {
+        if device != 0 { droid.Java.release(droid.Obj.from_raw(device)) }
+    }
+
+    // An exception reads as paired, so that [Radio.remove_bond] meets it too and says no.
+    fn bonded(address: str) -> bool {
+        droid.scoped() { try { bonded_device(address)?.is_null() == false } catch { droid.Thrown {} => true } }
+    }
+
+    fn bond_state(address: str, device: u64) -> i32 {
+        droid.scoped() { try { droid.int(device_at(address, device)?, "$DEVICE.getBondState()I", [])? } catch { e => droid.died(e) } }
+    }
+
+    fn create_bond(address: str, device: u64) -> bool {
+        droid.scoped() { try { droid.bool(device_at(address, device)?, "$DEVICE.createBond()Z", [])? } catch { e => droid.died(e) } }
+    }
+
+    // A hidden system method: the public one of Android 16 belongs to `CompanionDeviceManager`.
+    fn remove_bond(address: str) -> bool {
+        droid.scoped() {
+            try {
+                let device = bonded_device(address)?
+                if device.is_null() { true } else { droid.bool(device, "$DEVICE.removeBond()Z", [])? }
+            } catch { droid.Thrown {} => false }
+        }
+    }
+
+    fn request_mtu(connection: u64, mtu: i32) -> bool {
+        let gatt = current(state.with({ (mut h: Held) -> (u64, droid.Obj) => (h.connection, h.gatt) }), connection)
+        if gatt.is_null() { return false }
+        droid.scoped() { try { droid.bool(gatt, "$GATT.requestMtu(I)Z", [.Int { v: mtu }])? } catch { e => droid.died(e) } }
+    }
+
+    fn fast(connection: u64) {
+        let gatt = current(state.with({ (mut h: Held) -> (u64, droid.Obj) => (h.connection, h.gatt) }), connection)
+        if gatt.is_null() { return }
+        droid.scoped() { try { let _ = droid.bool(gatt, "$GATT.requestConnectionPriority(I)Z", [.Int { v: PRIORITY_HIGH }])? } catch { e => droid.died(e) } }
+    }
+
+    fn discover(connection: u64) -> bool {
+        let gatt = current(state.with({ (mut h: Held) -> (u64, droid.Obj) => (h.connection, h.gatt) }), connection)
+        if gatt.is_null() { return false }
+        droid.scoped() { try { droid.bool(gatt, "$GATT.discoverServices()Z", [])? } catch { e => droid.died(e) } }
+    }
+
+    fn has(connection: u64, uuid: str) -> bool {
+        let gatt = current(state.with({ (mut h: Held) -> (u64, droid.Obj) => (h.connection, h.gatt) }), connection)
+        if gatt.is_null() { return false }
+        droid.scoped() { try { characteristic(gatt, uuid)?.is_null() == false } catch { e => droid.died(e) } }
+    }
+
+    fn subscribe(connection: u64, uuid: str) -> bool {
+        let gatt = current(state.with({ (mut h: Held) -> (u64, droid.Obj) => (h.connection, h.gatt) }), connection)
+        if gatt.is_null() { return false }
+        droid.scoped() { try { enable(gatt, uuid)? } catch { e => droid.died(e) } }
+    }
+
+    fn write(connection: u64, uuid: str, bytes: Vec<u8>, response: bool) -> bool {
+        let gatt = current(state.with({ (mut h: Held) -> (u64, droid.Obj) => (h.connection, h.gatt) }), connection)
+        if gatt.is_null() { return false }
+        droid.scoped() { try { send_bytes(gatt, uuid, bytes, response)? } catch { e => droid.died(e) } }
+    }
+
+    fn hold(lock: Lock, ms: i64) {
+        let held = state.with({ (mut h: Held) -> droid.Obj => match lock { .Session => h.session_lock, .Retry => h.retry_lock } })
+        let made = if held.is_null() { droid.scoped() { try { wake_lock(lock)? } catch { e => droid.died(e) } } } else { held }
+        state.with({ (mut h: Held) -> () =>
+            match lock {
+                .Session => h.session_lock = made
+                .Retry => h.retry_lock = made
+            }
+        })
+        droid.scoped() { try { droid.unit(made, "$WAKE_LOCK.acquire(J)V", [.Long { v: ms }])? } catch { e => droid.died(e) } }
+    }
+
+    fn release(lock: Lock) {
+        let held = state.with({ (mut h: Held) -> droid.Obj => match lock { .Session => h.session_lock, .Retry => h.retry_lock } })
+        if held.is_null() { return }
+        droid.scoped() {
+            try {
+                if droid.bool(held, "$WAKE_LOCK.isHeld()Z", [])? { droid.unit(held, "$WAKE_LOCK.release()V", [])? }
+            } catch { e => droid.died(e) }
+        }
+    }
+
+    fn log(line: str) {
+        droid.scoped() { try { let _ = droid.Java.static_call("android/util/Log.d(Ljava/lang/String;Ljava/lang/String;)I", [.Text { s: "RELAIS" }, .Text { s: line.clone() }])? } catch { e => droid.died(e) } }
+    }
+}
+
+priv fn current(held: (u64, droid.Obj), connection: u64) -> droid.Obj {
+    if held.0 == connection { held.1 } else { droid.NULL }
+}
+
+priv fn sdk() -> i32 needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int()
+}
+
+priv fn granted(permission: str) -> bool needs { droid.Java } {
+    droid.scoped() { try { droid.int(droid.Java.app(), "android/content/Context.checkSelfPermission(Ljava/lang/String;)I", [.Text { s: permission.clone() }])? == 0 } catch { e => droid.died(e) } }
+}
+
+priv fn service(class: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(droid.Java.app(), "android/content/Context.getSystemService(Ljava/lang/Class;)Ljava/lang/Object;", [.Obj { o: droid.Java.class(class)? }])?
+}
+
+priv fn adapter() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(service("android/bluetooth/BluetoothManager")?, "android/bluetooth/BluetoothManager.getAdapter()L$ADAPTER;", [])?
+}
+
+/// The adapter, or null when there is none or it is off.
+priv fn adapter_on() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let a = adapter()?
+    if a.is_null() || !droid.bool(a, "$ADAPTER.isEnabled()Z", [])? { droid.NULL } else { a }
+}
+
+priv fn bonded_device(address: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let a = adapter()?
+    if a.is_null() { return droid.NULL }
+    let set = droid.obj(a, "$ADAPTER.getBondedDevices()Ljava/util/Set;", [])?
+    if set.is_null() { return droid.NULL }
+    for device in droid.Java.items(droid.obj(set, "java/util/Set.toArray()[Ljava/lang/Object;", [])?) {
+        if droid.text(device, "$DEVICE.getAddress()Ljava/lang/String;", [])? == .Some(address.clone()) { return device }
+    }
+    droid.NULL
+}
+
+/// The device found by a search, else the bonded one, which knows that its address is a random static one.
+priv fn device_at(address: str, found: u64) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    if found != 0 { return droid.Obj.from_raw(found) }
+    let bonded = bonded_device(address)?
+    if !bonded.is_null() { return bonded }
+    let a = adapter()?
+    if sdk()? >= 33 {
+        droid.obj(a, "$ADAPTER.getRemoteLeDevice(Ljava/lang/String;I)L$DEVICE;", [.Text { s: address.clone() }, .Int { v: ADDRESS_TYPE_RANDOM }])?
+    } else {
+        droid.obj(a, "$ADAPTER.getRemoteDevice(Ljava/lang/String;)L$DEVICE;", [.Text { s: address.clone() }])?
+    }
+}
+
+priv fn main_handler() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let looper = droid.Java.static_call("android/os/Looper.getMainLooper()Landroid/os/Looper;", [])?.as_obj()
+    droid.Java.keep(droid.Java.make("android/os/Handler(Landroid/os/Looper;)", [.Obj { o: looper }])?)
+}
+
+/// The receiver, and the handler of the callbacks, which is made once.
+priv fn register(handler: droid.Obj) -> (droid.Obj, droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let on = if handler.is_null() { main_handler()? } else { handler }
+    let receiver = droid.Java.make("top/supergeoff/relais/Receiver(J)", [.Long { v: RECEIVER }])?
+    let filter = droid.Java.make("android/content/IntentFilter(Ljava/lang/String;)", [.Text { s: STATE_CHANGED }])?
+    droid.unit(filter, "android/content/IntentFilter.addAction(Ljava/lang/String;)V", [.Text { s: BOND_STATE_CHANGED }])?
+    droid.unit(filter, "android/content/IntentFilter.addAction(Ljava/lang/String;)V", [.Text { s: KEY_MISSING }])?
+    let args: Vec<droid.Arg> = [.Obj { o: receiver }, .Obj { o: filter }, .MaybeText { s: .None }, .Obj { o: on }]
+    let base = "android/content/Context.registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;Ljava/lang/String;Landroid/os/Handler;"
+    // The Bluetooth stack is another process: its protected broadcasts need an exported receiver.
+    if sdk()? >= 33 {
+        args.push(.Int { v: RECEIVER_EXPORTED })
+        let _ = droid.obj(droid.Java.app(), "${base}I)Landroid/content/Intent;", args)?
+    } else {
+        let _ = droid.obj(droid.Java.app(), "$base)Landroid/content/Intent;", args)?
+    }
+    (droid.Java.keep(receiver), on)
+}
+
+/// The callback of a search just started, or null without a scanner.
+priv fn search(number: u64) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let a = adapter_on()?
+    if a.is_null() { return droid.NULL }
+    let scanner = droid.obj(a, "$ADAPTER.getBluetoothLeScanner()Landroid/bluetooth/le/BluetoothLeScanner;", [])?
+    if scanner.is_null() { return droid.NULL }
+    let callback = droid.Java.make("top/supergeoff/relais/Scan(J)", [.Long { v: number.to_i64() }])?
+    let builder = droid.Java.make("android/bluetooth/le/ScanSettings$$Builder()", [])?
+    let _ = droid.obj(builder, "android/bluetooth/le/ScanSettings$$Builder.setScanMode(I)Landroid/bluetooth/le/ScanSettings$$Builder;", [.Int { v: SCAN_MODE_LOW_LATENCY }])?
+    let settings = droid.obj(builder, "android/bluetooth/le/ScanSettings$$Builder.build()Landroid/bluetooth/le/ScanSettings;", [])?
+    droid.unit(scanner, "android/bluetooth/le/BluetoothLeScanner.startScan(Ljava/util/List;Landroid/bluetooth/le/ScanSettings;Landroid/bluetooth/le/ScanCallback;)V", [.Obj { o: droid.NULL }, .Obj { o: settings }, .Obj { o: callback }])?
+    droid.Java.keep(callback)
+}
+
+priv fn end_search(callback: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let a = adapter()?
+    if a.is_null() { return }
+    let scanner = droid.obj(a, "$ADAPTER.getBluetoothLeScanner()Landroid/bluetooth/le/BluetoothLeScanner;", [])?
+    if scanner.is_null() { return }
+    droid.unit(scanner, "android/bluetooth/le/BluetoothLeScanner.stopScan(Landroid/bluetooth/le/ScanCallback;)V", [.Obj { o: callback }])?
+}
+
+priv fn open_gatt(address: str, device: u64, auto: bool, number: u64, handler: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let callback = droid.Java.make("top/supergeoff/relais/Gatt(J)", [.Long { v: number.to_i64() }])?
+    let gatt = droid.obj(device_at(address, device)?,
+        "$DEVICE.connectGatt(Landroid/content/Context;ZLandroid/bluetooth/BluetoothGattCallback;IILandroid/os/Handler;)L$GATT;",
+        [.Obj { o: droid.Java.app() }, .Bool { v: auto }, .Obj { o: callback }, .Int { v: TRANSPORT_LE }, .Int { v: PHY_LE_1M_MASK }, .Obj { o: handler }])?
+    if gatt.is_null() { droid.NULL } else { droid.Java.keep(gatt) }
+}
+
+priv fn uuid_of(text: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("java/util/UUID.fromString(Ljava/lang/String;)Ljava/util/UUID;", [.Text { s: text.clone() }])?.as_obj()
+}
+
+/// The characteristic of the service of the badge, or null.
+priv fn characteristic(gatt: droid.Obj, uuid: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let found = droid.obj(gatt, "$GATT.getService(Ljava/util/UUID;)Landroid/bluetooth/BluetoothGattService;", [.Obj { o: uuid_of(link.SERVICE)? }])?
+    if found.is_null() { return droid.NULL }
+    droid.obj(found, "android/bluetooth/BluetoothGattService.getCharacteristic(Ljava/util/UUID;)L$CHARACTERISTIC;", [.Obj { o: uuid_of(uuid)? }])?
+}
+
+priv fn enable(gatt: droid.Obj, uuid: str) -> bool needs { droid.Java } fails { droid.Thrown } {
+    let c = characteristic(gatt, uuid)?
+    if c.is_null() { return false }
+    let descriptor = "android/bluetooth/BluetoothGattDescriptor"
+    let cccd = droid.obj(c, "$CHARACTERISTIC.getDescriptor(Ljava/util/UUID;)L$descriptor;", [.Obj { o: uuid_of(CCCD)? }])?
+    if cccd.is_null() { return false }
+    if !droid.bool(gatt, "$GATT.setCharacteristicNotification(L$CHARACTERISTIC;Z)Z", [.Obj { o: c }, .Bool { v: true }])? { return false }
+    let value = droid.Java.static_field("$descriptor.ENABLE_NOTIFICATION_VALUE:[B")?.as_obj()
+    if sdk()? >= 33 {
+        droid.int(gatt, "$GATT.writeDescriptor(L$descriptor;[B)I", [.Obj { o: cccd }, .Obj { o: value }])? == 0
+    } else {
+        let _ = droid.bool(cccd, "$descriptor.setValue([B)Z", [.Obj { o: value }])?
+        droid.bool(gatt, "$GATT.writeDescriptor(L$descriptor;)Z", [.Obj { o: cccd }])?
+    }
+}
+
+priv fn send_bytes(gatt: droid.Obj, uuid: str, bytes: Vec<u8>, response: bool) -> bool needs { droid.Java } fails { droid.Thrown } {
+    let c = characteristic(gatt, uuid)?
+    if c.is_null() { return false }
+    let kind = if response { WRITE_DEFAULT } else { WRITE_NO_RESPONSE }
+    if sdk()? >= 33 {
+        droid.int(gatt, "$GATT.writeCharacteristic(L$CHARACTERISTIC;[BI)I", [.Obj { o: c }, .Bytes { b: bytes.clone() }, .Int { v: kind }])? == 0
+    } else {
+        droid.unit(c, "$CHARACTERISTIC.setWriteType(I)V", [.Int { v: kind }])?
+        let _ = droid.bool(c, "$CHARACTERISTIC.setValue([B)Z", [.Bytes { b: bytes.clone() }])?
+        droid.bool(gatt, "$GATT.writeCharacteristic(L$CHARACTERISTIC;)Z", [.Obj { o: c }])?
+    }
+}
+
+priv fn wake_lock(lock: Lock) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let name = match lock { .Session => "relais:session", .Retry => "relais:retry" }
+    let made = droid.obj(service("android/os/PowerManager")?, "android/os/PowerManager.newWakeLock(ILjava/lang/String;)L$WAKE_LOCK;", [.Int { v: PARTIAL_WAKE_LOCK }, .Text { s: name }])?
+    droid.unit(made, "$WAKE_LOCK.setReferenceCounted(Z)V", [.Bool { v: false }])?
+    droid.Java.keep(made)
+}

@@ -1,0 +1,1336 @@
+/// What the badge sees: its turns, the current conversation, the delays and the failures. This is the root of
+/// the relay: it owns the conversation, the call, the sound and the alerts. One thread gives it the events in
+/// their order; it answers with effects, to be done in their order.
+namespace phone
+
+/// What happened to a take of the badge, for the sound that the host may make of it.
+@derive(Copy, Eq, Show)
+pub enum Cue { Open, Sent, Cancelled, Alert }
+
+/// What the phone asks its host while it runs. No operation waits.
+pub shareable service Host {
+    /// How long an unused call stays open.
+    fn idle_after_ms() -> i64;
+    /// When the access of the open call expires.
+    fn access_ends_ms() -> Option<i64>;
+}
+
+/// Requests made by a task.
+pub enum Job {
+    Talk { job: call.talk.Job }
+    Alerts { job: alerts.Job }
+    /// Reads the lists again for the badge.
+    Refresh { chat_id: Option<str> }
+}
+
+pub enum Done {
+    Talk { done: call.talk.Done }
+    Alerts { done: alerts.Done }
+    Refresh { chats: Option<Vec<webui.ChatSummary>>, chat: Option<std.json.Value> }
+}
+
+pub enum Event {
+    /// The badge is there. The host numbers its links: what comes through an older one is ignored. A trial
+    /// link gives no cue. The same session within 10 s goes on, any other one is a restarted badge.
+    Connected { link: u64, session: str, trial: bool }
+    /// The link is gone. The call lives 10 s more.
+    Lost { link: u64 }
+    Received { link: u64, message: link.ToPhone }
+    /// The voice of the microphone, PCM 16 bit mono at 16 kHz.
+    Audio { link: u64, turn: u32, pcm16k: Vec<u8> }
+    /// The host changed the discreet mode.
+    Output { discreet: bool }
+    Signal { signal: webui.live.Signal }
+    SpeakerIdle
+    Call { event: call.Event }
+    Job { id: u64, done: Done }
+    Timer { id: u64 }
+    /// The end of the relay: `Effect.Closed` comes within 6 s.
+    Close
+}
+
+pub enum Effect {
+    Badge { message: link.FromPhone }
+    Cue { cue: Cue }
+    Notify { chat_id: str, told: Option<alerts.Told> }
+    Approval { chat_id: str }
+    /// Each event of the call, for the logs.
+    Heard { event: call.CallEvent }
+    Open { link: u64, chat_id: Option<str> }
+    Send { link: u64, command: call.Command }
+    Hangup { link: u64 }
+    Job { id: u64, job: Job }
+    Forget { id: u64 }
+    After { ms: i64, id: u64 }
+    Closed
+}
+
+/// The services of [Phone.step].
+pub bundle Around = { call.Speaker, net.Ids, net.Time, alerts.Seen, alerts.Audible, Host }
+
+/// How long the alert of a lost call may take to follow the take that it ended.
+priv const CAUSE_DELAY_MS: i64 = 200
+priv const TICK_MS: i64 = 500
+priv const LOST_GRACE_MS: i64 = 10000
+priv const CONVERSATION_KEPT_MS: i64 = 600000
+priv const PAIRING_MS: i64 = 5000
+priv const RENEWAL_MARGIN_MS: i64 = 180000
+/// How long a question that the badge left may still go on in its conversation.
+priv const SWITCH_WAIT_MS: i64 = 30000
+/// A turn that hears nothing for this long, outside an approval and a delegated work, has failed.
+priv const NO_NEWS_MS: i64 = 180000
+/// How long after its answer an exchange still counts: the end of the answer is only looked at later.
+priv const JUST_ANSWERED_MS: i64 = 15000
+/// Five minutes of PCM 16 bit mono at 24 kHz.
+priv const HELD_LIMIT: u64 = 5 * 60 * 48000
+/// The first and last seconds of the dates of the original, years -999999999 to 999999999.
+priv const FIRST_DATE_S: i64 = -31557014135596800
+priv const LAST_DATE_S: i64 = 31556889832780799
+priv const ZONE_LIMIT_S: i64 = 9000000000
+/// The numbers of the jobs and delays: below `OWN` those of the call, then of the phone, then of the alerts.
+/// The conversation numbers its own delays above those.
+priv const OWN: u64 = 1u64 << 60
+priv const ALERTS: u64 = 1u64 << 61
+priv const TALK: u64 = 1u64 << 62
+
+/// The question that a dictated take answers.
+priv struct Dictation { id: str, question: i64 }
+
+priv struct Turn {
+    /// The number given to [call.talk.Talk], unlike `number` never used twice.
+    uid: u64
+    number: u32
+    choice: u64
+    news_at: i64
+    dictation: Option<Dictation>
+    /// The chat of the exchange, once there is one.
+    chat: Option<str>
+    /// Its report is being collected: the voice may not have said everything.
+    followed: bool = false
+    /// Its answer was given to the badge.
+    answered: bool = false
+    muted: bool = false
+    /// Discarded, or of a badge that restarted: nothing of it is said any more.
+    dropped: bool = false
+    done: bool = false
+    approval: bool = false
+    /// The chat model has the request.
+    delegated: bool = false
+    /// The voice of a take that waits for the conversation it goes to.
+    held: Option<Vec<u8>> = .None
+    sent: bool = false
+    /// Why the call of this take was lost.
+    lost: Option<link.Failure> = .None
+    /// The result of its take is still awaited.
+    transcribing: bool = false
+}
+
+/// A conversation that the badge chose and that the conversation is not in yet.
+priv struct Switch { choice: u64, id: Option<str>, deadline: i64 }
+
+/// What waits for its turn: an action is over before the next one starts.
+priv enum Msg {
+    Connected { link: u64, session: str, trial: bool }
+    Lost { link: u64 }
+    Received { link: u64, message: link.ToPhone }
+    Audio { link: u64, turn: u32, pcm16k: Vec<u8> }
+    /// The discreet mode has been switched; `silenced` when this stopped the voice.
+    Report { silenced: bool }
+    HeardAll
+    Replay { number: u32 }
+    Tick
+    Tell { message: link.FromPhone }
+    Alerted
+    Taken { turn: u64, take: call.Take }
+    Turn { turn: u64, event: call.talk.TurnEvent }
+    Reported { turn: u64 }
+    Opened
+    Closed { number: i64, cause: Option<call.Cause> }
+    SyncPhone
+    Dictated { session: Option<str>, id: str, outcome: link.Outcome }
+    Refreshed { read: u64, chats: Option<Vec<webui.ChatSummary>>, chat: Option<std.json.Value> }
+}
+
+/// The dictation that the alerts have not answered yet, and the badge that asked.
+priv struct Awaited { ticket: u64, session: Option<str>, id: str }
+
+pub struct Phone {
+    priv talk: call.talk.Talk
+    priv alerts: alerts.Alerts
+    priv name: str
+    priv inbox: std.VecDeque<Msg>
+    priv link: Option<u64> = .None
+    priv trial: bool = false
+    /// The last `send` of each link, maybe not handled yet.
+    priv sends: std.Map<u64, u32>
+    priv session: Option<str> = .None
+    priv linked: bool = false
+    /// When the link was lost, while it is.
+    priv lost_at: Option<i64> = .None
+    priv expired: bool = false
+    /// The turns still referred to, and those of them that are sent and under way.
+    priv store: Vec<Turn> = []
+    priv turns: Vec<u64> = []
+    /// The take whose microphone is open.
+    priv mic: Option<u64> = .None
+    priv last_uid: u64 = 0
+    priv last_start: u32 = 0
+    priv last_sent: u32 = 0
+    /// The last `send` that had no `start`.
+    priv refused: u32 = 0
+    /// Counts the choices of a conversation, and the one the conversation is in.
+    priv choice: u64 = 0
+    priv applied: u64 = 0
+    priv switches: std.VecDeque<Switch>
+    priv current_id: Option<str> = .None
+    priv title: str
+    priv list: Vec<link.Conversation> = []
+    priv list_day: Option<i64> = .None
+    priv shown: Vec<link.Message> = []
+    priv reads: u64 = 0
+    priv read_id: Option<str> = .None
+    priv used_at: Option<i64> = .None
+    priv call_open: bool = false
+    /// The server said it was ready.
+    priv opened: bool = false
+    priv renewed: bool = false
+    /// The calls closed when the last take started, and those closed until now.
+    priv started_after: i64 = 0
+    priv closings: i64 = 0
+    priv close_failure: Option<link.Failure> = .None
+    priv active_at: i64 = 0
+    /// The turn whose voice is being said, and what the badge was last told.
+    priv voice: Option<u32> = .None
+    priv told: Option<u32> = .None
+    /// The samples played at the end of the replay under way.
+    priv replay_end: Option<i64> = .None
+    priv answered: Option<u32> = .None
+    priv told_replay: bool = false
+    priv pairing_until: Option<i64> = .None
+    priv code: Option<u32> = .None
+    /// The chats of the exchanges under way, as the alerts see them.
+    priv exchanges: Vec<str> = []
+    /// Until when each chat just answered still counts.
+    priv just_answered: std.OrderedMap<str, i64>
+    /// The closings when a dictated take was sent: the call that heard it must not be kept.
+    priv dictated: Option<i64> = .None
+    priv awaited: Vec<Awaited> = []
+    /// How many wait, as last told to the badge.
+    priv waiting: i64 = 0
+    /// An alert to be heard once the exchange is over.
+    priv alert_held: bool = false
+    /// The takes of the call whose result is awaited: the ticket and the turn.
+    priv tickets: std.Map<u64, u64>
+    priv tick_timer: u64 = 0
+    /// The results held back until the cause of their lost call is known: the delay and the turn.
+    priv late: std.Map<u64, u64>
+    priv last_id: u64 = 0
+}
+
+/// `run` is that of [alerts.Alerts.new].
+pub fn Phone.new(name: str, run: str, now: net.Now, mut out: Vec<Effect>) -> Phone needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    let p = Phone {
+        talk: call.talk.Talk.new(.None, mut effects),
+        alerts: alerts.Alerts.new(run),
+        name: name.clone(),
+        inbox: std.VecDeque.new(),
+        sends: std.Map.new(),
+        switches: std.VecDeque.new(),
+        title: NEW_CONVERSATION.clone(),
+        just_answered: std.OrderedMap.new(),
+        tickets: std.Map.new(),
+        late: std.Map.new(),
+    }
+    p.absorb(move effects, mut out)
+    p.next_tick(mut out)
+    p
+}
+
+/// Says that this `send` has arrived, maybe before it is handled: its `start` then gives no cue.
+pub fn Phone.sending(mut p: Phone, link: u64, turn: u32) { p.sends.insert(link, turn) }
+
+pub fn Phone.step(mut p: Phone, move event: Event, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    match move event {
+        .Connected { link, session, trial } => p.inbox.push_back(.Connected { link, session, trial })
+        .Lost { link } => p.inbox.push_back(.Lost { link })
+        .Received { link, message } => {
+            if message is .Send { turn } { p.sending(link, turn) }
+            p.inbox.push_back(.Received { link, message: move message })
+        }
+        .Audio { link, turn, pcm16k } => p.inbox.push_back(.Audio { link, turn, pcm16k })
+        .Output { discreet } => {
+            // The voice stops at once, the badge is told in turn.
+            let silenced = p.talk.sound.set_discreet(discreet)
+            p.inbox.push_back(.Report { silenced })
+            if silenced { p.converse(.SpeakerIdle, now, mut out) }
+        }
+        .Signal { signal } => {
+            let effects: Vec<alerts.Effect> = []
+            p.alerts.step(.Signal { signal: move signal }, p.talking(), now, mut effects)
+            p.relay(move effects, mut out)
+        }
+        .SpeakerIdle => p.inbox.push_back(.HeardAll)
+        .Call { event: heard } => p.converse(.Call { event: move heard }, now, mut out)
+        .Job { id, done } => p.finished(id, move done, now, mut out)
+        .Timer { id } => p.elapsed(id, now, mut out)
+        .Close => {
+            let effects: Vec<call.talk.Effect> = []
+            p.talk.close(now, mut effects)
+            p.absorb(move effects, mut out)
+        }
+    }
+    loop {
+        let next: Option<Msg> = p.inbox.pop_front()
+        let .Some(message) = move next else { break }
+        p.handle(move message, now, mut out)
+        p.advance(now, mut out)
+        p.update_exchanges()
+    }
+}
+
+/// How many delays of the alerts are running.
+pub fn Phone.delays(p: Phone) -> i64 { p.alerts.delays() }
+
+/// Runs in a task.
+pub fn run(job: Job) -> Done needs { webui.Web, call.talk.ModelChoice } {
+    match job {
+        .Talk { job: work } => .Talk { done: call.talk.run(work) }
+        .Alerts { job: work } => .Alerts { done: alerts.run(work) }
+        .Refresh { chat_id } => {
+            let chats: Option<Vec<webui.ChatSummary>> = (try webui.recent(LISTED)).ok()
+            if chats is .Some(found) {
+                let newest = found.clone()
+                newest.sort_by { x, y => y.updated_at.cmp(x.updated_at) }
+                newest.truncate(LISTED.to_u64())
+                chats = .Some(move newest)
+            }
+            let chat: Option<std.json.Value> = .None
+            if chat_id is .Some(id) { chat = (try webui.chat(id)).ok() }
+            .Refresh { chats, chat }
+        }
+    }
+}
+
+fn Phone.number(mut p: Phone) -> u64 {
+    p.last_id += 1
+    p.last_id
+}
+
+fn Phone.next_tick(mut p: Phone, mut out: Vec<Effect>) {
+    p.tick_timer = OWN + p.number()
+    out.push(.After { ms: TICK_MS, id: p.tick_timer })
+}
+
+fn Phone.elapsed(mut p: Phone, id: u64, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    if id >= TALK || id < OWN {
+        p.converse(.Timer { id }, now, mut out)
+    } else if id >= ALERTS {
+        let effects: Vec<alerts.Effect> = []
+        p.alerts.step(.Timer { id: id - ALERTS }, p.talking(), now, mut effects)
+        p.relay(move effects, mut out)
+    } else if id == p.tick_timer {
+        p.next_tick(mut out)
+        p.inbox.push_back(.Tick)
+    } else if p.late.remove(id) is .Some(turn) {
+        p.inbox.push_back(.Taken { turn, take: .Unavailable })
+    }
+}
+
+fn Phone.finished(mut p: Phone, id: u64, move done: Done, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    match move done {
+        .Talk { done: result } => p.converse(.Job { id, done: move result }, now, mut out)
+        .Alerts { done: result } => {
+            let effects: Vec<alerts.Effect> = []
+            p.alerts.step(.Job { id: id - ALERTS, done: move result }, p.talking(), now, mut effects)
+            p.relay(move effects, mut out)
+        }
+        .Refresh { chats, chat } => p.inbox.push_back(.Refreshed { read: id - OWN, chats, chat })
+    }
+}
+
+fn Phone.converse(mut p: Phone, move event: call.talk.Event, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.step(move event, now, mut effects)
+    p.absorb(move effects, mut out)
+}
+
+/// The effects of the conversation: those for the phone wait for their turn.
+fn Phone.absorb(mut p: Phone, move effects: Vec<call.talk.Effect>, mut out: Vec<Effect>) {
+    effects.reverse()
+    while (try effects.pop()).ok() is .Some(effect) {
+        match move effect {
+            .Open { link, chat_id } => out.push(.Open { link, chat_id })
+            .Send { link, command } => out.push(.Send { link, command })
+            .Close { link } => out.push(.Hangup { link })
+            .Job { id, job } => out.push(.Job { id, job: .Talk { job } })
+            .Forget { id } => out.push(.Forget { id })
+            .After { ms, id } => out.push(.After { ms, id })
+            .Approval { chat_id } => out.push(.Approval { chat_id })
+            .Closed => out.push(.Closed)
+            .Turn { turn, event } => p.inbox.push_back(.Turn { turn, event })
+            .TurnOver { turn } => p.inbox.push_back(.Reported { turn })
+            .Taken { ticket, take } => {
+                // A take that was ended only to be ignored has no turn.
+                let .Some(turn) = p.tickets.remove(ticket) else { continue }
+                if take is .Unavailable {
+                    let id = OWN + p.number()
+                    p.late.insert(id, turn)
+                    out.push(.After { ms: CAUSE_DELAY_MS, id })
+                } else {
+                    p.inbox.push_back(.Taken { turn, take: move take })
+                }
+            }
+            .Heard { event } => {
+                match event {
+                    .Opened { .. } => p.inbox.push_back(.Opened)
+                    .FunctionRequested { .. } | .Audio { .. } => p.inbox.push_back(.SyncPhone)
+                    .Closed { cause } => {
+                        p.closings += 1
+                        p.inbox.push_back(.Closed { number: p.closings, cause })
+                    }
+                    _ => {}
+                }
+                out.push(.Heard { event: move event })
+            }
+        }
+    }
+}
+
+fn Phone.relay(mut p: Phone, move effects: Vec<alerts.Effect>, mut out: Vec<Effect>) {
+    effects.reverse()
+    while (try effects.pop()).ok() is .Some(effect) {
+        match move effect {
+            .Badge { message } => p.inbox.push_back(.Tell { message })
+            .Notify { chat_id, told } => out.push(.Notify { chat_id, told })
+            .Alerted => p.inbox.push_back(.Alerted)
+            .Dictated { ticket, outcome } => {
+                for i in 0..p.awaited.len() {
+                    if p.awaited[i].ticket != ticket { continue }
+                    if outcome is .Some(told) {
+                        p.inbox.push_back(.Dictated { session: p.awaited[i].session.clone(), id: p.awaited[i].id.clone(), outcome: told })
+                    }
+                    p.awaited.retain({ a => a.ticket != ticket })
+                    break
+                }
+            }
+            .Job { id, job } => out.push(.Job { id: ALERTS + id, job: .Alerts { job } })
+            .After { ms, id } => out.push(.After { ms, id: ALERTS + id })
+        }
+    }
+}
+
+fn Phone.talking(p: Phone) -> alerts.Talking {
+    alerts.Talking { exchanges: p.exchanges.clone(), answered: p.just_answered.clone() }
+}
+
+fn Phone.listening(mut p: Phone, on: bool, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<alerts.Effect> = []
+    p.alerts.linked(on, now, mut effects)
+    p.relay(move effects, mut out)
+}
+
+fn Phone.receive_alert(mut p: Phone, message: link.ToPhone, now: net.Now, mut out: Vec<Effect>) {
+    let effects: Vec<alerts.Effect> = []
+    p.alerts.receive(message, now, mut effects)
+    p.relay(move effects, mut out)
+}
+
+fn Phone.update_exchanges(mut p: Phone) {
+    let chats: Vec<str> = []
+    if p.linked {
+        for turn in p.store {
+            if !p.turns.contains(turn.uid) && p.mic != .Some(turn.uid) { continue }
+            let under_way = !turn.done || (turn.answered && turn.followed)
+            if turn.choice == p.choice && !turn.dropped && turn.dictation is .None && under_way {
+                if turn.chat is .Some(id) { chats.push(id.clone()) }
+            }
+        }
+    }
+    p.exchanges = move chats
+}
+
+fn Phone.handle(mut p: Phone, move message: Msg, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    match move message {
+        .Connected { link, session, trial } => p.connected(link, session, trial, now, mut out)
+        .Lost { link } => {
+            if p.link == .Some(link) && p.linked {
+                p.linked = false
+                p.lost_at = .Some(now.ticks_ms)
+                p.alert_held = false
+                p.listening(false, now, mut out)
+            }
+        }
+        .Received { link, message: received } => {
+            if p.link == .Some(link) { p.received(move received, now, mut out) }
+        }
+        .Audio { link, turn, pcm16k } => {
+            let .Some(uid) = p.mic else { return }
+            let i = p.at(uid)
+            if p.link != .Some(link) || p.store[i].number != turn { return }
+            let held: Option<Vec<u8>> = std.mem.replace(mut p.store[i].held, .None)
+            if move held is .Some(voice) {
+                if voice.len() < HELD_LIMIT { voice.push_bytes(pcm16k.view_of()) }
+                p.store[i].held = .Some(move voice)
+            } else {
+                p.audio(pcm16k.view_of(), now, mut out)
+            }
+        }
+        .Report { silenced } => p.report(silenced, now, mut out)
+        .HeardAll => p.heard_all(now, mut out)
+        .Replay { number } => p.replay(number, now, mut out)
+        .Tick => p.tick(now, mut out)
+        .Tell { message: told } => {
+            if told is .Waiting { count, .. } { p.waiting = count }
+            p.send(move told, mut out)
+        }
+        .Alerted => {
+            if p.linked { p.alert_held = true }
+            p.sound_alert(mut out)
+        }
+        .Taken { turn, take } => p.taken(turn, move take, now, mut out)
+        .Turn { turn, event } => p.happened(turn, move event, now, mut out)
+        .Reported { turn } => p.reported(turn, now, mut out)
+        .Opened => {
+            p.opened = true
+            p.renewed = false
+        }
+        .Closed { number, cause } => p.closed(number, move cause, mut out)
+        .SyncPhone => p.sync_phone(mut out)
+        .Dictated { session, id, outcome } => {
+            if p.session == session { p.send(.AlertResult { id, outcome }, mut out) }
+        }
+        .Refreshed { read, chats, chat } => p.refreshed(read, move chats, move chat, now, mut out)
+    }
+}
+
+fn Phone.connected(mut p: Phone, link: u64, move session: str, trial: bool, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.link = .Some(link)
+    p.trial = trial
+    let older: Vec<u64> = []
+    for other in p.sends.keys_view() {
+        if other < link { older.push(other) }
+    }
+    for other in older { let _ = p.sends.remove(other) }
+    let resumed = p.session == .Some(session.clone()) && (p.linked || !long_since(p.lost_at, LOST_GRACE_MS, now))
+    if !resumed && p.session is .Some(_) { p.restart(now, mut out) }
+    p.session = .Some(move session)
+    p.linked = true
+    p.lost_at = .None
+    p.expired = false
+    if p.used_at is .None { p.used_at = .Some(now.ticks_ms) }
+    p.leave_if_old(now, mut out)
+    p.send(.Link { on: true }, mut out)
+    p.send_data(mut out)
+    p.send(.Messages { items: p.shown.clone() }, mut out)
+    // The real state of the voice, whatever the badge believes.
+    if p.told is .Some(turn) && p.told != p.voice { p.send(.Speaking { turn, on: false }, mut out) }
+    p.told = .None
+    p.sync_voice(mut out)
+    p.send(.PairingCode { code: p.code }, mut out)
+    p.refresh(now, mut out)
+    p.listening(!trial, now, mut out)
+}
+
+/// A message of the badge, from the link under way.
+fn Phone.received(mut p: Phone, move message: link.ToPhone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    match move message {
+        .Start { turn } => p.start(turn, .None, now, mut out)
+        .Send { turn } => p.end_take(turn, now, mut out)
+        .Discard { turn } => p.discard(turn, now, mut out)
+        .Mute { turn } => p.mute(turn, now, mut out)
+        .Replay => if p.answered is .Some(number) { p.inbox.push_back(.Replay { number }) }
+        .Select { id } => {
+            p.receive_alert(.Select { id: id.clone() }, now, mut out)
+            p.select(.Some(move id), now, mut out)
+        }
+        .NewConversation => p.select(.None, now, mut out)
+        .AskMessages => p.send(.Messages { items: p.shown.clone() }, mut out)
+        .ForgetPhone => p.forget(now, mut out)
+        // Not `Event.Output`: its report must not fall behind the messages that follow.
+        .Output { ear, speaker } => {
+            let silenced = p.talk.sound.set_discreet(!ear && !speaker)
+            p.report(silenced, now, mut out)
+            if silenced { p.converse(.SpeakerIdle, now, mut out) }
+        }
+        // The local server answers `hello`, the Bluetooth layer keeps `battery`.
+        .Hello { .. } | .Battery { .. } => {}
+        .AlertReceived { id } => p.receive_alert(.AlertReceived { id }, now, mut out)
+        .OpenAlert { id } => p.receive_alert(.OpenAlert { id }, now, mut out)
+        .Choose { id, question, choice } => p.receive_alert(.Choose { id, question, choice }, now, mut out)
+        .Decide { id, allow } => p.receive_alert(.Decide { id, allow }, now, mut out)
+        .Dictate { turn, id, question } => p.start(turn, .Some(Dictation { id, question }), now, mut out)
+        .Awake { on } => {
+            if on {
+                // The timer may have been stopped meanwhile.
+                p.rest(now, mut out)
+                p.refresh(now, mut out)
+            }
+        }
+    }
+}
+
+fn Phone.send(p: Phone, move message: link.FromPhone, mut out: Vec<Effect>) {
+    if p.linked { out.push(.Badge { message }) }
+}
+
+fn Phone.send_data(mut p: Phone, mut out: Vec<Effect>) needs { Around } {
+    p.told_replay = p.can_replay()
+    p.send(.Phone { name: p.name.clone(), can_replay: p.told_replay }, mut out)
+    p.send(.Current { id: p.current_id.clone(), title: p.title.clone() }, mut out)
+    p.send(.Conversations { items: p.list.clone() }, mut out)
+}
+
+fn Phone.can_replay(p: Phone) -> bool needs { Around } {
+    p.talk.sound.discreet && call.Speaker.available() && p.answered is .Some(_) && p.talk.sound.remembers()
+}
+
+fn Phone.sync_phone(mut p: Phone, mut out: Vec<Effect>) needs { Around } {
+    let can = p.can_replay()
+    if can != p.told_replay {
+        p.told_replay = can
+        p.send(.Phone { name: p.name.clone(), can_replay: can }, mut out)
+    }
+}
+
+fn Phone.sync_voice(mut p: Phone, mut out: Vec<Effect>) {
+    if !p.linked || p.voice == p.told { return }
+    if p.told is .Some(turn) { p.send(.Speaking { turn, on: false }, mut out) }
+    if p.voice is .Some(turn) { p.send(.Speaking { turn, on: true }, mut out) }
+    p.told = p.voice
+}
+
+fn long_since(since: Option<i64>, ms: i64, now: net.Now) -> bool {
+    if since is .Some(at) { now.ticks_ms - at >= ms } else { false }
+}
+
+/// Where the turn of this uid is kept.
+fn Phone.at(p: Phone, uid: u64) -> u64 {
+    for i in 0..p.store.len() {
+        if p.store[i].uid == uid { return i }
+    }
+    // A turn is only forgotten once nothing refers to it.
+    assert false
+    0
+}
+
+/// The open take of this number, or the last one sent that still has a say.
+fn Phone.turn(p: Phone, number: u32) -> Option<u64> {
+    if p.mic is .Some(uid) && p.store[p.at(uid)].number == number { return .Some(uid) }
+    let found: Option<u64> = .None
+    for uid in p.turns {
+        let i = p.at(uid)
+        if p.store[i].number == number && !p.store[i].dropped { found = .Some(uid) }
+    }
+    found
+}
+
+fn Phone.stop_replay(mut p: Phone, mut out: Vec<Effect>) needs { Around } {
+    if p.replay_end is .None { return }
+    p.replay_end = .None
+    p.voice = .None
+    p.talk.sound.stop()
+    p.sync_voice(mut out)
+}
+
+fn Phone.cue(p: Phone, cue: Cue, mut out: Vec<Effect>) {
+    if p.link is .Some(_) && !p.trial { out.push(.Cue { cue }) }
+}
+
+fn Phone.start(mut p: Phone, number: u32, move dictation: Option<Dictation>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    if number == p.last_start { return }
+    p.stop_replay(mut out)
+    // The timer may have been stopped meanwhile.
+    p.rest(now, mut out)
+    p.last_start = number
+    // A take that is already over has no microphone to announce.
+    let sent: Option<u32> = if p.link is .Some(link) { p.sends.get_cloned(link) } else { .None }
+    if sent != .Some(number) { p.cue(.Open, mut out) }
+    p.call_open = true
+    p.close_failure = .None
+    p.active_at = now.ticks_ms
+    p.voice = .None
+    p.sync_voice(mut out)
+    p.answered = .None
+    p.talk.sound.forget()
+    p.sync_phone(mut out)
+    for uid in p.turns { p.store[p.at(uid)].muted = true }
+    p.last_uid += 1
+    let uid = p.last_uid
+    // While a question ends in the conversation left, this one waits for the new one.
+    let here = p.choice == p.applied
+    let held: Option<Vec<u8>> = if here { .None } else { .Some([]) }
+    p.store.push(Turn {
+        uid,
+        number,
+        choice: p.choice,
+        news_at: now.ticks_ms,
+        dictation: move dictation,
+        chat: p.current_id.clone(),
+        held: move held,
+    })
+    p.mic = .Some(uid)
+    if here { p.begin(now, mut out) }
+}
+
+fn Phone.begin(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    // The take is under way before the voice is cancelled, so that no response which waits is asked: in the
+    // original the take reaches the call first.
+    p.started_after = p.talk.start_take(now, mut effects)
+    p.talk.interrupt(now, mut effects)
+    p.absorb(move effects, mut out)
+}
+
+fn Phone.audio(mut p: Phone, pcm16k: [u8], now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.audio(pcm16k, now, mut effects)
+    p.absorb(move effects, mut out)
+}
+
+fn Phone.end_call_take(mut p: Phone, turn: Option<u64>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    let ticket = p.talk.end_take(now, mut effects)
+    if turn is .Some(uid) { p.tickets.insert(ticket, uid) }
+    p.absorb(move effects, mut out)
+}
+
+fn Phone.close_link(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.close_call(now, mut effects)
+    p.absorb(move effects, mut out)
+}
+
+/// True when the call was closed with the take thrown away.
+fn Phone.throw_take(mut p: Phone, now: net.Now, mut out: Vec<Effect>) -> bool needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    let closed = p.talk.discard(now, mut effects)
+    p.absorb(move effects, mut out)
+    closed
+}
+
+fn Phone.silence(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.mute(now, mut effects)
+    p.absorb(move effects, mut out)
+}
+
+/// Mutes the voice of a call about to close: in the original the call closes first, so that the server is
+/// told nothing and no response which waits is asked.
+fn Phone.silence_closing(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let said: Vec<Effect> = []
+    p.silence(now, mut said)
+    for effect in said {
+        if effect is .Send { .. } { continue }
+        out.push(effect.clone())
+    }
+}
+
+fn Phone.end_take(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let open: Option<u64> = .None
+    if p.mic is .Some(uid) && p.store[p.at(uid)].number == number { open = .Some(uid) }
+    let .Some(uid) = open else {
+        // A repeated `send` does nothing more; one that was never started gets its end.
+        if number != p.last_sent && number != p.refused {
+            p.refused = number
+            p.send(.Failed { turn: number, failure: .NotUnderstood }, mut out)
+        }
+        return
+    }
+    p.mic = .None
+    p.cue(.Sent, mut out)
+    p.last_sent = number
+    p.active_at = now.ticks_ms
+    let i = p.at(uid)
+    p.store[i].news_at = p.active_at
+    p.store[i].sent = true
+    p.store[i].lost = p.close_failure
+    let kept: Vec<u64> = []
+    for other in p.turns {
+        let j = p.at(other)
+        if !p.store[j].done && !p.store[j].dropped { kept.push(other) }
+    }
+    kept.push(uid)
+    p.turns = move kept
+    p.prune()
+    if p.store[p.at(uid)].held is .None { p.transcribe(uid, now, mut out) }
+}
+
+/// Forgets the turns that nothing refers to.
+fn Phone.prune(mut p: Phone) {
+    let listed = p.turns.clone()
+    let mic = p.mic
+    p.store.retain({ t => listed.contains(t.uid) || mic == .Some(t.uid) || t.followed || t.transcribing })
+}
+
+fn Phone.transcribe(mut p: Phone, uid: u64, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let i = p.at(uid)
+    p.store[i].transcribing = true
+    if p.store[i].dictation is .Some(_) { p.dictated = .Some(p.talk.call.closings) }
+    // At once: the call must end this take before a following `start` opens another one.
+    p.end_call_take(.Some(uid), now, mut out)
+}
+
+fn Phone.taken(mut p: Phone, uid: u64, move take: call.Take, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let i = p.at(uid)
+    p.store[i].transcribing = false
+    if p.store[i].dropped || p.store[i].done { return }
+    p.store[i].news_at = now.ticks_ms
+    if p.store[i].dictation is .Some(_) {
+        p.dictation_taken(uid, move take, now, mut out)
+        return
+    }
+    let number = p.store[i].number
+    match move take {
+        .Understood { text, last_item_id } => p.understood(uid, text, last_item_id, now, mut out)
+        .NotUnderstood => p.finish(uid, .Failed { turn: number, failure: .NotUnderstood }, now, mut out)
+        .Unavailable => {
+            let failure = p.store[i].lost ?? .VoiceUnavailable
+            p.finish(uid, .Failed { turn: number, failure }, now, mut out)
+        }
+    }
+}
+
+/// The sentence goes to the request alone: neither to the conversation nor to the badge.
+fn Phone.dictation_taken(mut p: Phone, uid: u64, move take: call.Take, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let i = p.at(uid)
+    p.store[i].done = true
+    p.turns.retain({ other => other != uid })
+    p.active_at = now.ticks_ms
+    let .Some(dictation) = p.store[i].dictation else { return }
+    let id = dictation.id.clone()
+    let question = dictation.question
+    if take is .Unavailable {
+        p.send(.AlertResult { id, outcome: outcome_of(p.store[i].lost ?? .VoiceUnavailable) }, mut out)
+    } else {
+        let text: Option<str> = .None
+        if take is .Understood { text: said, .. } { text = .Some(said.clone()) }
+        p.awaited.push(Awaited { ticket: uid, session: p.session.clone(), id: id.clone() })
+        let effects: Vec<alerts.Effect> = []
+        p.alerts.dictated(uid, id, question, text, now, mut effects)
+        p.relay(move effects, mut out)
+    }
+    p.forget_dictation(now, mut out)
+}
+
+fn outcome_of(failure: link.Failure) -> link.Outcome {
+    match failure {
+        .NoNetwork => .NoNetwork
+        .SessionExpired => .SessionExpired
+        _ => .Failed
+    }
+}
+
+/// Closes the call that heard a dictated sentence, once nothing else needs it.
+fn Phone.forget_dictation(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let .Some(heard) = p.dictated else { return }
+    if p.mic is .Some(_) || p.voice is .Some(_) || !p.switches.is_empty() { return }
+    for uid in p.turns {
+        let i = p.at(uid)
+        let t = p.store.get_view(i)
+        if t is .Some(turn) && turn.choice == p.choice && !turn.dropped && !turn.approval && (!turn.done || turn.followed) { return }
+    }
+    p.dictated = .None
+    // Else that call is already gone.
+    if p.talk.call.closings != heard { return }
+    p.close_link(now, mut out)
+    p.close_call(mut out)
+}
+
+fn Phone.understood(mut p: Phone, uid: u64, text: str, last_item_id: str, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let i = p.at(uid)
+    let number = p.store[i].number
+    if p.store[i].choice == p.choice {
+        p.used_at = .Some(now.ticks_ms)
+        p.send(.Understood { turn: number, text: shorten(text, TEXT_LIMIT).text }, mut out)
+        if number == p.last_start { p.talk.sound.expect(last_item_id) }
+    }
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.take(uid, text, last_item_id, now, mut effects)
+    p.absorb(move effects, mut out)
+    // Muted before it was understood, or already followed by another take.
+    if p.store[i].muted || number != p.last_start || p.store[i].choice != p.choice { p.silence(now, mut out) }
+    p.store[i].followed = true
+}
+
+/// Nothing more comes for this turn.
+fn Phone.reported(mut p: Phone, uid: u64, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let i = p.at(uid)
+    // Without an outcome, the badge must not wait for the last turn sent.
+    let number = p.store[i].number
+    if !p.store[i].done && !p.store[i].dropped && !p.store[i].approval && number == p.last_sent {
+        p.finish(uid, .Failed { turn: number, failure: .ModelFailed }, now, mut out)
+    }
+    p.store[i].done = true
+    p.store[i].followed = false
+    if p.store[i].answered && p.linked {
+        if p.store[i].chat is .Some(id) { p.answered_in(id.clone(), now) }
+    }
+    p.turns.retain({ other => other != uid })
+    p.refresh(now, mut out)
+}
+
+fn Phone.answered_in(mut p: Phone, move chat_id: str, now: net.Now) {
+    let kept: std.OrderedMap<str, i64> = std.OrderedMap.new()
+    for entry in p.just_answered.entries() {
+        if entry.1 > now.ticks_ms { kept.insert(entry.0.clone(), entry.1) }
+    }
+    kept.insert(move chat_id, now.ticks_ms + JUST_ANSWERED_MS)
+    p.just_answered = move kept
+}
+
+fn Phone.happened(mut p: Phone, uid: u64, move event: call.talk.TurnEvent, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let i = p.at(uid)
+    if p.store[i].dropped { return }
+    p.store[i].news_at = now.ticks_ms
+    let number = p.store[i].number
+    let here = p.store[i].choice == p.choice
+    match move event {
+        .Current { id, title } => {
+            p.store[i].chat = .Some(id.clone())
+            if here {
+                p.current_id = .Some(move id)
+                p.title = titled(.Some(move title))
+                p.send(.Current { id: p.current_id.clone(), title: p.title.clone() }, mut out)
+                p.refresh(now, mut out)
+            }
+        }
+        .Spoken { on } => {
+            if on {
+                if here && !p.store[i].muted && !p.talk.sound.discreet {
+                    p.stop_replay(mut out)
+                    p.voice = .Some(number)
+                }
+            } else if p.voice == .Some(number) && p.replay_end is .None {
+                p.voice = .None
+                p.active_at = now.ticks_ms
+            }
+            p.sync_voice(mut out)
+        }
+        .Working => p.delegated_to(uid, false, now, mut out)
+        .Approval => p.delegated_to(uid, true, now, mut out)
+        .Answer { text } => {
+            if here {
+                p.used_at = .Some(now.ticks_ms)
+                if number == p.last_start { p.answered = .Some(number) }
+                let short = shorten(plain(text), TEXT_LIMIT)
+                p.finish(uid, .Answer { turn: number, text: short.text.clone(), cut: short.cut }, now, mut out)
+                if p.linked {
+                    p.store[i].answered = true
+                    if p.store[i].chat is .Some(id) { p.answered_in(id.clone(), now) }
+                }
+                p.sync_phone(mut out)
+            } else {
+                p.store[i].done = true
+            }
+            p.refresh(now, mut out)
+        }
+        .Failed { failure } => {
+            p.finish(uid, .Failed { turn: number, failure }, now, mut out)
+            p.refresh(now, mut out)
+        }
+        // The end of the report says the rest.
+        .Replaced => {}
+    }
+}
+
+fn Phone.delegated_to(mut p: Phone, uid: u64, approval: bool, now: net.Now, mut out: Vec<Effect>) {
+    let i = p.at(uid)
+    p.store[i].delegated = true
+    p.store[i].approval = approval
+    // The approval is announced, and the work resumed, before the call may close.
+    p.active_at = now.ticks_ms
+    if approval && p.store[i].choice == p.choice { p.send(.Approval { turn: p.store[i].number }, mut out) }
+}
+
+/// `answer` or `failed`, unless the badge left the conversation: it reads the messages there.
+fn Phone.finish(mut p: Phone, uid: u64, move last: link.FromPhone, now: net.Now, mut out: Vec<Effect>) {
+    let i = p.at(uid)
+    p.store[i].done = true
+    p.active_at = now.ticks_ms
+    if p.store[i].choice == p.choice { p.send(move last, mut out) }
+}
+
+fn Phone.discard(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let .Some(uid) = p.turn(number) else { return }
+    let i = p.at(uid)
+    if !p.store[i].done { p.cue(.Cancelled, mut out) }
+    p.store[i].dropped = true
+    if p.mic == .Some(uid) { p.mic = .None }
+    if number != p.last_start || p.store[i].held is .Some(_) { return }
+    // False while an earlier take awaits its result: the call goes on with it.
+    if p.throw_take(now, mut out) { p.close_call(mut out) }
+}
+
+fn Phone.close_call(mut p: Phone, mut out: Vec<Effect>) {
+    if !p.call_open { return }
+    p.call_open = false
+    p.send(.CallClosed { turn: p.last_start }, mut out)
+}
+
+fn Phone.mute(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.active_at = now.ticks_ms
+    if p.voice == .Some(number) { p.stop_replay(mut out) }
+    if p.turn(number) is .Some(uid) { p.store[p.at(uid)].muted = true }
+    if p.voice == .Some(number) || number == p.last_start { p.silence(now, mut out) }
+    if p.voice == .Some(number) { p.voice = .None }
+    p.sync_voice(mut out)
+}
+
+fn Phone.replay(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    if !p.can_replay() || p.voice is .Some(_) || p.mic is .Some(_) { return }
+    p.active_at = now.ticks_ms
+    p.voice = .Some(number)
+    p.replay_end = .Some(p.talk.sound.replay())
+    p.sync_voice(mut out)
+}
+
+fn Phone.heard_all(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.converse(.SpeakerIdle, now, mut out)
+    let .Some(end) = p.replay_end else { return }
+    if p.talk.sound.played_samples() < end { return }
+    p.replay_end = .None
+    p.voice = .None
+    p.active_at = now.ticks_ms
+    p.sync_voice(mut out)
+}
+
+fn Phone.report(mut p: Phone, silenced: bool, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    if silenced {
+        // A replay queued before the switch may have started since.
+        p.stop_replay(mut out)
+        p.replay_end = .None
+        p.voice = .None
+        p.active_at = now.ticks_ms
+        p.sync_voice(mut out)
+    }
+    p.told_replay = p.can_replay()
+    p.send(.Phone { name: p.name.clone(), can_replay: p.told_replay }, mut out)
+}
+
+/// The badge leaves the conversation: a question already sent goes on there, without sound.
+/// `closing` when the call is closed right after.
+fn Phone.leave(mut p: Phone, closing: bool, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.stop_replay(mut out)
+    if closing { p.silence_closing(now, mut out) } else { p.silence(now, mut out) }
+    p.voice = .None
+    p.sync_voice(mut out)
+    let asking = false
+    for uid in p.turns {
+        let i = p.at(uid)
+        if !p.store[i].done && !p.store[i].dropped && !p.store[i].delegated { asking = true }
+    }
+    // A dictated take is not of the conversation left.
+    if p.mic is .Some(uid) && p.store[p.at(uid)].dictation is .None {
+        p.mic = .None
+        if p.store[p.at(uid)].held is .None {
+            // Closing the call would lose the answer still awaited: the open take is ended and ignored.
+            if asking {
+                p.end_call_take(.None, now, mut out)
+            } else {
+                let _ = p.throw_take(now, mut out)
+            }
+        }
+    }
+    p.choice += 1
+    for uid in p.turns { p.store[p.at(uid)].muted = true }
+    p.answered = .None
+    p.talk.sound.forget()
+    p.shown = []
+    p.sync_phone(mut out)
+}
+
+fn Phone.select(mut p: Phone, move id: Option<str>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.leave(false, now, mut out)
+    p.current_id = id.clone()
+    p.title = NEW_CONVERSATION.clone()
+    for item in p.list {
+        if id == .Some(item.id.clone()) {
+            p.title = item.title.clone()
+            break
+        }
+    }
+    if id is .Some(_) { p.used_at = .Some(now.ticks_ms) }
+    p.send(.Current { id: p.current_id.clone(), title: p.title.clone() }, mut out)
+    p.send(.Messages { items: p.shown.clone() }, mut out)
+    p.switches.push_back(Switch { choice: p.choice, id: move id, deadline: now.ticks_ms + SWITCH_WAIT_MS })
+    p.refresh(now, mut out)
+}
+
+fn Phone.change_to(mut p: Phone, id: Option<str>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.select(id, now, mut effects)
+    p.absorb(move effects, mut out)
+}
+
+/// The turns sent, then the open take.
+fn Phone.under_way(p: Phone) -> Vec<u64> {
+    let all = p.turns.clone()
+    if p.mic is .Some(uid) { all.push(uid) }
+    all
+}
+
+/// Moves the conversation to those chosen, each one once the questions sent before are answered or delegated,
+/// then lets the takes that waited for it go.
+fn Phone.advance(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    loop {
+        let choice: u64 = match p.switches.front() {
+            .Some(next) => next.choice
+            .None => return
+        }
+        let deadline: i64 = match p.switches.front() {
+            .Some(next) => next.deadline
+            .None => return
+        }
+        // A sentence still being dictated needs the call too, though its take is not among the turns yet.
+        let candidates = p.turns.clone()
+        if p.mic is .Some(uid) {
+            let i = p.at(uid)
+            if p.store[i].dictation is .Some(_) && p.store[i].held is .None { candidates.push(uid) }
+        }
+        let waited: Vec<u64> = []
+        for uid in candidates {
+            let i = p.at(uid)
+            if p.store[i].choice < choice && !p.store[i].done && !p.store[i].dropped && !p.store[i].delegated { waited.push(uid) }
+        }
+        if !waited.is_empty() && now.ticks_ms < deadline { return }
+        for uid in waited {
+            let i = p.at(uid)
+            p.store[i].dropped = true
+            if p.store[i].dictation is .Some(dictation) {
+                p.send(.AlertResult { id: dictation.id.clone(), outcome: .Failed }, mut out)
+            }
+        }
+        let taken: Option<Switch> = p.switches.pop_front()
+        let .Some(next) = move taken else { return }
+        p.applied = next.choice
+        p.change_to(next.id, now, mut out)
+        let held: Vec<u64> = []
+        for uid in p.under_way() {
+            let i = p.at(uid)
+            // The open take is kept even once thrown away.
+            if (p.store[i].dropped && p.mic != .Some(uid)) || p.store[i].choice != p.applied { continue }
+            if p.store[i].held is .Some(_) { held.push(uid) }
+        }
+        for uid in held {
+            let i = p.at(uid)
+            let voice: Option<Vec<u8>> = std.mem.replace(mut p.store[i].held, .None)
+            let .Some(pcm16k) = move voice else { continue }
+            p.store[i].news_at = now.ticks_ms
+            p.begin(now, mut out)
+            p.audio(pcm16k.view_of(), now, mut out)
+            if p.store[i].sent { p.transcribe(uid, now, mut out) }
+        }
+        // The call of the conversation left is closed, unless a take opens the next one.
+        let waiting = false
+        for uid in p.turns {
+            let i = p.at(uid)
+            if p.store[i].held is .Some(_) && !p.store[i].dropped { waiting = true }
+        }
+        if held.is_empty() && p.mic is .None && !waiting { p.close_call(mut out) }
+    }
+}
+
+/// Leaves a conversation unused for too long. The badge can only be told while linked.
+fn Phone.leave_if_old(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    if !p.linked || p.call_open || p.current_id is .None || !long_since(p.used_at, CONVERSATION_KEPT_MS, now) { return }
+    if !p.switches.is_empty() { return }
+    for uid in p.turns {
+        let i = p.at(uid)
+        if p.store[i].choice == p.choice && !p.store[i].done && !p.store[i].approval && !p.store[i].dropped { return }
+    }
+    p.select(.None, now, mut out)
+}
+
+/// Nothing of the turns under way is said any more, and the conversation chosen is taken at once.
+fn Phone.abandon(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.leave(true, now, mut out)
+    p.mic = .None
+    for uid in p.turns { p.store[p.at(uid)].dropped = true }
+    // The call closes before the conversation cancels its voice: the server is told nothing more,
+    // and no response which waits is asked.
+    let effects: Vec<call.talk.Effect> = []
+    p.talk.close_call(now, mut effects)
+    p.talk.interrupt(now, mut effects)
+    p.absorb(move effects, mut out)
+    p.call_open = false
+    let last: Option<Switch> = p.switches.pop_back()
+    if move last is .Some(next) {
+        p.switches.clear()
+        p.applied = next.choice
+        p.change_to(next.id, now, mut out)
+    }
+    p.applied = p.choice
+}
+
+fn Phone.forget(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.abandon(now, mut out)
+    // Any six digits do: nothing is really paired.
+    let rest = (now.wall_ms * 7919) % 900000
+    let digits = if rest < 0 { rest + 900000 } else { rest }
+    p.code = .Some((100000 + digits).to_u32())
+    p.send(.PairingCode { code: p.code }, mut out)
+    p.pairing_until = .Some(now.ticks_ms + PAIRING_MS)
+}
+
+/// The badge restarted: turn numbers start again at 1, and nothing of before must reach it.
+fn Phone.restart(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.abandon(now, mut out)
+    p.last_start = 0
+    p.last_sent = 0
+    p.refused = 0
+    p.told = .None
+}
+
+fn Phone.tick(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    // An audio output may come or go at any time.
+    p.sync_phone(mut out)
+    if !p.linked && !p.expired && long_since(p.lost_at, LOST_GRACE_MS, now) {
+        p.expired = true
+        if p.mic is .Some(uid) {
+            p.mic = .None
+            if p.store[p.at(uid)].held is .None { let _ = p.throw_take(now, mut out) }
+        } else {
+            p.close_link(now, mut out)
+        }
+        p.call_open = false
+    }
+    if p.pairing_until is .Some(until) && now.ticks_ms >= until {
+        p.pairing_until = .None
+        p.code = .None
+        p.send(.PairingCode { code: .None }, mut out)
+        if p.linked {
+            p.send(.Link { on: true }, mut out)
+            p.send_data(mut out)
+            p.refresh(now, mut out)
+        }
+    }
+    for uid in p.turns.clone() {
+        let i = p.at(uid)
+        if p.store[i].done || p.store[i].dropped || p.store[i].delegated || !long_since(.Some(p.store[i].news_at), NO_NEWS_MS, now) { continue }
+        if p.store[i].dictation is .Some(dictation) {
+            p.send(.AlertResult { id: dictation.id.clone(), outcome: .Failed }, mut out)
+        } else {
+            p.finish(uid, .Failed { turn: p.store[i].number, failure: .VoiceUnavailable }, now, mut out)
+        }
+        p.store[i].dropped = true
+    }
+    if p.linked && p.list_day is .Some(day) && day != today(now) { p.refresh(now, mut out) }
+    p.rest(now, mut out)
+    p.sound_alert(mut out)
+}
+
+/// The days from 1970-01-01 to the local date.
+fn today(now: net.Now) -> i64 needs { Around } {
+    std.i64.div_floor(now.wall_ms + net.Time.offset_s(now.wall_ms) * 1000, 86400000)
+}
+
+/// What is done in a pause: renewing the call, closing it, then leaving the conversation.
+fn Phone.rest(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.forget_dictation(now, mut out)
+    if p.mic is .Some(_) || p.voice is .Some(_) || !p.switches.is_empty() { return }
+    // A turn already answered stays in the list while the voice has not said it: the call must last.
+    let unsaid = false
+    for uid in p.turns {
+        let i = p.at(uid)
+        if p.store[i].approval || p.store[i].dropped { continue }
+        if !p.store[i].done { return }
+        unsaid = true
+    }
+    if p.opened && !p.renewed && !unsaid && ends_soon(now) {
+        // The next take opens a new call. The badge is not told.
+        p.renewed = true
+        p.close_link(now, mut out)
+    }
+    if p.call_open && long_since(.Some(p.active_at), Host.idle_after_ms(), now) {
+        p.close_link(now, mut out)
+        p.close_call(mut out)
+    }
+    p.leave_if_old(now, mut out)
+}
+
+fn ends_soon(now: net.Now) -> bool needs { Around } {
+    let .Some(ends) = Host.access_ends_ms() else { return false }
+    ends.saturating_sub(now.wall_ms) < RENEWAL_MARGIN_MS
+}
+
+/// Never over the microphone or an answer; dropped once nothing waits or the badge is gone.
+fn Phone.sound_alert(mut p: Phone, mut out: Vec<Effect>) {
+    if !p.alert_held { return }
+    let busy = p.mic is .Some(_) || p.voice is .Some(_)
+    for uid in p.turns {
+        let i = p.at(uid)
+        if p.store[i].choice == p.choice && !p.store[i].done && !p.store[i].approval && !p.store[i].dropped { busy = true }
+    }
+    if p.linked && p.waiting > 0 && busy { return }
+    p.alert_held = false
+    if p.linked && p.waiting > 0 { p.cue(.Alert, mut out) }
+}
+
+fn Phone.closed(mut p: Phone, number: i64, move cause: Option<call.Cause>, mut out: Vec<Effect>) {
+    p.opened = false
+    // Of a call before the last take, or closed on purpose by who told the badge what it had to.
+    if number <= p.started_after || cause is .None { return }
+    let failure = call.talk.call_failure(cause)
+    p.close_failure = .Some(failure)
+    for uid in p.turns {
+        let i = p.at(uid)
+        if !p.store[i].done { p.store[i].lost = .Some(failure) }
+    }
+    p.close_call(mut out)
+}
+
+/// Reads the lists again. A failed read leaves the old ones.
+fn Phone.refresh(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    p.reads = p.number()
+    p.read_id = p.current_id.clone()
+    p.list_day = .Some(today(now))
+    out.push(.Job { id: OWN + p.reads, job: .Refresh { chat_id: p.current_id.clone() } })
+}
+
+fn Phone.refreshed(mut p: Phone, read: u64, move chats: Option<Vec<webui.ChatSummary>>, move chat: Option<std.json.Value>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    // Only the last read started counts.
+    if read != p.reads { return }
+    // A date that cannot be written fails the whole list: the old one stays.
+    if chats is .Some(found) && found.all({ s => s.updated_at >= FIRST_DATE_S && s.updated_at <= LAST_DATE_S }) {
+        let items: Vec<link.Conversation> = []
+        let offset = net.Time.offset_s(now.wall_ms)
+        for summary in found {
+            // The zone is only asked about dates that its clock can hold.
+            let zoned_ms = std.num.min(std.num.max(summary.updated_at, -ZONE_LIMIT_S), ZONE_LIMIT_S) * 1000
+            items.push(link.Conversation {
+                id: summary.id.clone(),
+                title: titled(.Some(summary.title.clone())),
+                when: when_label_s(summary.updated_at, net.Time.offset_s(zoned_ms), now.wall_ms, offset),
+            })
+        }
+        p.list = move items
+        p.send(.Conversations { items: p.list.clone() }, mut out)
+    }
+    if chat is .Some(value) && p.read_id == p.current_id { p.show(value, mut out) }
+}
+
+fn Phone.show(mut p: Phone, chat: std.json.Value, mut out: Vec<Effect>) {
+    if account.string(chat, "title") is .Some(raw) {
+        let title = titled(.Some(raw.clone()))
+        if title != p.title {
+            p.title = move title
+            p.send(.Current { id: p.current_id.clone(), title: p.title.clone() }, mut out)
+        }
+    }
+    let messages: Vec<link.Message> = []
+    for message in webui.branch(chat, .None) {
+        let role = account.string(message, "role")
+        if role != .Some("user") && role != .Some("assistant") { continue }
+        let text = shorten(plain(webui.visible_text(.Some(message.clone()))), TEXT_LIMIT).text
+        if !text.is_empty() { messages.push(link.Message { mine: role == .Some("user"), text }) }
+    }
+    let shown: Vec<link.Message> = []
+    let keep = SHOWN_MESSAGES.to_u64()
+    let from = if messages.len() > keep { messages.len() - keep } else { 0 }
+    for i in from..messages.len() {
+        shown.push(link.Message { mine: messages[i].mine, text: messages[i].text.clone() })
+    }
+    p.shown = move shown
+    p.send(.Messages { items: p.shown.clone() }, mut out)
+}

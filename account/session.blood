@@ -1,0 +1,256 @@
+/// The account session: kept on the device, renewed before it ends, revoked at the end.
+namespace account
+
+/// The session as kept on the device. `server` has no trailing slash, the dates are in epoch seconds.
+/// It has no `Show`, on purpose: it must not reach a log.
+@derive(Eq)
+pub struct Stored {
+    pub server: str
+    pub session_id: str
+    pub access_token: str
+    pub expires_at: i64
+    pub refresh_token: str
+    /// Set while a renewal has no known reply: it must be replayed with the same identifier.
+    pub pending_request_id: Option<str> = .None
+    /// When the session itself ends, if the server says it.
+    pub refresh_expires_at: Option<i64> = .None
+}
+
+pub fn Stored.to_json(s: Stored) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"server\":")
+    std.json.push_str(mut out, s.server)
+    out.push_str(",\"session_id\":")
+    std.json.push_str(mut out, s.session_id)
+    out.push_str(",\"access_token\":")
+    std.json.push_str(mut out, s.access_token)
+    out.push_str(",\"expires_at\":")
+    out.push_i64(s.expires_at)
+    out.push_str(",\"refresh_token\":")
+    std.json.push_str(mut out, s.refresh_token)
+    if s.pending_request_id is .Some(id) {
+        out.push_str(",\"pending_request_id\":")
+        std.json.push_str(mut out, id)
+    }
+    if s.refresh_expires_at is .Some(at) {
+        out.push_str(",\"refresh_expires_at\":")
+        out.push_i64(at)
+    }
+    out.push_str("}")
+    text_of(move out)
+}
+
+/// Nothing when the text is not a stored session.
+pub fn Stored.parse(text: str) -> Option<Stored> {
+    let json = object(text)?
+    Option.Some(Stored {
+        server: string(json, "server")?,
+        session_id: string(json, "session_id")?,
+        access_token: string(json, "access_token")?,
+        expires_at: long(json, "expires_at")?,
+        refresh_token: string(json, "refresh_token")?,
+        pending_request_id: string(json, "pending_request_id"),
+        refresh_expires_at: long(json, "refresh_expires_at"),
+    })
+}
+
+/// The device could not keep the session.
+@derive(Copy, Eq, Show)
+pub struct NotKept {}
+
+/// `save` must be durable when it returns: the server revokes a session whose refresh token is lost.
+pub shareable service Store {
+    /// Nothing means that no session is kept; a store that cannot be read fails.
+    fn load() -> Option<Stored> fails { NotKept };
+    fn save(value: Stored) fails { NotKept };
+    fn clear();
+}
+
+/// The only owner of the refresh token. One layer, in one process, per store: two of them would replay a
+/// token and get the session revoked. A renewal holds a lock: two tasks never renew at once.
+pub shareable service Session {
+    /// An access token still valid for this time, renewed first when needed.
+    fn token(min_valid_s: i64) -> str fails { net.Problem };
+    /// The address of the signed-in server, without trailing slash.
+    fn server() -> str fails { net.Problem };
+    /// When the current access token ends, in epoch seconds.
+    fn ends_at() -> Option<i64>;
+    fn account_name() -> str fails { net.Problem };
+    fn server_version() -> str fails { net.Problem };
+    /// Forgets the session in every case. False when the server did not confirm that it revoked it.
+    fn sign_out() -> bool;
+}
+
+/// The session of the running program.
+pub layer account.Session.Live: account.Session needs { account.Store, net.Http, net.Time, net.Ids } {
+    let lock: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn token(min_valid_s: i64) -> str fails { net.Problem } {
+        guarded_token(lock, min_valid_s)?
+    }
+
+    fn server() -> str fails { net.Problem } {
+        signed_in()?.server.clone()
+    }
+
+    fn ends_at() -> Option<i64> {
+        // A store that cannot be read gives no date, as in the original.
+        try {
+            let stored = account.Store.load()?
+            Option.Some(stored?.expires_at)
+        } catch {
+            NotKept {} => Option.None,
+        }
+    }
+
+    fn account_name() -> str fails { net.Problem } {
+        let token = guarded_token(lock, 30)?
+        let url = "${signed_in()?.server}/api/v1/auths/"
+        let reply = send(net.Request { method: .Get, url, bearer: .Some(token) })?
+        if reply.status == 401 { fail net.Problem.SessionExpired {} }
+        named(reply, "name")?
+    }
+
+    fn server_version() -> str fails { net.Problem } {
+        let url = "${signed_in()?.server}/api/version"
+        named(send(net.Request { method: .Get, url })?, "version")?
+    }
+
+    fn sign_out() -> bool {
+        // The lock is not held during the request: `token` takes it for itself.
+        defer forget(lock)
+        try {
+            let id = signed_in()?.session_id.clone()
+            let token = guarded_token(lock, 30)?
+            let url = "${signed_in()?.server}/api/v1/auths/sessions/$id"
+            let status = send(net.Request { method: .Delete, url, bearer: .Some(token) })?.status
+            // 401: the server already closed it.
+            status == 200 || status == 401 || status == 404
+        } catch {
+            net.Problem.SessionExpired {} => true,
+            net.Problem.Unreachable {} | net.Problem.Server {} | net.Problem.Broken {} => false,
+        }
+    }
+}
+
+/// Holds the lock while the token is read and renewed.
+fn guarded_token(lock: std.sync.Semaphore, min_valid_s: i64) -> str needs { Store, net.Http, net.Time, net.Ids } fails { net.Problem } {
+    lock.acquire(1)
+    defer lock.release(1)
+    locked_token(min_valid_s)?
+}
+
+/// Waits for a renewal under way, which would otherwise save the session again.
+fn forget(lock: std.sync.Semaphore) needs { Store } {
+    lock.acquire(1)
+    defer lock.release(1)
+    Store.clear()
+}
+
+fn signed_in() -> Stored needs { Store } fails { net.Problem } {
+    let loaded = try {
+        Store.load()?
+    } catch {
+        NotKept {} => fail net.Problem.Broken {},
+    }
+    let .Some(stored) = loaded else { fail net.Problem.SessionExpired {} }
+    stored
+}
+
+fn locked_token(min_valid_s: i64) -> str needs { Store, net.Http, net.Time, net.Ids } fails { net.Problem } {
+    let stored = signed_in()?
+    if stored.expires_at.saturating_sub(net.Time.now().seconds()) >= min_valid_s {
+        return stored.access_token.clone()
+    }
+    // Once sent, the reply holds the only valid refresh token: a `defer` ignores a cancellation, so
+    // the reply is read and saved whatever happens.
+    let outcome: Option<Result<str, net.Problem>> = .None
+    {
+        defer { outcome = .Some(try refresh(stored)) }
+    }
+    let .Some(result) = outcome else { fail net.Problem.Broken {} }
+    match result {
+        .Ok(token) => token.clone(),
+        .Err(problem) => fail problem,
+    }
+}
+
+/// Gives the new access token.
+fn refresh(stored: Stored) -> str needs { Store, net.Http, net.Ids } fails { net.Problem } {
+    let request_id = match stored.pending_request_id {
+        .Some(id) => id.clone(),
+        .None => net.Ids.uuid(),
+    }
+    let pending = stored.clone()
+    pending.pending_request_id = .Some(request_id.clone())
+    keep(pending)?
+    let request = net.Request {
+        method: .Post,
+        url: "${stored.server}/api/v1/auths/sessions/refresh",
+        body: .Some(json_object(["refresh_token", "request_id"], [stored.refresh_token.clone(), request_id])),
+    }
+    // With the same request id, the server answers a repeated renewal with the same reply.
+    let reply = try {
+        send(request)?
+    } catch {
+        net.Problem.Unreachable {} => send(request)?,
+        problem => fail problem,
+    }
+    if reply.status == 401 {
+        Store.clear()
+        fail net.Problem.SessionExpired {}
+    }
+    let renewed = credentials(reply, stored.server)?
+    keep(renewed)?
+    renewed.access_token.clone()
+}
+
+fn keep(value: Stored) needs { Store } fails { net.Problem } {
+    try {
+        Store.save(value)?
+    } catch {
+        NotKept {} => fail net.Problem.Broken {},
+    }
+}
+
+/// Sends once more a request that changes nothing: a connection kept for reuse may be dead.
+pub fn send(request: net.Request) -> net.Reply needs { net.Http } fails { net.Problem } {
+    try {
+        net.Http.once(request)?
+    } catch {
+        net.Problem.Unreachable { unsent } => {
+            if !(request.method is .Get) { fail net.Problem.Unreachable { unsent } }
+            net.Http.once(request)?
+        },
+        problem => fail problem,
+    }
+}
+
+/// Keeps the session of `revoke` for the time of one sign-out.
+layer account.Store.Memory: account.Store {
+    let kept: std.sync.Shared<std.sync.Mutex<Option<Stored>>> = std.sync.Shared.new_mutex<Option<Stored>>(Option.None)
+
+    fn load() -> Option<Stored> {
+        std.sync.Shared.with_mutex(kept, { mut value => value.clone() })
+    }
+
+    fn save(value: Stored) fails { NotKept } {
+        std.sync.Shared.with_mutex(kept, { mut slot => slot = .Some(value.clone()) })
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(kept, { mut slot => slot = .None })
+    }
+}
+
+/// Revokes a session that no store keeps. A renewal that it needs first stays in memory.
+pub fn revoke(session: Stored) -> bool needs { net.Http, net.Time, net.Ids } {
+    provide { account.Store.Memory, account.Session.Live } {
+        try {
+            account.Store.save(session)?
+        } catch {
+            NotKept {} => return false,
+        }
+        account.Session.sign_out()
+    }
+}

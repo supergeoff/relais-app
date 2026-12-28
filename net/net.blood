@@ -1,0 +1,74 @@
+/// What every part of the relay shares.
+namespace net
+
+/// Both times of a moment: `wall_ms` is the date, `ticks_ms` never goes back and goes on while the
+/// device sleeps.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub wall_ms: i64
+    pub ticks_ms: i64
+}
+
+/// The date in seconds, rounded down.
+pub fn Now.seconds(n: Now) -> i64 {
+    if n.wall_ms >= 0 { n.wall_ms / 1000 } else { (n.wall_ms - 999) / 1000 }
+}
+
+/// Why an exchange with the server gave nothing. No text of the network is kept: it often carries the
+/// name of the server or a token.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// There is no session, or the server no longer accepts it.
+    SessionExpired
+    /// `unsent` says that the request surely never left.
+    Unreachable { unsent: bool }
+    /// The server answered, but not with what was expected.
+    Server { status: u64 }
+    /// Anything else, such as a session that cannot be kept on the device.
+    Broken
+}
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Post
+    Delete
+}
+
+/// One request. `body` is JSON.
+pub struct Request {
+    pub method: Method
+    pub url: str
+    pub bearer: Option<str> = .None
+    pub body: Option<str> = .None
+}
+
+pub struct Reply {
+    pub status: u64
+    pub text: str
+}
+
+/// One attempt, with a time limit of 30 seconds. It follows no redirect and keeps no cookie. It fails only
+/// with `.Unreachable`.
+pub shareable service Http {
+    fn once(request: Request) -> Reply fails { Problem };
+}
+
+pub shareable service Time {
+    fn now() -> Now;
+    /// The offset of the local time from UTC at this date, in seconds.
+    fn offset_s(wall_ms: i64) -> i64;
+    /// The name of the local time zone, such as `Europe/Paris`.
+    fn zone() -> str;
+}
+
+/// New random identifiers.
+pub shareable service Ids {
+    /// A random UUID, in lower case.
+    fn uuid() -> str;
+}
+
+/// Waits, inside a task.
+pub shareable service Pause {
+    fn sleep(ms: i64);
+}

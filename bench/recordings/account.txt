@@ -1,0 +1,166 @@
+== valid
+= a1
+= a1
+= <server>
+== renew
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+= a2
+== renew_expired
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+== renew_lost_once
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+== renew_lost_twice
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+! unreachable sent
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+== renew_pending
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"p-1"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"p-1"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+== renew_pending_still_valid
+= a1
+== renew_401
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+clear
+! session_expired
+! session_expired
+! session_expired
+== renew_500
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+! server_error 500
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+== renew_bad_reply
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+! server_error 200
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+! server_error 200
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+! server_error 200
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+= a2
+= a2
+= a2
+== renew_down
+save {"server":"http://127.0.0.1:1","session_id":"<uuid>","access_token":"a1","expires_at":1000100,"refresh_token":"r1","pending_request_id":"<uuid>"}
+! unreachable unsent
+! unreachable unsent
+! unreachable unsent
+clear
+= false
+! session_expired
+== no_session
+! session_expired
+! session_expired
+! session_expired
+! session_expired
+clear
+= true
+== name
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+= Ann
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+! server_error 200
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+! session_expired
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+! server_error 403
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+! server_error 200
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+= Bob
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+http GET /api/v1/auths/ auth=Bearer a1 type=null agent=okhttp/5.3.2
+! unreachable sent
+== version
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+= 0.14.3
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+! server_error 200
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+! server_error 500
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+= 1
+== sign_out_200
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+clear
+= true
+! session_expired
+== sign_out_401
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+clear
+= true
+! session_expired
+== sign_out_404
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+clear
+= true
+! session_expired
+== sign_out_500
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+clear
+= false
+! session_expired
+== sign_out_403
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+clear
+= false
+! session_expired
+== sign_out_lost
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+clear
+= false
+! session_expired
+== sign_out_renews
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":5,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+save {"server":"<server>","session_id":"s2","access_token":"a2","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a2 type=null agent=okhttp/5.3.2
+clear
+= true
+== sign_out_renew_refused
+save {"server":"<server>","session_id":"<uuid>","access_token":"a1","expires_at":5,"refresh_token":"r1","pending_request_id":"<uuid>"}
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+clear
+clear
+= true
+== revoke
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a1 type=null agent=okhttp/5.3.2
+= true
+= <server>
+== revoke_renews
+http POST /api/v1/auths/sessions/refresh auth=null type=application/json; charset=utf-8 agent=okhttp/5.3.2 {"refresh_token":"r1","request_id":"<uuid>"}
+http DELETE /api/v1/auths/sessions/<uuid> auth=Bearer a2 type=null agent=okhttp/5.3.2
+= false
+== redirect
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+! server_error 302
+http GET /api/version auth=null type=null agent=okhttp/5.3.2
+! server_error 301

@@ -1,0 +1,11 @@
+/// What the badge sees: its turns, the conversation, the alerts and the delays.
+Package {
+    name: "phone"
+    deps: [
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link" }
+        Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "webui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "call", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

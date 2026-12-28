@@ -1,0 +1,188 @@
+/// Signing in with Open WebUI's approval page: a PKCE request, then a callback on this device.
+namespace account
+
+@derive(Copy, Eq, Show)
+pub enum SignInFailed { BadAddress, Refused, TimedOut, NotSaved, Cancelled, Net { problem: net.Problem } }
+
+/// Random bytes for the verifier and the state.
+pub shareable service Secrets {
+    fn bytes(count: u64) -> Vec<u8>;
+}
+
+/// The local address where the browser comes back. No operation waits more than 200 ms, but the reading of one
+/// request, bounded by 2 s.
+pub shareable service Callback {
+    /// Listens on a free port of 127.0.0.1 and gives it.
+    fn open() -> u16 fails { net.Problem };
+    /// The start of the next request: its first line, once its headers were read. Nothing when none came.
+    /// It fails, and stops listening, when no connection can be accepted any more.
+    fn next() -> Option<str> fails { net.Problem };
+    /// Answers this request and closes its connection. A browser that left changes nothing.
+    fn answer(status: str, page: str);
+    fn close();
+}
+
+/// A pending sign-in.
+pub struct Attempt {
+    /// The approval page to open in a browser.
+    pub url: str
+    priv server: str
+    priv session_id: str
+    priv verifier: str
+    priv state: str
+    priv redirect: str
+    priv back: str
+    priv deadline_ms: i64
+}
+
+/// Asks the server for a sign-in request and listens for its callback. `back` ends the sentence of the last
+/// page that says where to go next: "dans le Terminal".
+pub fn begin(address: str, name: str, back: str) -> Attempt needs { net.Http, net.Time, Secrets, Callback } fails { SignInFailed } {
+    let .Some(server) = server_address(address) else { fail SignInFailed.BadAddress {} }
+    let verifier = secret()
+    let state = secret()
+    try {
+        let port = Callback.open()?
+        errdefer Callback.close()
+        let redirect = "http://127.0.0.1:$port/callback"
+        let digest = std.crypto.sha256(std.bytes.of_str(verifier).view_of())
+        let challenge = std.enc.base64_str(digest[..], .UrlNoPad)
+        let body = json_object(["name", "redirect_uri", "state", "code_challenge"], [name.clone(), redirect.clone(), state.clone(), challenge])
+        let url = "$server/api/v1/auths/sessions/requests"
+        let id = named(send(net.Request { method: .Post, url, body: .Some(body) })?, "session_id")?
+        // Only a UUID goes into the address handed to the browser.
+        if !is_uuid(id) { fail net.Problem.Server { status: 200 } }
+        Attempt {
+            url: "$server/auth/sessions/$id",
+            server: server.clone(),
+            session_id: id,
+            verifier,
+            state,
+            redirect,
+            back: back.clone(),
+            deadline_ms: net.Time.now().wall_ms + LIFETIME_MS,
+        }
+    } catch {
+        problem => fail SignInFailed.Net { problem },
+    }
+}
+
+const LIFETIME_MS: i64 = 600_000
+
+/// 32 random bytes as 43 characters.
+fn secret() -> str needs { Secrets } {
+    std.enc.base64_str(Secrets.bytes(32).view_of(), .UrlNoPad)
+}
+
+/// What `java.util.UUID.fromString` accepts.
+fn is_uuid(text: str) -> bool {
+    let parts = text.split("-")
+    if text.len() > 36 || parts.len() != 5 { return false }
+    for part in parts {
+        let digits = if part.starts_with("+") { part[1..].clone() } else { part.clone() }
+        if digits.len() == 0 || digits.len() > 16 { return false }
+        for i in 0..digits.len() {
+            if hex_value(digits.byte(i)) == 16 { return false }
+        }
+    }
+    true
+}
+
+/// Whether the wait must go on. The host may give up a sign-in from another thread.
+pub shareable service Waiting {
+    fn goes_on() -> bool;
+}
+
+/// Waits for the approval, at most as long as the server keeps the request. The session is saved in the
+/// store before the browser is told that it succeeded; when it cannot be, the new session is revoked.
+pub fn Attempt.wait(a: Attempt) -> Stored needs { net.Http, net.Time, net.Ids, Callback, Store, Waiting } fails { SignInFailed } {
+    defer Callback.close()
+    loop () {
+        if !Waiting.goes_on() { fail SignInFailed.Cancelled {} }
+        if net.Time.now().wall_ms >= a.deadline_ms { fail SignInFailed.TimedOut {} }
+        let came = try {
+            Callback.next()?
+        } catch {
+            problem => fail SignInFailed.Net { problem },
+        }
+        if came is .Some(line) {
+            if handle(a, line)? is .Some(stored) { break stored.clone() }
+        }
+        continue()
+    }
+}
+
+/// Nothing when the request is not the callback: the wait goes on.
+fn handle(a: Attempt, line: str) -> Option<Stored> needs { net.Http, net.Time, net.Ids, Callback, Store } fails { SignInFailed } {
+    let .Some(query) = callback_query(line, a.state) else {
+        Callback.answer("400 Bad Request", page("Requête refusée."))
+        return .None
+    }
+    try {
+        let stored = finish(a, query)?
+        Callback.answer("200 OK", page("Connexion réussie. Cet onglet peut être fermé. La suite se passe ${a.back}."))
+        Option.Some(stored)
+    } catch {
+        failure => {
+            Callback.answer("200 OK", page("La connexion a échoué. La suite se passe ${a.back}."))
+            fail failure
+        },
+    }
+}
+
+fn finish(a: Attempt, query: str) -> Stored needs { net.Http, net.Time, net.Ids, Store } fails { SignInFailed } {
+    let .Some(code) = parameter(query, "code") else { fail SignInFailed.Refused {} }
+    let stored = exchange(a, code)?
+    try {
+        Store.save(stored)?
+    } catch {
+        NotKept {} => {
+            let _ = revoke(stored)
+            fail SignInFailed.NotSaved {}
+        },
+    }
+    stored
+}
+
+fn exchange(a: Attempt, code: str) -> Stored needs { net.Http } fails { SignInFailed } {
+    let body = json_object(["session_id", "code", "code_verifier", "redirect_uri"], [a.session_id.clone(), code.clone(), a.verifier.clone(), a.redirect.clone()])
+    let url = "${a.server}/api/v1/auths/sessions/exchange"
+    let reply = try {
+        send(net.Request { method: .Post, url, body: .Some(body) })?
+    } catch {
+        problem => fail SignInFailed.Net { problem },
+    }
+    if reply.status == 401 || reply.status == 403 { fail SignInFailed.Refused {} }
+    try {
+        credentials(reply, a.server)?
+    } catch {
+        problem => fail SignInFailed.Net { problem },
+    }
+}
+
+/// The query of a `GET /callback` that carries our state.
+fn callback_query(line: str, state: str) -> Option<str> {
+    let parts = line.split(" ")
+    if parts.len() != 3 || parts[0] != "GET" || !parts[1].starts_with("/callback?") { return .None }
+    let after = parts[1]["/callback?".len()..].clone()
+    let query = after.split("#")[0].clone()
+    let given = parameter(query, "state")?
+    let same = std.crypto.ct_eq(std.bytes.of_str(given).view_of(), std.bytes.of_str(state).view_of())
+    if same { Option.Some(query) } else { Option.None }
+}
+
+/// The first value of this name, decoded. Nothing when it is absent or has no `=`.
+fn parameter(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        let equals = try { pair.find("=")? } catch { std.NotFound {} => pair.len() }
+        if percent_decode(pair[0..equals], true) == name {
+            if equals == pair.len() { return .None }
+            return .Some(percent_decode(pair[equals + 1..], true))
+        }
+    }
+    .None
+}
+
+fn page(text: str) -> str {
+    "<!doctype html><meta charset=\"utf-8\"><title>Relais du badge</title><p>$text</p>"
+}

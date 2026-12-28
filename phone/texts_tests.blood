@@ -1,0 +1,105 @@
+/// The texts of the badge.
+namespace phone
+
+fn short(text: str, max: i64) -> (str, bool) {
+    let s = shorten(text, max)
+    (s.text.clone(), s.cut)
+}
+
+test "R-369 the limits of the badge" {
+    assert TEXT_LIMIT == 1200
+    assert TITLE_LIMIT == 40
+    assert LISTED == 10
+    assert SHOWN_MESSAGES == 6
+}
+
+test "R-370 an empty title or the one of a new chat is replaced, and a long one is cut" {
+    assert titled(.None) == NEW_CONVERSATION
+    assert titled(.Some(" \u{A0}\n")) == "Nouvelle conversation"
+    assert titled(.Some("New Chat")) == "Nouvelle conversation"
+    assert titled(.Some("New chat")) == "New chat"
+    assert titled(.Some("Réservation du train de nuit pour Vienne en décembre")) == "Réservation du train de nuit pour Vienne"
+}
+
+test "R-371 the markdown that the badge shows badly is removed" {
+    assert plain("call `__init__` and a__b__c, see [wiki](https://example.invalid/A_(b)) __now__") == "call __init__ and a__b__c, see wiki now"
+    assert plain("# Titre") == "Titre"
+    assert plain("   ###### Titre  ") == "Titre"
+    assert plain("####### pas un titre") == "####### pas un titre"
+    assert plain("#sans") == "#sans"
+    assert plain("![image](a.png) et [lien](http://e.x/a(b)c)") == "image et lien"
+    assert plain("**gras**, __gras__ et `**code**`") == "gras, gras et **code**"
+    assert plain("** pas gras **") == "** pas gras **"
+    // A code removed with its link does not shift the ones after it.
+    assert plain("[a](`x`) `y`") == "a y"
+}
+
+test "R-371 the expressions read spaces and letters as Android does" {
+    // A non-breaking space is a space, and an accented letter is part of a word.
+    assert plain("\u{A0}# Été") == "Été"
+    assert plain("é__x__") == "é__x__"
+    assert plain("__x__é") == "__x__é"
+    assert plain("**\u{A0}x**") == "**\u{A0}x**"
+    assert plain("• __été__ 🎄") == "• été 🎄"
+}
+
+test "R-372 fences go and what they hold stays, even when never closed" {
+    assert plain("```kt\n# brut **x**\n```\nfin") == "# brut **x**\nfin"
+    assert plain("```\n**a**\n\n**b**") == "**a**\n\n**b**"
+    assert plain("avant\r\n  ```\r**x**\n   ```\naprès") == "avant\n**x**\naprès"
+}
+
+test "R-373 lists, quotes, italics and tables stay as they are" {
+    let text = "- liste\n1. un\n> cite\n*i* et _i_\n| a | b |\n|---|---|"
+    assert plain(text) == text
+}
+
+test "R-374 a cut never splits a character and prefers a space" {
+    assert short("abce\u{301}f", 4) == ("abc", true)
+    assert short("ab😀cd", 2) == ("ab", true)
+    assert short("abc def ghi", 7) == ("abc def", true)
+    assert short("abc def ghi", 5) == ("abc", true)
+    assert short("motlongsansblanc", 3) == ("mot", true)
+    assert short("abc", 3) == ("abc", false)
+    assert short("👨‍👩‍👧 famille", 3) == ("", true)
+    assert short("Noël à Liège 🎄🎅 bientôt", 14) == ("Noël à Liège", true)
+    assert short("Noël à Liège 🎄🎅", 15) == ("Noël à Liège 🎄🎅", false)
+    assert short("un deux\u{A0}trois", 10) == ("un deux", true)
+}
+
+test "R-375 the dates of the badge" {
+    let day: i64 = 86400000
+    let now: i64 = 1798027200000
+    let ages: Vec<i64> = [-1, 0, 1, 2, 6, 7, 13, 14, 21, 30]
+    let labels: Vec<str> = []
+    for age in ages { labels.push(when_label(now - age * day, 0, now, 0)) }
+    assert std.text.join(labels, "|") == "Aujourd'hui|Aujourd'hui|Hier|Il y a 2 jours|Il y a 6 jours|La semaine dernière|La semaine dernière|Il y a 2 semaines|Il y a 3 semaines|Il y a 4 semaines"
+}
+
+test "R-376 days are counted between local dates" {
+    // 23:30 and 00:30 UTC: one day apart, the same day two hours east.
+    let before: i64 = 1798068600000
+    let after = before + 3600000
+    assert when_label(before, 0, after, 0) == "Hier"
+    assert when_label(before, 7200, after, 7200) == "Aujourd'hui"
+    // Before 1970 the days still go down.
+    assert when_label(-1, 0, 0, 0) == "Hier"
+}
+
+test "R-377 versions are compared by their numbers" {
+    assert SUPPORTED_VERSION == "0.14.3"
+    for newer in ["0.14.4", "0.15", "1", "0.14.3.1", "0.14.4-rc1", "v0.15.0"] { assert is_newer(newer) }
+    for older in ["0.14.3", "0.14.2", "0.14", "0.14.3-beta", "", "abc", "0.14.99999999999", "00.14.03"] {
+        assert !is_newer(older)
+    }
+}
+
+test "R-364 a sentence is compared without accents, case or punctuation" {
+    assert spoken("  Vélo, à l'ÉCOLE ! ") == "velo a l ecole"
+    assert spoken("İstanbul ½ Ⓐ 🎄 2x") == "istanbul ½ 2x"
+    assert spoken("e\u{301}te\u{301}") == "ete"
+    assert spoken("?!") == ""
+}
+test "R-283 a long first word is cut at the limit, the blank that opens it kept" {
+    assert shorten(" abcdefgh", 4).text == " abc"
+}

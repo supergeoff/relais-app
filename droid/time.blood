@@ -1,0 +1,33 @@
+/// The clocks of the phone.
+namespace droid
+
+/// The delays go on while the phone sleeps.
+pub layer Time.Live: net.Time needs { Java } {
+    fn now() -> net.Now {
+        scoped() {
+            try {
+                net.Now {
+                    wall_ms: Java.static_call("java/lang/System.currentTimeMillis()J", [])?.as_long()
+                    ticks_ms: Java.static_call("android/os/SystemClock.elapsedRealtime()J", [])?.as_long()
+                }
+            } catch { e => died(e) }
+        }
+    }
+    fn offset_s(wall_ms: i64) -> i64 { offset(wall_ms) }
+    fn zone() -> str {
+        Java.enter()
+        defer Java.leave()
+        let id: Option<str> = try { text(zone()?, "java/util/TimeZone.getID()Ljava/lang/String;", [])? } catch { Thrown {} => .None }
+        if id is .Some(name) { name.clone() } else { "UTC" }
+    }
+}
+
+pub layer Zone.Live: core.Zone needs { Java } {
+    fn offset_s(wall_ms: i64) -> i64 { offset(wall_ms) }
+}
+
+priv fn zone() -> Obj needs { Java } fails { Thrown } { Java.static_call("java/util/TimeZone.getDefault()Ljava/util/TimeZone;", [])?.as_obj() }
+
+priv fn offset(wall_ms: i64) -> i64 needs { Java } {
+    scoped() { try { int(zone()?, "java/util/TimeZone.getOffset(J)I", [.Long { v: wall_ms }])?.to_i64() / 1000 } catch { e => died(e) } }
+}

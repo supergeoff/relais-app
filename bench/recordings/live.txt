@@ -1,0 +1,458 @@
+== join
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> server
+socket0 frame 3
+> server
+socket0 frame 3
+> server
+> server
+> server
+> cancel
+socket0 ended
+== rejoin
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> pass
+> server
+socket0 frame 3
+> pass
+> server
+socket0 frame 3
+> pass
+> server
+socket0 frame 3
+socket0 frame 421["user-join",{"auth":{"token":"token-1"}}]
+> server
+> token
+> pass
+> server
+socket0 frame 3
+> pass
+> server
+socket0 frame 3
+socket0 frame 422["user-join",{"auth":{"token":"token-2"}}]
+== join_refused
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+socket0 ended
+heard lost
+event lost
+> pass
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+> server
+socket1 frame 40{"token":"token-1"}
+> server
+socket1 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+socket1 ended
+heard lost
+event lost
+== join_unreadable
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+> server
+> server
+> server
+heard joined
+event joined
+== open_unreadable
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+> server
+socket1 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket2 connected
+> server
+socket2 frame 40{"token":"token-1"}
+> pass
+socket2 ended
+heard lost
+event lost
+== silence
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> pass
+> pass
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+== no_open
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> pass
+> pass
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+== retries
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+> pass
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+heard lost
+event lost
+== retries_kept
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> close
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+> server
+socket1 frame 40{"token":"token-1"}
+> server
+socket1 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> close
+socket1 ended
+heard lost
+event lost
+> pass
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket2 connected
+> server
+socket2 frame 40{"token":"token-1"}
+> server
+socket2 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> pass
+> server
+socket2 frame 3
+> pass
+> server
+socket2 frame 3
+socket2 frame 421["user-join",{"auth":{"token":"token-1"}}]
+> server
+> close
+socket2 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket3 connected
+== server_41
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> server
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+== server_44
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> server
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+== check_dead
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> sleep
+> check
+> sleep
+> check
+socket0 ended
+heard lost
+event lost
+> check
+> sleep
+> check
+> sleep
+> check
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+== check_open
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> sleep
+> check
+socket0 ended
+heard lost
+event lost
+== expired
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+http POST /api/v1/auths/sessions/refresh {"refresh_token":"refresh-1","request_id":"<uuid>"}
+socket0 ended
+end session_expired
+== renew
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+http POST /api/v1/auths/sessions/refresh {"refresh_token":"refresh-1","request_id":"<uuid>"}
+socket0 frame 40{"token":"token-9"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-9"}}]
+> server
+heard joined
+event joined
+== renew_ok_margin
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+== renew_500
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+http POST /api/v1/auths/sessions/refresh {"refresh_token":"refresh-1","request_id":"<uuid>"}
+socket0 ended
+heard lost
+event lost
+> pass
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket1 connected
+== forget
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> forget
+> close
+socket0 ended
+heard lost
+event lost
+> pass
+end session_expired
+== expired_later
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> forget
+> pass
+> server
+socket0 frame 3
+> pass
+> server
+socket0 frame 3
+socket0 ended
+end session_expired
+> pass
+== events
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined
+> server
+heard changed "c" "m" BLOCKED
+event changed "c" "m" BLOCKED
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+> server
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+heard changed "c" "m" OUTPUT
+event changed "c" "m" OUTPUT
+> server
+heard changed "c" "m" OUTPUT
+event changed "c" "m" OUTPUT
+> server
+> server
+heard changed "d" "m" READ
+event changed "d" "m" READ
+> server
+heard changed "d" "m" READ
+event changed "d" "m" READ
+> server
+heard changed "d" "m" FINISHED
+event changed "d" "m" FINISHED
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+heard changed "c" "m" FAILED
+event changed "c" "m" FAILED
+> server
+heard changed "c" "m" FAILED
+event changed "c" "m" FAILED
+> server
+> server
+> server
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+> server
+> server
+> server
+> server
+> server
+> server
+> server
+> server
+heard changed "c" "m" FINISHED
+event changed "c" "m" FINISHED
+> server
+> server
+heard changed "c" null FINISHED
+event changed "c" null FINISHED
+> server
+> server
+> server
+== events_before_join
+http GET /ws/socket.io/?EIO=4&transport=websocket
+socket0 connected
+> server
+socket0 frame 40{"token":"token-1"}
+> server
+heard changed "c" "m" BLOCKED
+event changed "c" "m" BLOCKED
+> server
+socket0 frame 3
+> server
+socket0 frame 420["user-join",{"auth":{"token":"token-1"}}]
+> server
+heard joined
+event joined

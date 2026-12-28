@@ -1,0 +1,56 @@
+/// The same tool, run on the build machine with the files of this folder, committed or not.
+namespace tools
+
+priv const HOST: str = "devbox"
+/// Reserved for this tool.
+priv const FAR: str = ".cache/relais-app-build"
+
+/// The files that Git knows or would add, without those deleted from the disk.
+fn sources() -> Vec<str> needs { Machine } fails { Failed } {
+    let known = run("Envoi", "git", ["ls-files", "-coz", "--exclude-standard"])?
+    let deleted: Map<str, bool> = Map.new()
+    for name in run("Envoi", "git", ["ls-files", "-dz"])?.split("\0") { deleted.insert(name.clone(), true) }
+    known.split("\0").filter({ name => !name.is_empty() && !deleted.contains(name.clone()) })
+}
+
+/// Written between quotes for the distant shell.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// Replaces the distant sources, keeps the distant caches, runs the command there, then brings the APK back.
+pub fn remote(args: Vec<str>) needs { Machine } fails { Failed } {
+    let step = "Construction distante"
+    let _ = run(step, "mkdir", ["-p", OUT])?
+    let (list, archive) = ("$OUT/sources.txt", "$OUT/sources.tar")
+    write(step, list, std.bytes.of_str(std.text.join(sources()?, "\n")))?
+    let _ = run(step, "env", ["COPYFILE_DISABLE=1", "tar", "--no-xattrs", "-T", list, "-cf", archive.clone()])?
+    let _ = run(step, "ssh", [HOST, "mkdir -p ~/$FAR"])?
+    let _ = run(step, "scp", ["-q", archive, "$HOST:$FAR/.sources.tar"])?
+    let clean = "find . -type f -not -path './build/*' -not -path './.blood/*' -not -name .sources.tar -delete"
+    let _ = run(step, "ssh", [HOST, "cd ~/$FAR && $clean && tar -xf .sources.tar && rm .sources.tar"])?
+
+    let words = std.text.join(args.map({ a => quoted(a) }), " ")
+    let tools = "export ANDROID_HOME=\"$$HOME/Android/Sdk\" ANDROID_NDK_HOME=\"$$HOME/Android/Sdk/ndk/27.2.12479018\" PATH=\"$$HOME/.blood/bin:$$PATH\""
+    let _ = run(step, "ssh", [HOST, "cd ~/$FAR && $tools && ~/.local/bin/mise exec -- blood run tools.main -- $words"], "", true)?
+    if args[0] == "apk" {
+        let _ = run(step, "scp", ["-q", "$HOST:$FAR/$APK", APK])?
+        shown_apk()?
+    }
+}
+
+/// Reserved for the signature.
+priv const SIGNING: str = ".cache/relais-blood"
+
+/// Sends the APK to the machine that keeps the key, and brings it back signed.
+fn sign_on(host: str) needs { Machine } fails { Failed } {
+    let step = "Signature sur $host"
+    let _ = run(step, "ssh", [host.clone(), "mkdir -p ~/$SIGNING"])?
+    let _ = run(step, "scp", ["-q", UNSIGNED, "$host:$SIGNING/unsigned.apk"])?
+    let signer = "~/Android/Sdk/build-tools/35.0.0/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android"
+    let _ = run(step, "ssh", [host.clone(), "cd ~/$SIGNING && ~/.local/bin/mise exec java@temurin-17.0.21+9 -- $signer --out signed.apk unsigned.apk"])?
+    let _ = run(step, "scp", ["-q", "$host:$SIGNING/signed.apk", APK])?
+}
+
+test "O-003 a word goes whole through the distant shell" {
+    assert quoted("a b") == "'a b'"
+    assert quoted("l'eau") == "'l'\\''eau'"
+}

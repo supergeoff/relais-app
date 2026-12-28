@@ -1,0 +1,164 @@
+/// The two WebSockets of the site: the live signals (socket.io) and the voice link of a call.
+namespace bench
+
+/// How often the site looks at what the driver asked, and how often it pings the live signals.
+priv const TICK_MS: u64 = 20
+priv const PING_MS: u64 = 20000
+priv const MAX_FRAME: u64 = 16 * 1024 * 1024
+
+/// What one reading gave: the texts received, and whether the client is gone.
+priv struct Received { texts: Vec<str> = [], over: bool = false }
+
+priv fn send_frame(mut sock: http.Socket, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, opcode, payload, .None)
+    sock.write_all(out.view_of(), after_ms(10000))?
+}
+
+priv fn send_text(mut sock: http.Socket, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    send_frame(mut sock, 1, std.bytes.of_str(text))?
+}
+
+/// Reads the frames that came, or waits one tick; answers pings and the closing, and gives the texts.
+priv fn receive(mut sock: http.Socket, mut rx: std.bytes.Bytes) -> Received
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, tls.Error } {
+    let out = Received {}
+    try {
+        if sock.read(mut rx, 65536u64, after_ms(1))? == 0 { out.over = true }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            if !(kind is .TimedOut) { fail std.sys.IoError { path, kind } }
+            if !nap(TICK_MS) { out.over = true }
+        }
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => { out.over = true }
+    }
+    loop {
+        let .Frame { frame, consumed } = http.ws_decode_frame(rx.view_of(), MAX_FRAME) else { break }
+        rx.consume(consumed)
+        if frame.opcode == 8 {
+            send_frame(mut sock, 8, frame.payload.view_of())?
+            out.over = true
+            break
+        }
+        if frame.opcode == 9 { send_frame(mut sock, 10, frame.payload.view_of())? }
+        if frame.opcode == 1 { out.texts.push(std.text.from_utf8_lossy(frame.payload.view_of())) }
+    }
+    out
+}
+
+/// What the server answers to one frame of the client, if anything.
+priv fn live_reply(text: str) -> Option<str> {
+    if text.starts_with("40") { return .Some("40{\"sid\":\"banc\"}") }
+    if !text.starts_with("42") || !text.contains("\"user-join\"") { return .None }
+    let at: u64 = 2
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    .Some("43${text[2..at]}[{\"id\":\"u\",\"name\":\"$SITE_ACCOUNT\"}]")
+}
+
+pub fn serve_live(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error } {
+    send_text(mut sock, "0{\"sid\":\"banc\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000}")?
+    let rx = std.bytes.Bytes.new()
+    let joined = false
+    // The next event to tell, once the account is joined.
+    let next: u64 = 0
+    let pinged = std.sys.Clock.now()
+    while !std.tasks.scope_cancelled() {
+        let got = receive(mut sock, mut rx)?
+        for text in got.texts {
+            let .Some(reply) = live_reply(text) else { continue }
+            if reply.starts_with("43") && !joined {
+                joined = true
+                next = site.with { mut s =>
+                    s.joined += 1
+                    s.events.len()
+                }
+            }
+            send_text(mut sock, reply)?
+        }
+        if got.over { return }
+        if joined {
+            let due = site.with { mut s =>
+                let found: Vec<str> = []
+                for i in next..s.events.len() { found.push(s.events[i].clone()) }
+                found
+            }
+            for event in due { send_text(mut sock, event)? }
+            next += due.len()
+        }
+        if std.sys.Clock.now() - pinged >= PING_MS * 1_000_000 {
+            send_text(mut sock, "2")?
+            pinged = std.sys.Clock.now()
+        }
+    }
+}
+
+/// The script of the voice: what is heard is delegated to the chat model, whose answer is then spoken.
+priv fn voice_script(mut r: FakeRealtime, command: std.json.Value, mut responses: u64) {
+    let kind = content(get(command, "type"))
+    let response = "r${responses + 1}"
+    if kind == "bridge.respond" && has(command, "item_id") {
+        r.created(response, .Some(("input_item_id", content(get(command, "item_id")))))
+        r.delegate(response, "call-$response", HEARD)
+    } else if kind == "bridge.respond" {
+        r.created(response, .Some(("call_id", content(get(command, "call_id")))))
+        r.speak(response, ANSWER, 500)
+    } else if kind == "bridge.status" {
+        r.created(response, .None)
+    } else {
+        return
+    }
+    r.done(response, "completed")
+    responses += 1
+}
+
+priv fn flush(mut sock: http.Socket, mut r: FakeRealtime) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let closes = false
+    for said in r.out {
+        match said {
+            .Event { event } => send_text(mut sock, compact(event))?
+            .Close => {
+                // 1000, a normal closing.
+                send_frame(mut sock, 8, [3u8, 0xe8u8])?
+                closes = true
+            }
+        }
+    }
+    r.out.clear()
+    closes
+}
+
+pub fn serve_voice(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error } {
+    let r = FakeRealtime {}
+    let rx = std.bytes.Bytes.new()
+    let opened = false
+    let heard: u64 = 0
+    let responses: u64 = 0
+    while !std.tasks.scope_cancelled() {
+        let got = receive(mut sock, mut rx)?
+        for text in got.texts {
+            let command = parse(text)
+            if !opened {
+                if content(get(command, "type")) != "auth" { return }
+                opened = true
+                r.emit(parse(r#"{"type":"bridge.ready","model":"voix","voice":"banc","sample_rate":24000}"#))
+                continue
+            }
+            let refused = r.refused.len()
+            r.receive(command)
+            if r.refused.len() == refused { voice_script(mut r, command, mut responses) }
+        }
+        if opened && site.with({ mut s => std.mem.replace(mut s.utterance, .None) }) is .Some(said) {
+            heard += 1
+            r.hear("item-$heard", .Some(said.clone()))
+        }
+        // The received commands are not read again.
+        r.received.clear()
+        if flush(mut sock, mut r)? || got.over { return }
+    }
+}

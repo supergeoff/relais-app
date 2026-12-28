@@ -1,0 +1,246 @@
+/// The frames that carry messages and sound over Bluetooth.
+namespace link
+
+pub const VERSION: i64 = 1
+pub const MAX_MESSAGE: u64 = 32768
+
+/// The name the badge advertises, with `SERVICE`.
+pub const NAME: str = "RELAIS"
+pub const SERVICE: str = "6f1d0001-5b0e-4c55-9d0a-3f2b7c1e8a40"
+
+/// Notified by the badge: `VoiceFrame`.
+pub const VOICE: str = "6f1d0002-5b0e-4c55-9d0a-3f2b7c1e8a40"
+
+/// Notified by the badge: fragments of JSON messages.
+pub const TO_PHONE: str = "6f1d0003-5b0e-4c55-9d0a-3f2b7c1e8a40"
+
+/// Written with response by the phone: fragments of JSON messages.
+pub const TO_BADGE: str = "6f1d0004-5b0e-4c55-9d0a-3f2b7c1e8a40"
+
+/// Written without response by the phone: the voice of the answer, `speaker_frame` and `speaker_stop`.
+pub const SPEAKER: str = "6f1d0005-5b0e-4c55-9d0a-3f2b7c1e8a40"
+
+/// IMA ADPCM works by blocks of 20 ms, two samples to a byte.
+pub const BLOCK_SAMPLES: u64 = 320
+pub const BLOCK_BYTES: u64 = 160
+
+const FIRST: u8 = 0x80
+const LAST: u8 = 0x40
+const NUMBER: u8 = 0x3F
+
+/// The header byte and the 3 bytes of the ATT notification or write.
+const OVERHEAD: u64 = 4
+
+const HEADER_BYTES: u64 = 9
+const FRAME_BYTES: u64 = HEADER_BYTES + BLOCK_BYTES
+
+/// At most one second of silence replaces lost frames.
+const MAX_LOST: i32 = 50
+
+const MAX_INDEX: i32 = 88
+const INDEX_MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
+const STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+/// Cuts a message for a link of this MTU. The cut is on bytes, possibly inside a character.
+pub fn fragments(message: str, mtu: u64) -> Vec<Vec<u8>> {
+    let room = if mtu > OVERHEAD { mtu - OVERHEAD } else { 1 }
+    let count = (message.len() + room - 1) / room
+    let out: Vec<Vec<u8>> = []
+    for n in 0..count {
+        let header = n.to_u8() & NUMBER
+        if n == 0 { header |= FIRST }
+        if n == count - 1 { header |= LAST }
+        let fragment: Vec<u8> = [header]
+        for i in n * room..std.num.min(message.len(), (n + 1) * room) {
+            fragment.push(message.byte(i))
+        }
+        out.push(move fragment)
+    }
+    out
+}
+
+/// Puts fragments back together. A broken sequence drops the message under way, nothing else.
+pub struct Reassembly {
+    priv message: Vec<u8>
+    priv next: Option<u8>
+}
+
+pub fn Reassembly.new() -> Reassembly { Reassembly { message: [], next: .None } }
+
+/// The message that this fragment completes.
+pub fn Reassembly.add(mut r: Reassembly, fragment: [u8]) -> Option<str> {
+    if fragment.len() < 2 {
+        r.reset()
+        return .None
+    }
+    let header = fragment[0]
+    let number = header & NUMBER
+    if header & FIRST != 0 {
+        r.message.clear()
+        r.next = .Some(number)
+    }
+    let in_order = if r.next is .Some(next) { next == number } else { false }
+    if !in_order || r.message.len() + fragment.len() - 1 > MAX_MESSAGE {
+        r.reset()
+        return .None
+    }
+    for i in 1..fragment.len() {
+        r.message.push(fragment[i])
+    }
+    r.next = .Some((number + 1) & NUMBER)
+    if header & LAST == 0 { return .None }
+    let text = try std.text.from_utf8_slice(r.message)
+    r.reset()
+    move text.ok()
+}
+pub fn Reassembly.reset(mut r: Reassembly) {
+    r.message.clear()
+    r.next = .None
+}
+
+/// 20 ms of the badge's microphone, with the codec state from before the block.
+@derive(Eq)
+pub struct VoiceFrame {
+    pub turn: u32
+    pub seq: i32
+    pub predictor: i32
+    pub index: i32
+    pub data: Vec<u8>
+}
+
+pub fn VoiceFrame.parse(bytes: [u8]) -> Option<VoiceFrame> {
+    if bytes.len() != FRAME_BYTES || bytes[8].to_i32() > MAX_INDEX { return .None }
+    let data: Vec<u8> = []
+    for i in HEADER_BYTES..FRAME_BYTES {
+        data.push(bytes[i])
+    }
+    .Some(VoiceFrame {
+        turn: little_u16(bytes, 0).to_u32() | (little_u16(bytes, 2).to_u32() << 16),
+        seq: little_u16(bytes, 4).to_i32(),
+        predictor: little_u16(bytes, 6).to_i16().to_i32(),
+        index: bytes[8].to_i32(),
+        data: move data,
+    })
+}
+
+priv fn little_u16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+/// Turns the frames of the takes into PCM. One decoder per link.
+@derive(Copy)
+pub struct VoiceDecoder {
+    priv turn: Option<u32>
+    priv next: i32
+}
+
+pub fn VoiceDecoder.new() -> VoiceDecoder { VoiceDecoder { turn: .None, next: 0 } }
+
+/// PCM 16 kHz, 16 bit little endian, silence before it for lost frames.
+pub fn VoiceDecoder.decode(mut d: VoiceDecoder, frame: VoiceFrame) -> Vec<u8> {
+    let gap = frame.seq.wrapping_sub(d.next) & 0xFFFF
+    let same_take = if d.turn is .Some(turn) { turn == frame.turn } else { false }
+    // Half the range and more is a frame from behind, not a loss.
+    let lost = if same_take && gap < 0x8000 { std.num.min(gap, MAX_LOST) } else { 0 }
+    d.turn = .Some(frame.turn)
+    d.next = frame.seq.wrapping_add(1) & 0xFFFF
+    let pcm: Vec<u8> = Vec.filled(lost.to_u64() * BLOCK_SAMPLES * 2, 0u8)
+    let codec = Adpcm { predictor: frame.predictor, index: frame.index }
+    for sample in codec.decode(frame.data) {
+        pcm.push_u16_le(sample.to_u16())
+    }
+    pcm
+}
+
+/// The state of an IMA ADPCM stream.
+@derive(Copy, Eq, Show)
+pub struct Adpcm {
+    pub predictor: i32 = 0
+    pub index: i32 = 0
+}
+
+pub fn Adpcm.encode(mut a: Adpcm, pcm: [i16]) -> Vec<u8> {
+    assert pcm.len() == BLOCK_SAMPLES
+    let data: Vec<u8> = []
+    for i in 0..BLOCK_BYTES {
+        let low = encode_sample(mut a, pcm[2 * i].to_i32())
+        let high = encode_sample(mut a, pcm[2 * i + 1].to_i32())
+        data.push((low | (high << 4)).to_u8())
+    }
+    data
+}
+pub fn Adpcm.decode(mut a: Adpcm, data: [u8]) -> Vec<i16> {
+    assert data.len() == BLOCK_BYTES
+    let pcm: Vec<i16> = []
+    for byte in data {
+        pcm.push(decode_sample(mut a, byte.to_i32() & 15))
+        pcm.push(decode_sample(mut a, byte.to_i32() >> 4))
+    }
+    pcm
+}
+
+/// The quantizer step, after bringing a wild index back into the table.
+priv fn step_of(mut a: Adpcm) -> i32 {
+    a.index = std.num.clamp(a.index, 0, MAX_INDEX)
+    STEPS[a.index.to_u64()]
+}
+
+priv fn encode_sample(mut a: Adpcm, sample: i32) -> i32 {
+    let step = step_of(mut a)
+    let diff = sample - a.predictor
+    let code: i32 = 0
+    if diff < 0 {
+        code = 8
+        diff = -diff
+    }
+    for bit in [4i32, 2, 1] {
+        if diff >= step {
+            code |= bit
+            diff -= step
+        }
+        step >>= 1
+    }
+    // The encoder follows the decoder, so that both keep the same state.
+    let _ = decode_sample(mut a, code)
+    code
+}
+
+priv fn decode_sample(mut a: Adpcm, code: i32) -> i16 {
+    let step = step_of(mut a)
+    let diff = step >> 3
+    if code & 4 != 0 { diff += step }
+    if code & 2 != 0 { diff += step >> 1 }
+    if code & 1 != 0 { diff += step >> 2 }
+    if code & 8 != 0 { diff = -diff }
+    a.predictor = std.num.clamp(a.predictor + diff, -32768, 32767)
+    a.index = std.num.clamp(a.index + INDEX_MOVES[(code & 7).to_u64()], 0, MAX_INDEX)
+    a.predictor.to_i16()
+}
+
+/// 20 ms of the answer's voice at 16 kHz. The frame carries the state of the codec from before its block.
+pub fn speaker_frame(stream: u32, seq: i32, mut codec: Adpcm, pcm: [i16]) -> Vec<u8> {
+    let frame = header(stream, seq, codec.predictor, codec.index)
+    for byte in codec.encode(pcm) {
+        frame.push(byte)
+    }
+    frame
+}
+
+/// A frame without sound, which stops the voice of the stream.
+pub fn speaker_stop(stream: u32, seq: i32) -> Vec<u8> { header(stream, seq, 0, 0) }
+
+/// The layout of a `VoiceFrame` before its data, with the stream for the take.
+priv fn header(stream: u32, seq: i32, predictor: i32, index: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(stream)
+    out.push_u16_le(seq.to_u16())
+    out.push_u16_le(predictor.to_u16())
+    out.push(index.to_u8())
+    out
+}

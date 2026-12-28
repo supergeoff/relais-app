@@ -1,0 +1,92 @@
+/// What the threads of Android and that of the engine share. The class `App` keeps its handle.
+namespace app
+
+/// The one activity, or each one of a rotation while the former is not yet gone.
+@derive(Copy)
+struct Window { number: u64, activity: droid.Obj, view: droid.Obj }
+
+/// What the activity `number` keeps through a rotation or a restart.
+struct KeptPage { number: u64, saved: Saved }
+
+@derive(Copy)
+struct Instance { number: u64, service: droid.Obj }
+
+/// What only the main thread may do, in the order of the engine.
+enum Chore {
+    /// The view shows the screen again.
+    Draw
+    Ask { activity: u64, code: i32, permissions: Vec<str> }
+    Open { activity: u64, target: External }
+    KeepScreenOn { activity: u64, on: bool }
+    Stop { instance: u64, start_id: i32 }
+    StopSelf { start_id: i32 }
+}
+
+pub struct Shared {
+    ctx: droid.Context
+    sink: std.sync.Sink<Event>
+    /// Taken by the engine when it starts.
+    inbox: Option<std.sync.Channel<Event>>
+    screen: Option<core.ScreenModel>
+    /// The voice, which a loss of focus must stop at once. The engine puts it here.
+    sound: Option<std.sync.Shared<droid.Sound>> = .None
+    dark: bool = false
+    /// Numbers the activities and the instances of the service.
+    count: u64 = 0
+    windows: Vec<Window> = []
+    kept: Vec<KeptPage> = []
+    /// The savings asked by Android, and the last one that the engine has reached.
+    saves: u64 = 0
+    saved: u64 = 0
+    instances: Vec<Instance> = []
+    chores: Vec<Chore> = []
+    /// The permanent notification of the moment: the service shows one before the engine hears of its start.
+    notice: Option<ServiceNotice> = .None
+}
+
+/// Made once, when the process starts.
+pub fn open(ctx: droid.Context) -> u64 {
+    let inbox: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    let sink = inbox.sink()
+    let made = std.hot.try_box_new_shared<Shared>(Shared { ctx, sink: move sink, inbox: .Some(move inbox), screen: .None })
+    let handle: u64 = match move made {
+        .Ok(handle) => handle
+        .Err(back) => {
+            shut(move back)
+            0
+        }
+    }
+    assert handle != 0
+    handle
+}
+
+/// Short and without any call to Java: another thread may be turning here until it can enter.
+pub fn with<R: ?Discard>(handle: u64, f: |mut Shared| -> R from { f }) -> R {
+    loop {
+        if std.hot.try_with_box_mut<Shared, R>(handle, f) is .Some(r) { return r }
+    }
+}
+
+pub fn context(handle: u64) -> droid.Context { with(handle, { mut s => s.ctx }) }
+
+pub fn post(handle: u64, move event: Event) {
+    let sink = with(handle, { mut s => s.sink.share() })
+    let _ = sink.send(move event)
+    sink.release()
+}
+
+priv fn shut(move s: Shared) {
+    let Shared { sink, inbox, sound, .. } = move s
+    sink.release()
+    match move inbox {
+        .Some(open) => open.release()
+        .None => ()
+    }
+    match move sound {
+        .Some(kept) => droid.drop_sound(move kept)
+        .None => ()
+    }
+}
+
+/// What the view draws, and whether the theme is dark.
+pub fn shown(handle: u64) -> (Option<core.ScreenModel>, bool) { with(handle) { mut s => (s.screen.clone(), s.dark) } }

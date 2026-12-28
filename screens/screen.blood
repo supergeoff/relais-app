@@ -1,0 +1,256 @@
+/// Everything that lives on the thread of the View: the last model, the surface, the field of the address and
+/// the screen reader. The contract is that of `BloodView`.
+namespace screens
+
+priv const HINT: str = "https://chat.exemple.fr"
+priv const CAPACITY: u64 = 1024u64
+
+/// What a frame is drawn from.
+struct Shown {
+    model: Option<core.ScreenModel>
+    around: screens.Around
+    editor: ui.android.Editor
+    /// What the taps of the last event asked for.
+    sent: Vec<core.Action> = []
+}
+
+impl ui.App<core.Action> for screens.Shown {
+    fn draw(s: screens.Shown, mut v: ui.View<core.Action>) {
+        if s.model is .Some(model) {
+            screens.draw(model, s.around, s.editor, mut v)
+            return
+        }
+        let back = v.style(ui.Style { bg: .Some(screens.color(screens.theme(s.around.dark).background)) })
+        v.rect("screen", ui.Box { h: .Fill, style: back })
+    }
+
+    fn on(mut s: screens.Shown, action: core.Action, mut _cmds: ui.Cmds<core.Action>) {
+        s.sent.push(action.clone())
+    }
+}
+
+pub struct Screen {
+    surface: ui.android.Surface<core.Action>
+    shown: screens.Shown
+    priv edges: Option<ui.android.Edges> = .None
+    /// The address of the last model, and those typed that the model has not said back.
+    priv told: str = ""
+    priv typed: Vec<str> = []
+    priv reader: Vec<u8> = []
+    priv reading: bool = false
+    priv fonts_bound: bool = false
+    priv dark_window: bool = false
+    /// The actions asked for and not taken yet.
+    pub asked: Vec<core.Action> = []
+}
+
+pub fn Screen.new() -> screens.Screen {
+    let editor = ui.android.Editor { placeholder: HINT, keyboard: .Link, action: .Go }
+    let around = screens.Around {
+        dark: false, insets: ui.Insets {}, page_visit: 0u64, sheet_visit: 0u64, curve: [],
+    }
+    let s = screens.Screen {
+        surface: ui.android.Surface.new<core.Action>(CAPACITY, .Light)
+        shown: screens.Shown { model: .None, around: move around, editor: move editor }
+    }
+    restyle(mut s.shown)
+    s
+}
+
+/// The size and the colors of the native field follow the phone.
+priv fn restyle(mut shown: screens.Shown) {
+    let t = screens.theme(shown.around.dark)
+    let size = ui.android.scaled_size(shown.around.curve.view_of(), 15.0)
+    shown.editor.size = size
+    shown.editor.line_height = size * 1.3
+    shown.editor.height = std.num.max<f32>(48.0, size * 1.3 + 20.0)
+    shown.editor.rgb = t.foreground & 0xFFFFFFu32
+    shown.editor.hint_rgb = t.muted_foreground & 0xFFFFFFu32
+}
+
+/// New content: the lists of a new page or sheet start at their top, and the address of the model goes in the
+/// field unless it is only what was typed there, said back late.
+pub fn Screen.show(mut s: screens.Screen, move model: core.ScreenModel, dark: bool) {
+    let new_page = match s.shown.model { .Some(old) => old.page != model.page, .None => true }
+    if new_page { s.shown.around.page_visit += 1u64 }
+    let new_sheet = match s.shown.model { .Some(old) => old.sheet != model.sheet, .None => true }
+    if new_sheet && model.sheet is .Some(_) { s.shown.around.sheet_visit += 1u64 }
+    if model.address != s.told {
+        let echo = for old in s.typed { if old == model.address { break true } } else { false }
+        if !echo {
+            let end = model.address.len()
+            s.shown.editor.set(model.address.clone(), end, end)
+            s.typed.clear()
+        }
+        s.told = model.address.clone()
+    }
+    if model.address == s.shown.editor.value { s.typed.clear() }
+    s.shown.around.dark = dark
+    restyle(mut s.shown)
+    s.shown.model = .Some(move model)
+    s.surface.inner.window.invalidate()
+}
+
+/// What was just written in the field.
+priv fn typed(mut s: screens.Screen) {
+    s.typed.push(s.shown.editor.value.clone())
+    s.asked.push(.Typed { address: s.shown.editor.value.clone() })
+}
+
+priv fn keep_insets(mut s: screens.Screen, insets: ui.android.Insets) {
+    if !s.surface.set_insets(insets) { return }
+    s.shown.around.insets = ui.Insets {
+        left: insets.left, top: insets.top, right: insets.right, bottom: insets.bottom,
+    }
+    s.surface.inner.window.invalidate()
+}
+
+/// An edit of the native field, or its key Go.
+priv fn edit(mut s: screens.Screen, ev: ui.engine.HostEvent, text: [u8]) {
+    let id = s.surface.inner.window.focused()
+    if ev.kind == ui.android.EV_SUBMIT {
+        if text.len() >= 16u64 && std.bytes.load_u64_le(text, 0u64) == id.bits
+            && std.bytes.load_u64_le(text, 8u64) == s.shown.editor.revision {
+            s.asked.push(.SignIn)
+        }
+        return
+    }
+    let before = s.shown.editor.value.clone()
+    if !(s.shown.editor.receive_checked(id, ev, text) is .Applied) { return }
+    if s.shown.editor.value != before { typed(mut s) }
+    s.surface.inner.window.invalidate()
+}
+
+/// What a screen reader asks beyond a press: to scroll, or to write in the field.
+priv fn reader_action(mut s: screens.Screen, ev: ui.engine.HostEvent, text: [u8]) {
+    if ev.mods != ui.android.SET_TEXT {
+        let _ = s.surface.scroll_page(ev)
+        return
+    }
+    let .Some(node) = s.surface.inner.window.a11y.node(ui.engine.a11y_event_id(ev)) else { return }
+    if !(node.role is .TextField) { return }
+    let value = try { std.text.from_utf8_slice(text)? } catch { std.Malformed => return }
+    let end = value.len()
+    s.shown.editor.set(move value, end, end)
+    typed(mut s)
+    s.surface.inner.window.invalidate()
+}
+
+priv fn frame(mut s: screens.Screen, handle: u64) -> u32 needs { ui.WindowHost } {
+    s.surface.step(s.shown, handle)
+    let editing = s.surface.overlay(s.surface.inner.window.focused())
+    if s.reading { s.reader = s.surface.project_reader([]) }
+    s.surface.show(handle)
+    if editing { 1u32 } else { 0u32 }
+}
+
+/// The body of `blood_android_event`: returns the requests of the reply.
+pub fn Screen.event(mut s: screens.Screen, handle: u64, ev: ui.engine.HostEvent, text: [u8]) -> u32
+    needs { ui.WindowHost } {
+    if !s.fonts_bound {
+        s.fonts_bound = true
+        for i in 0..screens.FACES.len() {
+            let face = screens.FACES[i]
+            let _ = ui.android.font(handle, face.face, screens.FONT_ASSET, face.weight, false)
+        }
+    }
+    if s.dark_window != s.shown.around.dark {
+        s.dark_window = s.shown.around.dark
+        // The host of Android has no theme of its own to tell.
+        s.surface.inner.shell.core.theme = if s.dark_window { .Dark } else { .Light }
+    }
+    let editor_bytes: u32 = 0u32
+    if ev.kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            s.edges = .Some(edges)
+            keep_insets(mut s, edges.combined())
+        }
+    } else if ev.kind == ui.android.EV_IME {
+        // The keyboard is moving: `a` is its height above the navigation bar, in sixteenths of a dp.
+        if s.edges is .Some(edges) {
+            let ime = ui.android.Insets { bottom: edges.navigation.bottom + ev.a.to_f32() / 16.0, ..edges.ime }
+            keep_insets(mut s, ui.android.Edges { ime, ..edges }.combined())
+        }
+    } else if ev.kind == ui.android.EV_TEXT_SCALE {
+        s.shown.around.curve.clear()
+        s.shown.around.curve.push_bytes(text)
+        restyle(mut s.shown)
+        s.surface.inner.window.invalidate()
+    } else if ev.kind == ui.android.EV_ACCESS {
+        s.reading = s.surface.reader_enabled(ev)
+        s.reader.clear()
+    } else if ev.kind == ui.android.EV_ACCESS_ACTION {
+        reader_action(mut s, ev, text)
+    } else if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_SUBMIT {
+        edit(mut s, ev, text)
+    } else if ev.kind == ui.engine.EV_TICK {
+        // The tick also goes to the scene, which ends a long press or a fling.
+        route(mut s, ev)
+        editor_bytes = frame(mut s, handle)
+    } else {
+        route(mut s, ev)
+    }
+    let back = match s.shown.model {
+        .Some(model) => if model.sheet is .Some(_) || model.page != .Home { ui.android.REQ_BACK } else { 0u32 }
+        .None => 0u32
+    }
+    s.surface.requests(editor_bytes, false) | back
+}
+
+priv fn route(mut s: screens.Screen, ev: ui.engine.HostEvent) {
+    ui.android.route(mut s.surface.inner.window, mut s.shown, ev)
+    let sent = move s.shown.sent
+    s.shown.sent = []
+    for action in move sent { s.asked.push(move action) }
+}
+
+/// The body of `blood_android_editor`.
+pub fn Screen.editor(s: screens.Screen, mut out: [u8]) -> u64 {
+    s.shown.editor.write(s.surface, s.surface.inner.window.focused(), mut out)
+}
+
+/// The body of `blood_android_reader`: the size of the projection, copied when it fits.
+pub fn Screen.reader(s: screens.Screen, mut out: [u8]) -> u64 {
+    let len = s.reader.len()
+    if len <= out.len() {
+        for i in 0..len { out[i] = s.reader[i] }
+    }
+    len
+}
+
+/// The messages that the page of `model` shows, in order: the app announces the new ones.
+pub fn said(model: core.ScreenModel) -> Vec<str> {
+    let said: Vec<str> = []
+    match model.page {
+        .Home => {
+            let step = model.home.step
+            if step == .Pair {
+                if model.home.notice is .Some(n) { said.push(n.text.clone()) }
+            } else if core.problem_notice(model.home.notice, model.problem) is .Some(n) {
+                said.push(n.text.clone())
+            }
+            if step != .Ready { sign_in_said(mut said, model) }
+        }
+        .Badge => if !model.has_badge || model.needs_repair || model.associating {
+            if model.pairing_notice is .Some(n) { said.push(n.text.clone()) }
+        } else if model.problem is .Some(problem) {
+            said.push(problem.clone())
+        }
+        .Account => {
+            if model.account is .Expired && model.home.notice is .Some(n) { said.push(n.text.clone()) }
+            sign_in_said(mut said, model)
+        }
+        .Conversation => if core.voice_notice(model.answer, model.has_badge, model.badge_without_voice) is .Some(n) {
+            said.push(n.text.clone())
+        }
+        .Diagnostic => if core.spoken_state(model.trial) is .Some(state) { said.push(state.clone()) }
+        .Help => {}
+    }
+    said
+}
+
+/// The error of a sign-in is under the form, which an account that is in no longer has.
+priv fn sign_in_said(mut said: Vec<str>, model: core.ScreenModel) {
+    if model.account is .In { name: _, server: _ } { return }
+    if model.sign_in_error is .Some(text) { said.push(text.clone()) }
+}

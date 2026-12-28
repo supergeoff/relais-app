@@ -1,0 +1,370 @@
+/// The sound of the call: its rates, and where it is played.
+namespace call
+
+fn sample_at(pcm: [u8], at: u64) -> i16 { (pcm[at].to_u16() | (pcm[at + 1].to_u16() << 8)).to_i16() }
+
+/// From the 16 kHz of the badge to the 24 kHz of the server. It keeps its state from one block to the next.
+@derive(Copy)
+pub struct Resampler {
+    priv read: i64
+    priv written: i64
+    priv previous: i32
+}
+
+pub fn Resampler.new() -> Resampler { Resampler { read: 0, written: 0, previous: 0 } }
+
+/// Linear interpolation is enough for speech that the server only transcribes. Half a sample traps: the
+/// caller checks the length.
+pub fn Resampler.convert(mut r: Resampler, pcm16k: [u8]) -> Vec<u8> {
+    assert pcm16k.len() % 2 == 0
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < pcm16k.len() {
+        let sample = sample_at(pcm16k, at).to_i32()
+        // Positions are counted in thirds of an input sample: an output sample is two thirds long.
+        while r.written * 2 <= r.read * 3 {
+            let third = (r.written * 2 - (r.read - 1) * 3).to_i32()
+            let value = r.previous + (sample - r.previous) * third / 3
+            out.push((value & 0xff).to_u8())
+            out.push(((value >> 8) & 0xff).to_u8())
+            r.written += 1
+        }
+        r.previous = sample
+        r.read += 1
+        at += 2
+    }
+    out
+}
+
+/// Taps of the low-pass filter, at 48 kHz.
+priv const TAPS: u64 = 144
+/// The last samples read, as many as the filter looks at.
+priv const PAST: u64 = 73
+
+/// A windowed sinc that cuts at 7.1 kHz: flat up to 6 kHz, and nothing left above 8 kHz to fold back. Its
+/// gain of 2 makes up for the zeros between the samples at 48 kHz.
+fn low_pass() -> Vec<f64> {
+    let taps: Vec<f64> = []
+    for i in 0..TAPS {
+        let tap = i.to_f64()
+        let x = tap - (TAPS - 1).to_f64() / 2.0
+        let cut = 2.0 * 7100.0 / 48000.0
+        let turn = 2.0 * std.f64.PI * tap / (TAPS - 1).to_f64()
+        let blackman = 0.42 - 0.5 * std.f64.cos(turn) + 0.08 * std.f64.cos(2.0 * turn)
+        taps.push(2.0 * std.f64.sin(std.f64.PI * cut * x) / (std.f64.PI * x) * blackman)
+    }
+    taps
+}
+
+/// From the 24 kHz of the server to the 16 kHz of the badge: twice as many samples, filtered, and one in
+/// three kept.
+pub struct Downsampler {
+    priv taps: Vec<f64>
+    priv past: Vec<i16>
+    priv read: u64
+    priv written: u64
+}
+
+pub fn Downsampler.new() -> Downsampler {
+    Downsampler { taps: low_pass(), past: Vec.filled(PAST, 0i16), read: 0, written: 0 }
+}
+
+/// Half a sample traps: the caller checks the length.
+pub fn Downsampler.convert(mut d: Downsampler, pcm24k: [u8]) -> Vec<i16> {
+    assert pcm24k.len() % 2 == 0
+    let out: Vec<i16> = []
+    let at: u64 = 0
+    while at < pcm24k.len() {
+        d.past[d.read % PAST] = sample_at(pcm24k, at)
+        d.read += 1
+        // Positions are counted at 48 kHz: an output sample is three of them long.
+        while d.written * 3 < d.read * 2 {
+            out.push(d.filtered(d.written * 3))
+            d.written += 1
+        }
+        at += 2
+    }
+    out
+}
+
+fn Downsampler.filtered(d: Downsampler, position: u64) -> i16 {
+    let sum = 0.0
+    // Only the even positions hold a sample.
+    let tap = position % 2
+    while tap < TAPS && tap <= position {
+        sum += d.taps[tap] * d.past[((position - tap) / 2) % PAST].to_f64()
+        tap += 2
+    }
+    // Rounded as Java rounds: a half goes up.
+    std.num.min(std.num.max(std.f64.floor(sum + 0.5), -32768.0), 32767.0).to_i16()
+}
+
+/// What the filter still holds of the last samples. It then starts anew.
+pub fn Downsampler.end(mut d: Downsampler) -> Vec<i16> {
+    let silence: Vec<u8> = Vec.filled(TAPS, 0u8)
+    let rest = d.convert(silence.view_of())
+    d.past = Vec.filled(PAST, 0i16)
+    d.read = 0
+    d.written = 0
+    rest
+}
+
+/// Where the voice is played. No operation waits.
+pub shareable service Speaker {
+    /// Queues PCM 16 bit mono at 24 kHz.
+    fn play(pcm24k: Vec<u8>);
+    /// Drops what is queued and not yet heard.
+    fn stop();
+    /// Samples heard since the speaker was made: it never goes back.
+    fn played_samples() -> i64;
+    /// False when nothing can be heard: there is no audio output.
+    fn available() -> bool;
+}
+
+pub const OUTPUT_RATE: i64 = 24000
+
+/// 100 ms of PCM 16 bit mono.
+pub const OUTPUT_BUFFER: i64 = 4800
+
+priv const STALLED: i64 = 2000000000
+priv const KEPT_OPEN: i64 = 1000000000
+priv const LOOK_AGAIN: i64 = 2000000000
+
+/// The audio outputs, 16 bit mono at 24 kHz. Only opening and closing may take long. An output that broke
+/// fails with `LineLost`.
+pub shareable service Outputs {
+    /// Nothing when there is no output.
+    fn open() -> Option<u64>;
+    /// Bytes that [write] takes without waiting.
+    fn free(line: u64) -> i64 fails { LineLost };
+    /// Samples played since the opening.
+    fn position(line: u64) -> i64 fails { LineLost };
+    fn write(line: u64, pcm: [u8]) fails { LineLost };
+    /// Drops what was not played.
+    fn close(line: u64);
+    /// Whether something could be heard now.
+    fn present() -> bool;
+    /// A monotonic time in nanoseconds.
+    fn nanos() -> i64;
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineLost {}
+
+/// Stands for a missing output: it takes the sound at its real pace and plays nothing.
+@derive(Copy)
+struct Silent {
+    written: i64 = 0
+    played: i64 = 0
+    at: i64 = 0
+}
+
+fn Silent.position(mut s: Silent) -> i64 needs { Outputs } {
+    let now = Outputs.nanos()
+    let elapsed = (now - s.at) * OUTPUT_RATE / 1000000000
+    if s.played + elapsed >= s.written {
+        s.played = s.written
+        s.at = now
+        return s.played
+    }
+    s.played + elapsed
+}
+
+/// The queue of the voice, `LineSpeaker` in the original. Nothing here waits for the sound. Its owner keeps it
+/// under a lock and calls [LineSpeaker.move_on], then, outside the lock, opens and closes what it asks for.
+pub struct LineSpeaker {
+    priv queue: Vec<Vec<u8>>
+    priv offset: u64
+    priv has_line: bool
+    /// The output of the line under way; without one, `silent` stands for it.
+    priv real: Option<u64>
+    priv silent: Silent
+    /// Lines that wait to be closed.
+    priv to_close: Vec<u64>
+    priv stuck: bool
+    priv written: i64
+    priv seen: i64
+    priv moved_at: i64
+    priv drained_at: Option<i64>
+    /// Samples heard on the lines closed before, and the highest count ever given.
+    priv before: i64
+    priv given: i64
+    priv looked_at: Option<i64>
+    priv found: bool
+}
+
+pub fn LineSpeaker.new() -> LineSpeaker {
+    LineSpeaker {
+        queue: [],
+        offset: 0,
+        has_line: false,
+        real: .None,
+        silent: Silent {},
+        to_close: [],
+        stuck: false,
+        written: 0,
+        seen: 0,
+        moved_at: 0,
+        drained_at: .None,
+        before: 0,
+        given: 0,
+        looked_at: .None,
+        found: false,
+    }
+}
+
+pub fn LineSpeaker.play(mut s: LineSpeaker, move pcm24k: Vec<u8>) {
+    if pcm24k.len() >= 2 {
+        let whole = pcm24k.len() - pcm24k.len() % 2
+        pcm24k.truncate(whole)
+        s.queue.push(move pcm24k)
+    }
+}
+
+pub fn LineSpeaker.stop(mut s: LineSpeaker) needs { Outputs } {
+    s.queue.clear()
+    s.offset = 0
+    s.stuck = false
+    let played = s.played_samples()
+    s.leave(played - s.before)
+}
+
+fn LineSpeaker.position(mut s: LineSpeaker) -> i64 needs { Outputs } fails { LineLost } {
+    match s.real {
+        .Some(line) => Outputs.position(line)?
+        .None => s.silent.position()
+    }
+}
+
+pub fn LineSpeaker.played_samples(mut s: LineSpeaker) -> i64 needs { Outputs } {
+    let here: i64 = 0
+    if s.has_line {
+        let found: Result<i64, LineLost> = try s.position()
+        if found is .Ok(position) { here = std.num.clamp(position, 0, s.written) }
+    }
+    s.given = std.num.max(s.given, s.before + here)
+    s.given
+}
+
+/// Looked for again from time to time: an output may be plugged or removed.
+pub fn LineSpeaker.available(mut s: LineSpeaker) -> bool needs { Outputs } {
+    let now = Outputs.nanos()
+    let stale = match s.looked_at {
+        .Some(last) => now - last >= LOOK_AGAIN
+        .None => true
+    }
+    if stale {
+        s.looked_at = .Some(now)
+        s.found = Outputs.present()
+    }
+    s.found
+}
+
+/// Leaves the line, to be closed by the owner: `heard` of its samples count.
+fn LineSpeaker.leave(mut s: LineSpeaker, heard: i64) {
+    s.before += heard
+    s.given = std.num.max(s.given, s.before)
+    s.before = s.given
+    if s.has_line && s.real is .Some(line) { s.to_close.push(line) }
+    s.has_line = false
+    s.real = .None
+    s.written = 0
+    s.drained_at = .None
+}
+
+/// The lines to close, taken out of the queue.
+pub fn LineSpeaker.left(mut s: LineSpeaker) -> Vec<u64> { std.mem.take(mut s.to_close) }
+
+/// Whether an output must be opened: `.Some(true)` with the real one, `.Some(false)` without any.
+pub fn LineSpeaker.wants(s: LineSpeaker) -> Option<bool> {
+    if s.has_line || s.queue.is_empty() { return .None }
+    // After a line that stopped, the voice under way is finished without an output.
+    .Some(!s.stuck)
+}
+
+/// The answer to [LineSpeaker.wants]: the output opened, or nothing to go on without any.
+pub fn LineSpeaker.opened(mut s: LineSpeaker, line: Option<u64>) needs { Outputs } {
+    // A stop may have come meanwhile.
+    if s.queue.is_empty() {
+        if line is .Some(unused) { s.to_close.push(unused) }
+        return
+    }
+    let now = Outputs.nanos()
+    s.has_line = true
+    s.real = line
+    s.silent = Silent { at: now }
+    s.seen = 0
+    s.moved_at = now
+}
+
+/// Moves what fits into the line. True when the last sample queued has just been played.
+pub fn LineSpeaker.move_on(mut s: LineSpeaker) -> bool needs { Outputs } {
+    let moved: Result<bool, LineLost> = try s.advance()
+    match moved {
+        .Ok(drained) => drained
+        .Err(_) => s.lose()
+    }
+}
+
+/// The line is lost. What it held counts as heard: the count still reaches its end.
+fn LineSpeaker.lose(mut s: LineSpeaker) -> bool {
+    let waiting = !s.queue.is_empty()
+    s.leave(s.written)
+    s.stuck = waiting
+    !waiting
+}
+
+fn LineSpeaker.advance(mut s: LineSpeaker) -> bool needs { Outputs } fails { LineLost } {
+    if !s.has_line { return false }
+    let now = Outputs.nanos()
+    let position = s.position()?
+    if position != s.seen || position >= s.written {
+        s.seen = position
+        s.moved_at = now
+    } else if now - s.moved_at >= STALLED {
+        return s.lose()
+    }
+    while !s.queue.is_empty() {
+        let free: i64 = match s.real {
+            .Some(line) => Outputs.free(line)?
+            .None => OUTPUT_BUFFER - (s.written - s.silent.position()) * 2
+        }
+        let room = free - free % 2
+        if room <= 0 { break }
+        let length = std.num.min(s.queue[0].len() - s.offset, room.to_u64())
+        match s.real {
+            .Some(line) => Outputs.write(line, s.queue[0].view_of()[s.offset..s.offset + length])?
+            // The pace starts again from here after a silence.
+            .None => {
+                let _ = s.silent.position()
+                s.silent.written += (length / 2).to_i64()
+            }
+        }
+        s.written += (length / 2).to_i64()
+        s.offset += length
+        s.drained_at = .None
+        if s.offset == s.queue[0].len() {
+            // Nothing else in the queue is empty.
+            s.queue[0].clear()
+            s.queue.retain({ pcm => !pcm.is_empty() })
+            s.offset = 0
+        }
+    }
+    if !s.queue.is_empty() || s.position()? < s.written { return false }
+    let .Some(since) = s.drained_at else {
+        s.drained_at = .Some(now)
+        let said = s.written > 0
+        // The next voice tries the output again.
+        if s.stuck {
+            s.stuck = false
+            s.leave(s.written)
+        }
+        return said
+    }
+    // Opened again for the next voice: the default output may have changed.
+    if now - since >= KEPT_OPEN { s.leave(s.written) }
+    false
+}
+
+/// Nothing is open or queued: [LineSpeaker.move_on] need not be called until the next [LineSpeaker.play].
+pub fn LineSpeaker.rests(s: LineSpeaker) -> bool { !s.has_line && s.queue.is_empty() && s.to_close.is_empty() }

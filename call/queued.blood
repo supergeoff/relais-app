@@ -1,0 +1,87 @@
+/// The thread of `LineSpeaker`: a [LineSpeaker] shared between the task that moves its sound and those
+/// that play into it.
+namespace call
+
+/// How long the thread waits between two steps while there is something to do.
+priv const STEP_NS: u64 = 5000000
+
+pub struct SpeakerQueue {
+    priv speaker: std.sync.Mutex<LineSpeaker>
+    /// One message wakes the thread; closing it ends the thread.
+    priv wake: std.sync.Channel<()>
+}
+
+pub fn SpeakerQueue.new() -> SpeakerQueue {
+    SpeakerQueue { speaker: std.sync.Mutex.new(LineSpeaker.new()), wake: std.sync.Channel.new(1) }
+}
+
+fn SpeakerQueue.wake_up(q: SpeakerQueue) {
+    // A full channel means that the thread is already due.
+    let _ = q.wake.try_send(())
+}
+
+/// Ends [drive_speaker].
+pub fn SpeakerQueue.close(q: SpeakerQueue) { q.wake.close() }
+
+/// One turn of the thread. Opening and closing may take long: they are done outside the lock.
+/// True when the queue rests.
+fn SpeakerQueue.step(q: SpeakerQueue, idle: || -> ()) -> bool needs { Outputs } {
+    q.close_left()
+    if q.speaker.with({ mut s => s.wants() }) is .Some(real) {
+        let line: Option<u64> = if real { Outputs.open() } else { .None }
+        q.speaker.with({ mut s => s.opened(line) })
+    }
+    if q.speaker.with({ mut s => s.move_on() }) { idle() }
+    q.close_left()
+    q.speaker.with({ mut s => s.rests() })
+}
+
+fn SpeakerQueue.close_left(q: SpeakerQueue) needs { Outputs } {
+    let lines = q.speaker.with({ mut s => s.left() })
+    for line in lines { Outputs.close(line) }
+}
+
+/// Moves the sound until [SpeakerQueue.close]; runs in a task. `idle` is told each time the last sample
+/// queued has been played. What is queued at the end is dropped.
+pub fn drive_speaker(q: std.sync.Shared<SpeakerQueue>, idle: || -> ()) needs { Outputs } {
+    q.with({ queue =>
+        loop {
+            if queue.step(idle) {
+                if (try queue.wake.recv()) is .Err { .. } { break }
+            } else {
+                if queue.wake.recv_timeout(STEP_NS) is .Err(.Closed) { break }
+            }
+        }
+        queue.speaker.with({ mut s => s.stop() })
+        queue.close_left()
+    })
+}
+
+/// The speaker of the program. What it does is heard once [drive_speaker] turns.
+pub layer Speaker.Queued(move q: std.sync.Shared<SpeakerQueue>): Speaker needs { Outputs } {
+    defer drop_queue(move q)
+
+    fn play(pcm24k: Vec<u8>) {
+        q.with({ queue =>
+            queue.speaker.with({ mut s => s.play(pcm24k.clone()) })
+            queue.wake_up()
+        })
+    }
+    fn stop() {
+        q.with({ queue =>
+            queue.speaker.with({ mut s => s.stop() })
+            queue.wake_up()
+        })
+    }
+    fn played_samples() -> i64 { q.with({ queue => queue.speaker.with({ mut s => s.played_samples() }) }) }
+    fn available() -> bool { q.with({ queue => queue.speaker.with({ mut s => s.available() }) }) }
+}
+
+/// Gives back one reference to a shared queue.
+pub fn drop_queue(move q: std.sync.Shared<SpeakerQueue>) {
+    std.sync.Shared.release_with(move q) { move queue =>
+        let SpeakerQueue { speaker, wake } = move queue
+        let _ = std.sync.Mutex.into_inner(move speaker)
+        std.sync.Channel.release(move wake)
+    }
+}

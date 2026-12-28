@@ -1,0 +1,419 @@
+/// The screen as `BloodView` drives it: events in, requests, actions and pixels out.
+namespace screens
+
+fn event(kind: u32, a: i32 = 0, b: i32 = 0, mods: u32 = 0u32, t_ns: u64 = 0u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a, b, t_ns }
+}
+
+fn send(mut s: screens.Screen, ev: ui.engine.HostEvent, data: [u8] = []) -> u32 needs { ui.WindowHost } {
+    s.event(0u64, ev, data)
+}
+
+/// A frame, one second after the last one so that no motion is left.
+fn tick(mut s: screens.Screen) -> u32 needs { ui.WindowHost } {
+    let t_ns = s.surface.inner.window.now_ns + 1_000_000_000u64
+    send(mut s, event(ui.engine.EV_TICK, 0, 0, 0u32, t_ns))
+}
+
+/// A phone of `w` by `h` dp that shows `model`.
+fn started(move model: core.ScreenModel, w: i32 = 400, h: i32 = 800, dark: bool = false) -> screens.Screen
+    needs { ui.WindowHost } {
+    let s = screens.Screen.new()
+    s.surface.inner.window.prefer(.Instant)
+    let _ = send(mut s, event(ui.engine.EV_RESIZE, w * 16, h * 16))
+    s.show(move model, dark)
+    let _ = tick(mut s)
+    s
+}
+
+fn shows(mut s: screens.Screen, move model: core.ScreenModel) needs { ui.WindowHost } {
+    s.show(move model, false)
+    let _ = tick(mut s)
+}
+
+fn at(s: screens.Screen, wanted: str, nth: u64 = 0u64) -> screens.Read { node(s.surface.inner.window, wanted, nth) }
+
+fn press(mut s: screens.Screen, x: f32, y: f32, kind: u32) needs { ui.WindowHost } {
+    let t_ns = s.surface.inner.window.now_ns + 1_000_000u64
+    let _ = send(mut s, event(kind, (x * 16.0).to_i32(), (y * 16.0).to_i32(), 0u32, t_ns))
+    let _ = tick(mut s)
+}
+
+fn touch(mut s: screens.Screen, wanted: str) needs { ui.WindowHost } {
+    let n = at(s, wanted)
+    press(mut s, n.x + n.w / 2.0, n.y + n.h / 2.0, ui.engine.EV_DOWN)
+    press(mut s, n.x + n.w / 2.0, n.y + n.h / 2.0, ui.engine.EV_UP)
+}
+
+/// Where the quads of the color `argb` are, in the last frame.
+fn painted(s: screens.Screen, argb: u32) -> Vec<ui.Rect> {
+    let c = screens.color(argb)
+    let want = [c.r * c.a, c.g * c.a, c.b * c.a, c.a]
+    let out: Vec<ui.Rect> = []
+    let quads = s.surface.inner.shell.core.fb.quads.view_of()
+    for i in 0..quads.len() {
+        let fill = std.simd.f16x4.to_array(quads[i].fill)
+        let same = for j in 0..4u64 { if (fill[j].to_f32() - want[j]).abs() > 0.004 { break false } } else { true }
+        if !same { continue }
+        let r = std.simd.f32x4.to_array(quads[i].rect)
+        out.push(ui.Rect { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] })
+    }
+    out
+}
+
+/// A curve where every sp is `factor` dp.
+fn curve(factor: f32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..101u64 {
+        let bits = std.f32.to_bits(i.to_f32() * factor)
+        for j in 0u32..4u32 { bytes.push(((bits >> (j * 8u32)) & 255u32).to_u8()) }
+    }
+    bytes
+}
+
+/// The four rectangles of `EV_EDGES`: status bar, navigation bar, cutout and keyboard.
+fn edges(values: [u32; 16]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..16u64 {
+        let v = values[i] * 16u32
+        for j in 0u32..4u32 { bytes.push(((v >> (j * 8u32)) & 255u32).to_u8()) }
+    }
+    bytes
+}
+
+/// The descriptor of the focused field, as `blood_android_editor` gives it.
+fn field_bytes(s: screens.Screen) -> Vec<u8> {
+    let none: [u8; 0] = []
+    let out: Vec<u8> = []
+    let empty = Vec.filled(s.editor(mut none), 0u8)
+    out.push_bytes(empty.view_of())
+    let _ = s.editor(mut out)
+    out
+}
+
+/// The payload of `EV_EDIT` and `EV_SUBMIT`: the id and revision of the descriptor, then the text.
+fn payload(descriptor: [u8], text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(descriptor[0u64..16u64])
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
+}
+
+fn write_in(mut s: screens.Screen, text: str) needs { ui.WindowHost } {
+    let data = payload(field_bytes(s).view_of(), text)
+    let end = text.len().to_i32()
+    let _ = send(mut s, event(ui.android.EV_EDIT, end, end), data.view_of())
+    let _ = tick(mut s)
+}
+
+test "A-276 before the first model only the background is drawn" {
+    provide { ui.WindowHost } {
+        let s = screens.Screen.new()
+        let _ = send(mut s, event(ui.engine.EV_RESIZE, 400 * 16, 800 * 16))
+        let requests = tick(mut s)
+        assert (requests & ui.android.REQ_BACK) == 0u32
+        assert texts(s.surface.inner.window) == []
+        assert painted(s, screens.theme(false).background).len() == 1u64
+    }
+}
+
+test "A-227 Back is kept while a sheet is open or away from home" {
+    provide { ui.WindowHost } {
+        let s = started(sample(.Home))
+        assert (tick(mut s) & ui.android.REQ_BACK) == 0u32
+        shows(mut s, sample(.Help))
+        assert (tick(mut s) & ui.android.REQ_BACK) != 0u32
+        let model = sample(.Home)
+        model.sheet = .Some(.Model)
+        shows(mut s, move model)
+        assert (tick(mut s) & ui.android.REQ_BACK) != 0u32
+    }
+}
+
+test "A-236 A-277 the pressed color shows under the finger, on a button, a line and a choice" {
+    provide { ui.WindowHost } {
+        let light = screens.theme(false)
+        let s = started(signed_out())
+        assert painted(s, light.primary_pressed).len() == 0u64
+        let button = at(s, "b:Se connecter")
+        press(mut s, button.x + button.w / 2.0, button.y + button.h / 2.0, ui.engine.EV_DOWN)
+        assert painted(s, light.primary_pressed).len() == 1u64
+        press(mut s, button.x + button.w / 2.0, button.y + button.h / 2.0, ui.engine.EV_UP)
+        assert painted(s, light.primary_pressed).len() == 0u64
+        assert s.asked == [.SignIn]
+
+        let home = started(sample(.Home))
+        let line = at(home, "b:Aide Réglages du téléphone")
+        press(mut home, line.x + 30.0, line.y + line.h / 2.0, ui.engine.EV_DOWN)
+        assert painted(home, light.accent).len() == 1u64
+
+        let sheet = started(choosing(.Model, .Loading))
+        let choice = at(sheet, "r:Celui de mon compte*")
+        press(mut sheet, choice.x + 30.0, choice.y + choice.h / 2.0, ui.engine.EV_DOWN)
+        assert painted(sheet, light.accent).len() == 1u64
+
+        let back = started(sample(.Help))
+        let arrow = at(back, "b:Retour")
+        press(mut back, arrow.x + 24.0, arrow.y + 24.0, ui.engine.EV_DOWN)
+        assert painted(back, light.accent).len() == 1u64
+    }
+}
+
+/// Whether one quad of `argb` is the visible 36 dp of the button `wanted`.
+fn faced(s: screens.Screen, wanted: str, argb: u32) -> bool {
+    let n = at(s, wanted)
+    for r in painted(s, argb) {
+        if r.x == n.x && r.y == n.y + 6.0 && r.w == n.w && r.h == 36.0 && n.h == 48.0 { return true }
+    }
+    false
+}
+
+test "A-277 the three kinds of button are 36 dp to the eye in 48 dp to the finger" {
+    provide { ui.WindowHost } {
+        let light = screens.theme(false)
+        let badge = started(sample(.Badge))
+        assert faced(badge, "b:Oublier", light.destructive_surface)
+        let account = started(sample(.Account))
+        assert faced(account, "b:Se déconnecter", light.secondary)
+        let out = started(signed_out())
+        assert faced(out, "b:Se connecter", light.primary)
+    }
+}
+
+test "A-247 the field is a link keyboard with the key Go, which signs in" {
+    provide { ui.WindowHost } {
+        let s = started(signed_out())
+        touch(mut s, "f:Adresse d'Open WebUI")
+        assert (tick(mut s) & ui.android.REQ_WANTS_KEYBOARD) != 0u32
+        let d = field_bytes(s)
+        assert std.bytes.load_u32_le(d.view_of(), 72u64) == 3u32
+        assert std.bytes.load_u32_le(d.view_of(), 76u64) == 5u32
+        write_in(mut s, "h")
+        write_in(mut s, "ht")
+        assert s.asked == [.Typed { address: "h" }, .Typed { address: "ht" }]
+        let _ = send(mut s, event(ui.android.EV_SUBMIT), payload(field_bytes(s).view_of(), "").view_of())
+        assert s.asked[s.asked.len() - 1u64] == .SignIn
+    }
+}
+
+/// The color of the text `wanted` in the last frame.
+fn ink(s: screens.Screen, wanted: str) -> u32 {
+    let fb = s.surface.inner.shell.core.fb
+    let text: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { s.surface.inner.window.slab.v.decl.bytes.view_of() }
+    for run in fb.runs {
+        let from = run.byte_off.to_u64()
+        if std.text.from_utf8_lossy(text[from..from + run.byte_len.to_u64()]) != wanted { continue }
+        return (run.rgba[3u64].to_u32() << 24u32) | (run.rgba[0u64].to_u32() << 16u32)
+            | (run.rgba[1u64].to_u32() << 8u32) | run.rgba[2u64].to_u32()
+    }
+    0u32
+}
+
+test "A-247 the example of the empty field is muted, and what is typed is not" {
+    provide { ui.WindowHost } {
+        let light = screens.theme(false)
+        let s = started(signed_out())
+        assert ink(s, "https://chat.exemple.fr") == light.muted_foreground
+        touch(mut s, "f:Adresse d'Open WebUI")
+        write_in(mut s, "h")
+        assert s.shown.editor.rgb == (light.foreground & 0xFFFFFFu32)
+        press(mut s, 5.0, 5.0, ui.engine.EV_DOWN)
+        press(mut s, 5.0, 5.0, ui.engine.EV_UP)
+        assert ink(s, "h") == light.foreground
+    }
+}
+
+test "A-247 the address of the model does not undo what is being typed" {
+    provide { ui.WindowHost } {
+        let s = started(signed_out())
+        touch(mut s, "f:Adresse d'Open WebUI")
+        write_in(mut s, "h")
+        write_in(mut s, "ht")
+        // The model is late: first as before the typing, then as after its first letter.
+        shows(mut s, signed_out())
+        assert s.shown.editor.value == "ht"
+        let late = signed_out()
+        late.address = "h"
+        shows(mut s, move late)
+        assert s.shown.editor.value == "ht"
+        let other = signed_out()
+        other.address = "https://autre.exemple.fr"
+        shows(mut s, move other)
+        assert s.shown.editor.value == "https://autre.exemple.fr"
+    }
+}
+
+test "A-229 opening a sheet keeps the scroll of the page, and the sheet starts at its top" {
+    provide { ui.WindowHost } {
+        let s = started(sample(.Conversation), 400, 400)
+        let top = at(s, "b:Modèle Celui de mon compte").y
+        s.surface.inner.window.input(mut s.shown, .Wheel { x: 200.0, y: 200.0, dx: 0.0, dy: 40.0 })
+        let _ = tick(mut s)
+        let moved = at(s, "t:Bip").y
+        assert moved < top + 100.0
+        let open = sample(.Conversation)
+        open.sheet = .Some(.Model)
+        shows(mut s, move open)
+        let title = at(s, "h:Modèle des nouvelles conversations").y
+        shows(mut s, sample(.Conversation))
+        assert at(s, "t:Bip").y == moved
+        let again = sample(.Conversation)
+        again.sheet = .Some(.Model)
+        shows(mut s, move again)
+        assert at(s, "h:Modèle des nouvelles conversations").y == title
+    }
+}
+
+/// The 1 dp rules of the last frame between `above` and `below`.
+fn rules(s: screens.Screen, above: f32, below: f32) -> u64 {
+    let n: u64 = 0
+    for r in painted(s, screens.theme(false).border) {
+        if r.h == 1.0 && r.y >= above && r.y < below { n += 1u64 }
+    }
+    n
+}
+
+test "A-266 A-267 A-268 a rule parts the line of the trial from what is under it" {
+    provide { ui.WindowHost } {
+        let states: [(core.TrialState, str, str); 5] = [
+            (.Talking { level: 0 }, "t:Le micro du téléphone est ouvert", "i:Niveau du micro"),
+            (.Thinking, "t:Réponse en cours…", "b:Annuler"),
+            (.Waiting, "t:À valider dans Open WebUI", "b:Annuler"),
+            (.Done { said: "a", said_ms: 1, answer: "b", answer_ms: 1 }, "t:Appel vocal", "t:a"),
+            (.Failed { text: "Échec" }, "t:Échec", "b:Fermer"),
+        ]
+        for (trial, last, first) in move states {
+            let s = started(diagnosing(move trial))
+            let above = at(s, last)
+            assert rules(s, above.y + above.h, at(s, first).y) == 1u64
+        }
+    }
+}
+
+test "A-255 the line of the switch has 6 dp above and below, as that of a button" {
+    provide { ui.WindowHost } {
+        let s = started(sample(.Badge))
+        let title = at(s, "t:Garder la liaison")
+        let battery = at(s, "t:Batterie")
+        assert rules(s, title.y + 50.0, title.y + 51.0) == 1u64 && battery.y > title.y + 51.0
+    }
+}
+
+test "A-277 sizes follow the sp curve, and controls grow when their label wraps" {
+    provide { ui.WindowHost } {
+        let s = started(sample(.Badge))
+        let small = at(s, "t:Batterie").h
+        let _ = send(mut s, event(ui.android.EV_TEXT_SCALE), curve(2.0).view_of())
+        let _ = tick(mut s)
+        assert at(s, "t:Batterie").h == small * 2.0
+
+        let wide = started(sample(.Conversation), 240, 2000)
+        let _ = send(mut wide, event(ui.android.EV_TEXT_SCALE), curve(2.0).view_of())
+        let _ = tick(mut wide)
+        assert at(wide, "r:Bip, Téléphone").h > 48.0
+
+        let trial = started(diagnosing(.Failed { text: "x" }), 240, 2000)
+        let _ = send(mut trial, event(ui.android.EV_TEXT_SCALE), curve(2.0).view_of())
+        let _ = tick(mut trial)
+        assert at(trial, "b:Parler encore").h > 48.0
+    }
+}
+
+test "A-234 the word of the pill stays on one line" {
+    provide { ui.WindowHost } {
+        let model = sample(.Home)
+        model.home.pill = core.Pill { word: "Un état au nom vraiment beaucoup trop long pour la ligne", tone: .Danger }
+        let s = started(move model, 240, 800)
+        let word = at(s, "t:Un état au nom vraiment beaucoup trop long pour la ligne")
+        assert word.h < 15.0 && word.x + word.w <= 240.0
+    }
+}
+
+test "A-231 A-278 the insets and the moving keyboard leave the page and the sheet free" {
+    provide { ui.WindowHost } {
+        let s = started(sample(.Home))
+        let bars = edges([0, 30, 0, 0, 0, 0, 0, 40, 20, 0, 30, 0, 0, 0, 0, 0])
+        let _ = send(mut s, event(ui.android.EV_EDGES), bars.view_of())
+        let _ = tick(mut s)
+        let name = at(s, "h:RELAIS")
+        assert name.y >= 42.0 && name.x >= 70.0
+        assert s.shown.around.insets == ui.Insets { left: 20.0, top: 30.0, right: 30.0, bottom: 40.0 }
+        let _ = send(mut s, event(ui.android.EV_IME, 300 * 16))
+        assert s.shown.around.insets.bottom == 340.0
+        let _ = send(mut s, event(ui.android.EV_IME, 0))
+        assert s.shown.around.insets.bottom == 40.0
+        let open = sample(.Home)
+        open.sheet = .Some(.Model)
+        shows(mut s, move open)
+        let choice = at(s, "r:Celui de mon compte*")
+        assert choice.x >= 36.0 && choice.x + choice.w <= 354.0
+    }
+}
+
+test "A-278 a long sheet takes the whole height that the bars leave" {
+    provide { ui.WindowHost } {
+        let ids: Vec<str> = []
+        for i in 0..30u64 { ids.push("modèle ${i}") }
+        let s = started(choosing(.Model, .Listed { ids: move ids }))
+        let bars = edges([0, 30, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 0])
+        let _ = send(mut s, event(ui.android.EV_EDGES), bars.view_of())
+        let _ = tick(mut s)
+        assert at(s, "h:Modèle des nouvelles conversations").y == 30.0 + 20.0
+    }
+}
+
+test "A-276 the screen reader gets the page, and writes in the field" {
+    provide { ui.WindowHost } {
+        let s = started(signed_out(), 400, 800, true)
+        let none: [u8; 0] = []
+        assert s.reader(mut none) == 0u64
+        let _ = send(mut s, event(ui.android.EV_ACCESS, 1))
+        let _ = tick(mut s)
+        let len = s.reader(mut none)
+        assert len > 0u64
+        let out = Vec.filled(len, 0u8)
+        assert s.reader(mut out) == len
+        let nodes: Vec<ui.engine.A11yNode> = []
+        ui.ios.visible(s.surface.inner.window, mut nodes)
+        let field = for n in nodes { if n.role == 8u8 { break n.id } } else { 0u64 }
+        assert field != 0u64
+        let target = event(ui.android.EV_ACCESS_ACTION, (field & 0xFFFFFFFFu64).to_u32().to_i32(),
+            (field >> 32u64).to_u32().to_i32(), ui.android.SET_TEXT)
+        let _ = send(mut s, target, std.bytes.of_str("chat.exemple.fr").view_of())
+        assert s.asked == [.Typed { address: "chat.exemple.fr" }]
+        assert s.shown.editor.value == "chat.exemple.fr"
+    }
+}
+
+test "A-233 the messages of a page are listed in order, the state of the trial too" {
+    assert screens.said(sample(.Home)) == []
+    assert screens.said(sample(.Help)) == []
+    assert screens.said(diagnosing(.Idle)) == []
+    assert screens.said(diagnosing(.Talking { level: 0 })) == []
+    assert screens.said(diagnosing(.Thinking)) == ["Réponse en cours…"]
+    assert screens.said(diagnosing(.Waiting)) == ["À valider dans Open WebUI"]
+    let done: core.TrialState = .Done { said: "Bonjour", said_ms: 1300, answer: "Salut", answer_ms: 2500 }
+    assert screens.said(diagnosing(move done)) == ["Réussi"]
+    assert screens.said(diagnosing(.Failed { text: "Pas de réseau" })) == ["Pas de réseau"]
+
+    let model = waiting_browser()
+    model.home.notice = .Some(core.NoticeText { text: "Version.", tone: .Warning })
+    model.sign_in_error = .Some("Aucun navigateur.")
+    assert screens.said(model) == ["Version.", "Aucun navigateur."]
+    model.page = .Account
+    model.account = .Expired
+    assert screens.said(model) == ["Version.", "Aucun navigateur."]
+    model.page = .Conversation
+    model.answer = .Badge
+    model.badge_without_voice = true
+    model.has_badge = true
+    assert screens.said(model).len() == 1u64
+
+    let lost = sample(.Badge)
+    lost.needs_repair = true
+    lost.pairing_notice = .Some(core.NoticeText { text: "Associe-le.", tone: .Danger })
+    lost.problem = .Some("Active le Bluetooth.")
+    assert screens.said(lost) == ["Associe-le."]
+    lost.needs_repair = false
+    assert screens.said(lost) == ["Active le Bluetooth."]
+}

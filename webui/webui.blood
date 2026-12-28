@@ -1,0 +1,916 @@
+/// The HTTP requests to Open WebUI. They fail with `.Unreachable` without network, `.SessionExpired` when the
+/// session says so, and `.Server` for a refusal: a chat that does not exist answers 401.
+/// An object read on the server keeps the order of its keys and the exact text of its numbers.
+namespace webui
+
+/// What every request needs.
+pub bundle Web = { net.Http, net.Time, net.Ids, net.Pause, account.Session, Memory }
+
+/// What stays from one request to the next.
+pub shareable service Memory {
+    /// A non-empty session id makes the answer run in the background. It is made at the first call.
+    fn session_id() -> str;
+    /// The language of the device, as a tag such as `en-US`.
+    fn language() -> str;
+    /// The answers stopped by [cancel]: the server does not record it.
+    fn is_stopped(message_id: str) -> bool;
+    /// Marks these answers and returns those that were not marked yet.
+    fn stop(message_ids: Vec<str>) -> Vec<str>;
+    fn unstop(message_ids: Vec<str>);
+}
+
+struct Kept {
+    session: Option<str> = .None
+    stopped: Set<str> = Set.new()
+}
+
+/// The memory of the running program.
+pub layer webui.Memory.Live(tag: str): webui.Memory needs { net.Ids } {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+
+    fn session_id() -> str {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            if k.session is .None { k.session = .Some(net.Ids.uuid()) }
+            (k.session ?? "").clone()
+        })
+    }
+
+    fn language() -> str { tag.clone() }
+
+    fn is_stopped(message_id: str) -> bool {
+        std.sync.Shared.with_mutex(kept, { mut k => k.stopped.contains(message_id.clone()) })
+    }
+
+    fn stop(message_ids: Vec<str>) -> Vec<str> {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let added: Vec<str> = []
+            for id in message_ids {
+                if k.stopped.insert(id.clone()) { added.push(id.clone()) }
+            }
+            added
+        })
+    }
+
+    fn unstop(message_ids: Vec<str>) {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            for id in message_ids { let _ = k.stopped.remove(id.clone()) }
+        })
+    }
+}
+
+/// `listed` is all the server has; `usable` leaves out what a call cannot or should not take.
+pub struct Models {
+    pub listed: Vec<str>
+    pub usable: Vec<str>
+    pub chosen: Option<str>
+    /// The default choices that were passed over, with why.
+    pub discarded: Vec<Discarded>
+}
+
+pub struct Discarded { pub model: str, pub why: str }
+
+/// `last_read_at` is 0 for a chat never read.
+@derive(Eq)
+pub struct ChatSummary { pub id: str, pub title: str, pub updated_at: i64, pub last_read_at: i64 }
+
+@derive(Eq)
+pub struct Added { pub chat_id: str, pub message_id: str }
+
+/// What a call is opened with.
+@derive(Eq)
+pub struct CallTarget { pub model: str, pub machine: Option<str> }
+
+@derive(Eq)
+pub enum AskResult { Asked { chat_id: str, message_id: str }, Busy, Unsupported }
+
+@derive(Eq)
+pub struct Progress { pub text: str, pub state: AnswerState }
+
+/// The follow-up of one answer, from one reading to the next.
+pub struct Follow {
+    pub chat_id: str
+    pub message_id: str
+    priv started: Option<i64> = .None
+    priv failing_since: Option<i64> = .None
+    priv last: Option<Progress> = .None
+    priv idle: i64 = 0
+}
+
+pub struct Polled {
+    pub follow: Follow
+    /// What changed since the last reading.
+    pub progress: Option<Progress>
+    /// The wait before the next reading; nothing once the answer is over.
+    pub again_ms: Option<i64>
+}
+
+/// A stop asked to the server, which is not over until its answers show it.
+pub struct Cancelling {
+    pub chat_id: str
+    pub targets: Vec<str>
+    /// When to give up, in `net.Now.ticks_ms`: 15 s after [cancel] began.
+    pub deadline_ms: i64
+}
+
+pub const NEW_TITLE: str = "New Chat"
+
+const POLL_MS: i64 = 700
+const SLOW_POLL_MS: i64 = 2_000
+const PATIENCE_MS: i64 = 30_000
+const CANCEL_MS: i64 = 15_000
+
+/// One request: a `GET` without body, else a `POST`.
+fn exchange(path: str, body: Option<std.json.Value>) -> std.json.Value needs { Web } fails { net.Problem } {
+    let token = account.Session.token(30)?
+    let url = "${account.Session.server()?}$path"
+    let method: net.Method = .Get
+    let sent: Option<str> = .None
+    if body is .Some(value) {
+        method = .Post
+        sent = .Some(compact(value))
+    }
+    let reply = account.send(net.Request { method, url, bearer: .Some(token), body: sent })?
+    if reply.status != 200 { fail net.Problem.Server { status: reply.status } }
+    let .Some(json) = net.read_json(reply.text) else { fail net.Problem.Server { status: reply.status } }
+    json
+}
+
+fn read(path: str) -> std.json.Value needs { Web } fails { net.Problem } {
+    exchange(path, .None)?
+}
+
+fn write(path: str, move body: std.json.Value) -> std.json.Value needs { Web } fails { net.Problem } {
+    exchange(path, .Some(move body))?
+}
+
+fn is_passing(problem: net.Problem) -> bool {
+    match problem {
+        .Unreachable { .. } => true,
+        .Server { status } => status >= 500,
+        .SessionExpired | .Broken => false,
+    }
+}
+
+fn is_refusal(problem: net.Problem) -> bool {
+    match problem {
+        .Unreachable { .. } | .Server { .. } => true,
+        .SessionExpired | .Broken => false,
+    }
+}
+
+
+/// A write whose reply is lost may have arrived. `find` reads it back; when it is not there, `post` is sent
+/// once more, the same. When `find` cannot read, nothing is sent again.
+fn delivered<S, T: std.Clone>(
+    move state: S,
+    find: (mut S) -> Result<Option<T>, net.Problem>,
+    post: S -> Result<T, net.Problem>,
+) -> T fails { net.Problem } {
+    let lost = match post(state) {
+        .Ok(value) => return value.clone(),
+        .Err(problem) => problem,
+    }
+    if !is_passing(lost) { fail lost }
+    if found(find(mut state), lost)? is .Some(value) { return value.clone() }
+    let again = match post(state) {
+        .Ok(value) => return value.clone(),
+        .Err(problem) => problem,
+    }
+    // Refused when the first one arrived after the reading.
+    if !is_refusal(again) { fail again }
+    let .Some(value) = found(find(mut state), again)? else { fail again }
+    value
+}
+
+/// What was read; when it could not be read, the failure of the write.
+fn found<T: std.Clone>(read: Result<Option<T>, net.Problem>, failure: net.Problem) -> Option<T> fails { net.Problem } {
+    match read {
+        .Ok(value) => value.clone(),
+        .Err(problem) => if is_refusal(problem) { fail failure } else { fail problem },
+    }
+}
+
+/// A write that must not happen twice. Only one that never left is sent again. Without a reply, `find` reads
+/// the server back a few times: the first request may still be on its way.
+fn once<T: std.Clone>(find: () -> Result<Option<T>, net.Problem>, post: () -> Result<T, net.Problem>) -> T needs { net.Pause } fails { net.Problem } {
+    let sent = post()
+    let never_left = match sent {
+        .Ok(_) => false,
+        .Err(problem) => problem == (net.Problem.Unreachable { unsent: true }),
+    }
+    if never_left { sent = post() }
+    let lost = match sent {
+        .Ok(value) => return value.clone(),
+        .Err(problem) => problem,
+    }
+    if !is_passing(lost) || lost == (net.Problem.Unreachable { unsent: true }) { fail lost }
+    for pause in [1_000i64, 2_000, 2_000] {
+        net.Pause.sleep(pause)
+        match find() {
+            .Ok(value) => if value is .Some(seen) { return seen.clone() },
+            .Err(problem) => if !is_refusal(problem) { fail problem },
+        }
+    }
+    fail lost
+}
+
+/// An id as one part of a path, encoded as Java's `URLEncoder` does.
+fn segment(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '*' || b == '_' {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex(b / 16))
+            out.push_byte(hex(b % 16))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn hex(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+fn chat_path(id: str) -> str { "/api/v1/chats/${segment(id)}" }
+
+/// A text without its outer spaces, when something remains.
+fn word(v: std.json.Value) -> Option<str> {
+    let s = trimmed(v.as_str()?)
+    if s.is_empty() { Option.None } else { Option.Some(s) }
+}
+
+fn word_at(v: std.json.Value, name: str) -> Option<str> {
+    word(field(v, name))
+}
+
+/// The `id` of each object that has one.
+fn ids_of(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in objects(list) {
+        if account.string(item, "id") is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+pub fn config() -> std.json.Value needs { Web } fails { net.Problem } {
+    object_of(read("/api/config")?)
+}
+
+pub fn settings() -> std.json.Value needs { Web } fails { net.Problem } {
+    object_of(field(read("/api/v1/users/user/settings")?, "ui"))
+}
+
+/// The models of the server by id, in its order.
+fn entries() -> Map<str, std.json.Value> needs { Web } fails { net.Problem } {
+    let out = Map.new<str, std.json.Value>()
+    for model in objects(field(read("/api/models")?, "data")) {
+        if word_at(model, "id") is .Some(id) { let _ = out.insert(id, model.clone()) }
+    }
+    out
+}
+
+fn entry_of(entries: Map<str, std.json.Value>, id: str) -> std.json.Value {
+    entries.lookup(id) ?? .Null
+}
+
+fn meta_of(entry: std.json.Value) -> std.json.Value {
+    field(field(entry, "info"), "meta")
+}
+
+fn is_hidden(entries: Map<str, std.json.Value>, id: str) -> bool {
+    flag(field(meta_of(entry_of(entries, id)), "hidden")) == .Some(true)
+}
+
+/// The server's models, and the default choice: the account's first default, else the server's, else the
+/// first one listed. A default must be listed and not hidden. An `agent:` model needs a machine. Without
+/// `choose`, the defaults are not asked for.
+pub fn models(choose: bool) -> Models needs { Web } fails { net.Problem } {
+    let listed = entries()?
+    choice(listed, choose)?
+}
+
+fn choice(entries: Map<str, std.json.Value>, choose: bool) -> Models needs { Web } fails { net.Problem } {
+    let listed: Vec<str> = []
+    let usable: Vec<str> = []
+    for id in entries.keys_view() {
+        listed.push(id.clone())
+        if !is_hidden(entries, id) && !id.starts_with("agent:") { usable.push(id.clone()) }
+    }
+    let discarded: Vec<Discarded> = []
+    let chosen: Option<str> = .None
+    if choose {
+        let account_defaults: Vec<str> = []
+        for item in items(field(settings()?, "models")) {
+            if word(item) is .Some(id) { account_defaults.push(id) }
+        }
+        chosen = first_usable(entries, account_defaults, mut discarded)
+        if chosen is .None {
+            let server_defaults: Vec<str> = []
+            for part in (word_at(config()?, "default_models") ?? "").split(",") {
+                let id = trimmed(part)
+                if !id.is_empty() { server_defaults.push(id) }
+            }
+            chosen = first_usable(entries, server_defaults, mut discarded)
+        }
+        if chosen is .None && usable.len() > 0 { chosen = .Some(usable[0].clone()) }
+    }
+    Models { listed, usable, chosen, discarded }
+}
+
+fn first_usable(entries: Map<str, std.json.Value>, preferences: Vec<str>, mut discarded: Vec<Discarded>) -> Option<str> {
+    for id in preferences {
+        let why = if id.starts_with("agent:") {
+            "agent"
+        } else if !entries.contains(id.clone()) {
+            "absent de la liste"
+        } else if is_hidden(entries, id) {
+            "caché"
+        } else {
+            return .Some(id.clone())
+        }
+        let known = false
+        for d in discarded {
+            if d.model == id { known = true }
+        }
+        if !known { discarded.push(Discarded { model: id.clone(), why }) }
+    }
+    .None
+}
+
+/// The last chats, with the pinned ones and those in a folder.
+pub fn recent(limit: i64) -> Vec<ChatSummary> needs { Web } fails { net.Problem } {
+    let out: Vec<ChatSummary> = []
+    for item in objects(read("/api/v1/chats/?page=1&limit=$limit&include_pinned=true&include_folders=true")?) {
+        let .Some(id) = account.string(item, "id") else { continue }
+        out.push(ChatSummary {
+            id,
+            title: account.string(item, "title") ?? "",
+            updated_at: account.long(item, "updated_at") ?? 0,
+            last_read_at: account.long(item, "last_read_at") ?? 0,
+        })
+    }
+    out
+}
+
+/// The chat as the server returns it, for [branch] and [answer_state].
+pub fn chat(id: str) -> std.json.Value needs { Web } fails { net.Problem } {
+    object_of(read(chat_path(id))?)
+}
+
+/// The chats that wait for a permission or an answer, newest first.
+pub fn waiting() -> Vec<str> needs { Web } fails { net.Problem } {
+    ids_of(field(read("/api/v1/activity/waiting?limit=50")?, "items"))
+}
+
+/// Answers what a chat waits for. False when the request was already handled. Sent once: a decision whose
+/// reply is lost is never sent again by itself.
+pub fn resolve(request: WaitingRequest, reply: Reply) -> bool needs { Web } fails { net.Problem } {
+    let body = std.json.object()
+    put(mut body, "call_id", string_value(request.call_id))
+    match reply {
+        .Approve => put(mut body, "action", string_value("approve")),
+        .Reject => put(mut body, "action", string_value("reject")),
+        .Answers { values } => {
+            put(mut body, "action", string_value("answer"))
+            let answers = std.json.object()
+            for given in values { put(mut answers, given.question, answer_value(given.answer)) }
+            put(mut body, "answers", (move answers).finish())
+        },
+    }
+    let path = "${chat_path(request.chat_id)}/messages/${segment(request.message_id)}/resolve"
+    try {
+        let _ = write(path, (move body).finish())?
+        true
+    } catch {
+        net.Problem.Server { status } => if status == 409 { false } else { fail net.Problem.Server { status } },
+        problem => fail problem,
+    }
+}
+
+fn answer_value(answer: Answer) -> std.json.Value {
+    let out = std.json.object()
+    match answer {
+        .Choice { index, option } => {
+            put(mut out, "type", string_value("option"))
+            put(mut out, "option_index", std.json.Value.from_i64(index))
+            put(mut out, "label", string_value(option.label))
+            put(mut out, "description", string_value(option.description))
+        },
+        .Other { text } => {
+            put(mut out, "type", string_value("other"))
+            put(mut out, "text", string_value(text))
+        },
+    }
+    (move out).finish()
+}
+
+/// A message as the page writes it.
+fn new_message(
+    id: str,
+    parent_id: Option<str>,
+    role: str,
+    content: str,
+    voice: std.json.Value,
+    children: Vec<str>,
+) -> std.json.Value needs { Web } {
+    let out = std.json.object()
+    put(mut out, "id", string_value(id))
+    put(mut out, "parentId", optional_value(parent_id))
+    put(mut out, "childrenIds", strings_value(children))
+    put(mut out, "role", string_value(role))
+    put(mut out, "content", string_value(content))
+    put(mut out, "done", bool_value(true))
+    put(mut out, "timestamp", std.json.Value.from_i64(net.Time.now().seconds()))
+    put(mut out, "meta", single("voice", voice.clone()))
+    if role == "assistant" {
+        if voice.get_view("model") is .Some(model) {
+            put(mut out, "model", model.to_owned())
+            put(mut out, "modelName", model.to_owned())
+        }
+        put(mut out, "modelIdx", std.json.Value.from_i64(0))
+    }
+    (move out).finish()
+}
+
+/// Creates a chat with a first question of the user, for `model`.
+pub fn create(content: str, voice: std.json.Value, model: str) -> Added needs { Web } fails { net.Problem } {
+    let entry = entry_of(entries()?, model)
+    let machine = default_machine(entry, field(config()?, "features"))?
+    let system = field(settings()?, "system").as_str()
+    let id = net.Ids.uuid()
+    let first = new_message(id, .None, "user", content, voice, [])
+    let history = std.json.object()
+    put(mut history, "currentId", string_value(id))
+    put(mut history, "messages", single(id, first.clone()))
+    let fresh = std.json.object()
+    put(mut fresh, "title", string_value(NEW_TITLE))
+    put(mut fresh, "models", strings_value([model.clone()]))
+    put(mut fresh, "machine_id", optional_value(machine))
+    put(mut fresh, "working_directory", string_value(""))
+    if system is .Some(prompt) {
+        if !prompt.is_empty() { put(mut fresh, "system", string_value(prompt)) }
+    }
+    put(mut fresh, "params", empty_object())
+    put(mut fresh, "history", (move history).finish())
+    put(mut fresh, "messages", list_value([move first]))
+    put(mut fresh, "files", list_value([]))
+    put(mut fresh, "tags", list_value([]))
+    put(mut fresh, "timestamp", std.json.Value.from_i64(net.Time.now().wall_ms))
+    let body = std.json.object()
+    put(mut body, "chat", (move fresh).finish())
+    put(mut body, "folder_id", .Null)
+    put(mut body, "variables", .Null)
+    put(mut body, "task_id", .Null)
+    let sent = (move body).finish()
+    once<Added>({ => try find_created(id) }, { => try post_chat(sent, id) })?
+}
+
+fn find_created(message_id: str) -> Option<Added> needs { Web } fails { net.Problem } {
+    for summary in recent(10)? {
+        if has_message(chat(summary.id)?, message_id) {
+            return .Some(Added { chat_id: summary.id.clone(), message_id: message_id.clone() })
+        }
+    }
+    .None
+}
+
+fn post_chat(body: std.json.Value, message_id: str) -> Added needs { Web } fails { net.Problem } {
+    let reply = write("/api/v1/chats/new", body.clone())?
+    let .Some(chat_id) = word_at(reply, "id") else { fail net.Problem.Server { status: 200 } }
+    Added { chat_id, message_id: message_id.clone() }
+}
+
+/// Whether the chat holds something under this id.
+fn has_message(chat: std.json.Value, id: str) -> bool {
+    chat_messages(chat).get_view(id) is .Some(_)
+}
+
+fn default_machine(entry: std.json.Value, features: std.json.Value) -> Option<str> needs { Web } fails { net.Problem } {
+    let meta = meta_of(entry)
+    let named = match meta.get_view("machineId") {
+        .Some(value) => word(value),
+        .None => word_at(meta, "terminalId"),
+    }
+    let .Some(wanted) = named else { return .None }
+    if accepts_machine(entry, features) && is_listed(wanted)? { .Some(wanted) } else { .None }
+}
+
+fn tool_servers(features: std.json.Value) -> bool {
+    flag(field(features, "enable_tool_servers")) == .Some(true)
+}
+
+fn accepts_machine(entry: std.json.Value, features: std.json.Value) -> bool {
+    tool_servers(features) && flag(field(field(meta_of(entry), "capabilities"), "terminal")) != .Some(false)
+}
+
+fn is_listed(machine: str) -> bool needs { Web } fails { net.Problem } {
+    ids_of(offered("/api/v1/machines/")?).contains(machine.clone())
+}
+
+/// A list the account may not be allowed to read: the page then offers nothing from it.
+fn offered(path: str) -> std.json.Value needs { Web } fails { net.Problem } {
+    try {
+        read(path)?
+    } catch {
+        net.Problem.Server {} => std.json.Value.Null {},
+        problem => fail problem,
+    }
+}
+
+fn machine_of(content: std.json.Value) -> Option<str> {
+    match content.get_view("machine_id") {
+        .Some(value) => word(value),
+        .None => word_at(content, "terminal_id"),
+    }
+}
+
+/// The first model of the chat, when the server still has it. An agent is not in the list.
+fn own_model(content: std.json.Value, entries: Map<str, std.json.Value>) -> Option<str> {
+    for item in items(field(content, "models")) {
+        if word(item) is .Some(model) {
+            if model.starts_with("agent:") || entries.contains(model.clone()) { return .Some(model) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// The model and the machine of a call, as the page takes them: those of the chat, else `fallback`. Without a
+/// chat, those that [create] would give it. Nothing for a chat that answers with several models.
+pub fn call_target(chat_id: Option<str>, fallback: str) -> Option<CallTarget> needs { Web } fails { net.Problem } {
+    let current: Option<std.json.Value> = .None
+    if chat_id is .Some(id) {
+        let read_chat = chat(id)?
+        if has_several_models(read_chat) { return .None }
+        current = .Some(move read_chat)
+    }
+    let listed = entries()?
+    let features = field(config()?, "features")
+    let .Some(existing) = current else {
+        let machine = default_machine(entry_of(listed, fallback), features)?
+        return .Some(CallTarget { model: fallback.clone(), machine })
+    }
+    let content = field(existing, "chat")
+    let machine: Option<str> = .None
+    if machine_of(content) is .Some(named) {
+        if tool_servers(features) && is_listed(named)? { machine = .Some(named.clone()) }
+    }
+    // An agent only exists on a machine.
+    let model = fallback.clone()
+    if own_model(content, listed) is .Some(own) {
+        if !own.starts_with("agent:") || machine is .Some(_) { model = own.clone() }
+    }
+    if !accepts_machine(entry_of(listed, model), features) { machine = .None }
+    .Some(CallTarget { model, machine })
+}
+
+/// What is added to a chat.
+struct Addition {
+    chat: std.json.Value
+    id: str
+}
+
+/// Adds a message after `parent_id`, else after the current message, as the page does for the voice: a reply
+/// goes after the answers already there, and before the next question. Returns its id.
+pub fn add_message(chat_id: str, role: str, content: str, voice: std.json.Value, parent_id: Option<str>) -> str needs { Web } fails { net.Problem } {
+    // Read just before: the PWA may have written meanwhile.
+    let read_chat = chat(chat_id)?
+    let id = net.Ids.uuid()
+    delivered<Addition, str>(
+        Addition { chat: move read_chat, id: move id },
+        { mut a => try reread(mut a, chat_id) },
+        { a => try insert(a, chat_id, role, content, voice, parent_id) },
+    )?
+}
+
+fn reread(mut a: Addition, chat_id: str) -> Option<str> needs { Web } fails { net.Problem } {
+    a.chat = chat(chat_id)?
+    if has_message(a.chat, a.id) { Option.Some(a.id.clone()) } else { Option.None }
+}
+
+fn insert(a: Addition, chat_id: str, role: str, content: str, voice: std.json.Value, parent_id: Option<str>) -> str needs { Web } fails { net.Problem } {
+    let _ = write(chat_path(chat_id), insertion(a.chat, a.id, role, content, voice, parent_id))?
+    a.id.clone()
+}
+
+fn insertion(
+    existing: std.json.Value,
+    id: str,
+    role: str,
+    content: str,
+    voice: std.json.Value,
+    parent_id: Option<str>,
+) -> std.json.Value needs { Web } {
+    let current = current_id(existing)
+    let thread = branch(existing, current)
+    let parent = match parent_id {
+        .Some(value) => Option.Some(value.clone()),
+        .None => match current {
+            .Some(value) => Option.Some(value.clone()),
+            .None => Option<str>.None,
+        },
+    }
+    let at: Option<u64> = .None
+    for i in 0..thread.len() {
+        if account.string(thread[i], "id") == parent {
+            at = .Some(i)
+            break
+        }
+    }
+    let reply = role == "assistant"
+    let next: Option<std.json.Value> = .None
+    if at is .Some(found_at) {
+        if reply {
+            let i = found_at
+            while i + 1 < thread.len() && account.string(thread[i + 1], "role") == .Some("assistant") { i += 1 }
+            parent = account.string(thread[i], "id")
+            if i + 1 < thread.len() && account.string(thread[i + 1], "role") == .Some("user") {
+                next = .Some(thread[i + 1].clone())
+            }
+        }
+    }
+    let children: Vec<str> = []
+    if next is .Some(question) {
+        if account.string(question, "id") is .Some(next_id) { children.push(next_id) }
+    }
+    let messages = std.json.object()
+    put(mut messages, id, new_message(id, parent, role, content, voice, children))
+    if next is .Some(question) {
+        if account.string(question, "id") is .Some(next_id) {
+            let moved = std.json.object()
+            put_all(mut moved, question)
+            put(mut moved, "parentId", string_value(id))
+            put(mut messages, next_id, (move moved).finish())
+        }
+    }
+    let history = std.json.object()
+    let new_current = if current == parent { Option.Some(id.clone()) } else { move current }
+    put(mut history, "currentId", optional_value(new_current))
+    put(mut history, "messages", (move messages).finish())
+    single("chat", single("history", (move history).finish()))
+}
+
+fn voiced(chat_id: str, message_id: str) -> Option<std.json.Value> needs { Web } fails { net.Problem } {
+    message(chat(chat_id)?, message_id)
+}
+
+fn voice_of(m: std.json.Value) -> std.json.Value {
+    object_of(field(field(m, "meta"), "voice"))
+}
+
+/// `voice` over `previous`, their speech by `item_id`.
+fn merged(previous: std.json.Value, voice: std.json.Value) -> std.json.Value {
+    let speech: Vec<std.json.Value> = []
+    let keys: Vec<Option<str>> = []
+    for source in [previous.clone(), voice.clone()] {
+        for piece in objects(field(source, "speech")) {
+            let key = account.string(piece, "item_id")
+            let at: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key { at = .Some(i) }
+            }
+            if at is .Some(i) {
+                speech[i] = piece.clone()
+            } else {
+                keys.push(move key)
+                speech.push(piece.clone())
+            }
+        }
+    }
+    let out = std.json.object()
+    put_all(mut out, previous)
+    put_all(mut out, voice)
+    if speech.len() > 0 { put(mut out, "speech", list_value(speech)) }
+    (move out).finish()
+}
+
+/// Merges `voice` into what the message holds, its speech by `item_id`: the server replaces the value.
+pub fn save_voice(chat_id: str, message_id: str, voice: std.json.Value) needs { Web } fails { net.Problem } {
+    let .Some(held) = voiced(chat_id, message_id)? else { return }
+    let path = "${chat_path(chat_id)}/messages/${segment(message_id)}"
+    let _ = delivered<std.json.Value, bool>(
+        move held,
+        { mut m => try reread_voice(mut m, chat_id, message_id, voice) },
+        { m => try send_voice(m, path, voice) },
+    )?
+}
+
+/// The server keeps what was sent: a message that holds it needs nothing more.
+fn reread_voice(mut m: std.json.Value, chat_id: str, message_id: str, voice: std.json.Value) -> Option<bool> needs { Web } fails { net.Problem } {
+    let .Some(now) = voiced(chat_id, message_id)? else { return .None }
+    let holds = same(merged(voice_of(now), voice), voice_of(now))
+    m = move now
+    if holds { Option.Some(true) } else { Option.None }
+}
+
+fn send_voice(m: std.json.Value, path: str, voice: std.json.Value) -> bool needs { Web } fails { net.Problem } {
+    let _ = write(path, single("voice", merged(voice_of(m), voice)))?
+    true
+}
+
+/// Asks the chat model to answer a message already in the chat.
+pub fn ask(chat_id: str, user_message_id: str) -> AskResult needs { Web } fails { net.Problem } {
+    let existing = chat(chat_id)?
+    if has_several_models(existing) { return .Unsupported }
+    let .Some(question) = message(existing, user_message_id) else { fail net.Problem.Server { status: 404 } }
+    let thread = branch(existing, .Some(user_message_id.clone()))
+    let expected = expected_answers(existing)
+    for list in [thread.clone(), branch(existing, .None)] {
+        for m in list {
+            if account.string(m, "id") is .Some(id) {
+                if expected.contains(id) { return .Busy }
+            }
+        }
+    }
+    let content = object_of(field(existing, "chat"))
+    let listed = entries()?
+    let chosen = match own_model(content, listed) {
+        .Some(own) => Option.Some(own.clone()),
+        .None => choice(listed, true)?.chosen,
+    }
+    let .Some(model) = chosen else { fail net.Problem.Server { status: 404 } }
+    let session = Memory.session_id()
+    let response_id = net.Ids.uuid()
+    let body = completion(Turn {
+        chat_id: chat_id.clone(),
+        content: move content,
+        thread: move thread,
+        question: move question,
+        entry: entry_of(listed, model),
+        model: move model,
+        response_id: response_id.clone(),
+        session: move session,
+    })?
+    once<AskResult>({ => try find_answer(chat_id, response_id) }, { => try submit(chat_id, response_id, body) })?
+}
+
+fn find_answer(chat_id: str, response_id: str) -> Option<AskResult> needs { Web } fails { net.Problem } {
+    if !has_message(chat(chat_id)?, response_id) { return .None }
+    .Some(.Asked { chat_id: chat_id.clone(), message_id: response_id.clone() })
+}
+
+fn submit(chat_id: str, response_id: str, body: std.json.Value) -> AskResult needs { Web } fails { net.Problem } {
+    let reply = write("/api/chat/completions", body.clone())?
+    if flag(field(reply, "queued")) == .Some(true) { return .Busy }
+    if !(field(reply, "error") is .Null) { fail net.Problem.Server { status: 200 } }
+    .Asked { chat_id: chat_id.clone(), message_id: response_id.clone() }
+}
+
+pub fn Follow.new(move chat_id: str, move message_id: str) -> Follow { Follow { chat_id, message_id } }
+
+/// One reading of the answer followed. A cut of the network fails it after 30 seconds. An approval is
+/// reported and the follow-up goes on.
+pub fn Follow.poll(move f: Follow) -> Polled needs { Web } fails { net.Problem } {
+    let next = move f
+    let start = next.started ?? net.Time.now().wall_ms
+    next.started = .Some(start)
+    let progress: Option<Progress> = .None
+    let over = false
+    try {
+        let existing = chat(next.chat_id)?
+        next.failing_since = .None
+        let m = message(existing, next.message_id)
+        let state = answer_state(m)
+        // Approval comes first: a message that waits for one has no run.
+        next.idle = if state == .Working && items(field(existing, "run_ids")).len() == 0 { next.idle + 1 } else { 0 }
+        if Memory.is_stopped(next.message_id) && (state == .Completed || next.idle >= 2) {
+            state = .Cancelled
+        } else if next.idle >= 2 {
+            state = .Failed
+        }
+        let seen = Progress { text: visible_text(m), state }
+        let changed = match next.last {
+            .Some(before) => before.state != state || before.text != seen.text,
+            .None => true,
+        }
+        if changed {
+            progress = .Some(Progress { text: seen.text.clone(), state })
+            next.last = .Some(move seen)
+        }
+        over = state != .Working && state != .Approval
+    } catch {
+        problem => {
+            if !is_passing(problem) { fail problem }
+            let since = next.failing_since ?? net.Time.now().wall_ms
+            next.failing_since = .Some(since)
+            if net.Time.now().wall_ms - since >= PATIENCE_MS { fail problem }
+        },
+    }
+    let again_ms: Option<i64> = .None
+    if !over {
+        again_ms = .Some(if net.Time.now().wall_ms - start < PATIENCE_MS { POLL_MS } else { SLOW_POLL_MS })
+    }
+    Polled { follow: move next, progress, again_ms }
+}
+
+/// Asks the server to stop the answers of the chat. Nothing when it refused, or when reading the chat and
+/// asking took 15 s: then no answer is marked as stopped.
+pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Problem } {
+    let deadline_ms = net.Time.now().ticks_ms + CANCEL_MS
+    let added: Vec<str> = []
+    try {
+        let targets = expected_answers(chat(chat_id)?)
+        let stop: Option<Cancelling> = .None
+        if net.Time.now().ticks_ms < deadline_ms {
+            added = Memory.stop(targets)
+            let _ = write("${chat_path(chat_id)}/runs/cancel", empty_object())?
+            if net.Time.now().ticks_ms < deadline_ms {
+                stop = .Some(Cancelling { chat_id: chat_id.clone(), targets, deadline_ms })
+            } else {
+                Memory.unstop(added)
+            }
+        }
+        stop
+    } catch {
+        problem => {
+            Memory.unstop(added)
+            if !is_refusal(problem) { fail problem }
+            Option.None
+        },
+    }
+}
+
+/// Whether the server shows them finished. Until `deadline_ms`, it is asked again after 500 ms. A lost reading
+/// is a plain false, as are answers that arrive at `deadline_ms` or later; a refusal of the server fails, and the caller takes it as a "no" too.
+pub fn Cancelling.settled(c: Cancelling) -> bool needs { Web } fails { net.Problem } {
+    try {
+        let existing = chat(c.chat_id)?
+        let all_done = items(field(existing, "run_ids")).len() == 0
+        for id in c.targets {
+            if flag(field(field(chat_messages(existing), id), "done")) != .Some(true) { all_done = false }
+        }
+        all_done && net.Time.now().ticks_ms < c.deadline_ms
+    } catch {
+        net.Problem.Unreachable {} => false,
+        problem => fail problem,
+    }
+}
+
+/// Titles and tags a chat created by the voice, unless its title changed. A failure changes nothing.
+pub fn title(chat_id: str, model: str, content: str) needs { Web } {
+    match try titled(chat_id, model, content) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+fn titled(chat_id: str, model: str, content: str) needs { Web } fails { net.Problem } {
+    let ui = settings()?
+    let question = std.json.object()
+    put(mut question, "role", string_value("user"))
+    put(mut question, "content", string_value(content))
+    let body = std.json.object()
+    put(mut body, "model", string_value(model))
+    put(mut body, "messages", list_value([(move question).finish()]))
+    put(mut body, "chat_id", string_value(chat_id))
+    let request = (move body).finish()
+    let written: Option<str> = .None
+    if flag(field(field(ui, "title"), "auto")) ?? true {
+        try {
+            written = word_at(generate("title", request)?, "title")
+        } catch {
+            problem => if !is_refusal(problem) { fail problem },
+        }
+    }
+    let path = chat_path(chat_id)
+    if account.string(chat(chat_id)?, "title") == .Some(NEW_TITLE) {
+        let kept = match written {
+            .Some(value) => value.clone(),
+            .None => taken(content, 100),
+        }
+        let _ = write(path, single("chat", single("title", string_value(kept))))?
+    }
+    if flag(field(ui, "autoTags")) ?? true {
+        for item in items(field(generate("tags", request)?, "tags")) {
+            if word(item) is .Some(tag) {
+                let _ = write("$path/tags", single("name", string_value(tag)))?
+            }
+        }
+    }
+}
+
+/// The JSON object that the system model wrote in its answer.
+fn generate(task: str, request: std.json.Value) -> std.json.Value needs { Web } fails { net.Problem } {
+    let reply = write("/api/v1/system_model/$task/completions", request.clone())?
+    let choices = objects(field(reply, "choices"))
+    let answer: str = ""
+    if choices.len() > 0 {
+        answer = field(field(choices[0], "message"), "content").as_str() ?? ""
+    }
+    answer = answer.replace("'", "\"").replace("‘", "\"").replace("’", "\"").replace("`", "\"")
+    try {
+        let from = answer.find("{")?
+        let to = from
+        for i in from..answer.len() {
+            if answer.byte(i) == '}' { to = i }
+        }
+        if to == from { return empty_object() }
+        object_of(net.read_json(answer[from..to + 1].clone()) ?? .Null)
+    } catch {
+        std.NotFound {} => empty_object(),
+    }
+}

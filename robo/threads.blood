@@ -1,0 +1,44 @@
+/// The threads of Blood that call Java.
+namespace robo
+
+priv fn java_threads() -> i32 needs { droid.Java } {
+    droid.scoped() { try {
+        let all = droid.Java.static_call("java/lang/Thread.getAllStackTraces()Ljava/util/Map;", [])?.as_obj()
+        droid.int(all, "java/util/Map.size()I", [])?
+    } catch { e => droid.died(e) } }
+}
+
+priv fn look() needs { droid.Java, std.sys.Clock } {
+    let _ = java_threads()
+    std.sys.Clock.sleep(std.time.millis(300))
+}
+
+/// A thread of the pool that ends leaves the Java VM: Android would otherwise end the process
+@export("Java_top_supergeoff_relais_RoboThreads_leaveTheMachine")
+pub fn threads_leave_the_machine(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, std.tasks.PoolTasks } { try {
+            let before = java_threads()
+            let during: i32 = 0
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..24 { tasks.push_linear(fork { look() }) }
+                std.sys.Clock.sleep(std.time.millis(200))
+                during = java_threads()
+                tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+            }
+            assert during > before + 4
+            // A thread without work ends after 5 s.
+            let left: i32 = 60
+            let after = during
+            while left > 0 && after >= during {
+                std.sys.Clock.sleep(std.time.millis(250))
+                after = java_threads()
+                left -= 1
+            }
+            assert after < during
+            passed("RoboThreads.leaveTheMachine")?
+        } catch { e => droid.died(e) } }
+    } }
+}

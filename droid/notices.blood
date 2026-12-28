@@ -1,0 +1,151 @@
+/// What must be seen even with the app closed, with sound.
+namespace droid
+
+priv const CHANNEL: str = "alerts"
+priv const BLOCKED: i32 = 2
+priv const SIGN_IN: i32 = 3
+priv const ANSWER: i32 = 4
+priv const MANAGER: str = "android/app/NotificationManager"
+priv const BUILDER: str = "android/app/Notification$$Builder"
+priv const ACTION: str = "android/app/Notification$$Action$$Builder"
+priv const BIG: str = "android/app/Notification$$BigTextStyle"
+priv const PENDING: str = "android/app/PendingIntent"
+
+/// What touching a notification opens.
+@derive(Eq)
+pub enum NoticeOpen {
+    /// The page at this address.
+    Url { url: str }
+    /// The account page of the app.
+    Account
+}
+
+@derive(Eq)
+pub enum NoticeOrder {
+    /// Makes the channel of the alerts.
+    Channel
+    Post { tag: Option<str>, id: i32, title: str, text: Option<str>, action: str, open: NoticeOpen }
+    Cancel { tag: Option<str>, id: i32 }
+    /// Cancels every notification shown with one of these ids, also those of an earlier run of the app.
+    Clear { ids: Vec<i32> }
+}
+
+pub struct Notices {
+    /// The last state of the account that was not a sign-in under way.
+    priv settled: Option<core.Account>
+}
+
+pub fn Notices.new(mut out: Vec<NoticeOrder>) -> Notices {
+    out.push(.Channel)
+    Notices { settled: .None }
+}
+
+/// The same alert may be told twice: it rings once.
+pub fn Notices.alert(n: Notices, url: str, told: Option<phone.alerts.Told>, mut out: Vec<NoticeOrder>) {
+    let id = if told is .Some(alert) && alert.kind is .Message { ANSWER } else { BLOCKED }
+    let wording = core.wording(told)
+    out.push(.Post {
+        tag: .Some(core.chat_of(url))
+        id
+        title: wording.title.clone()
+        text: wording.text.clone()
+        action: "Ouvrir la conversation"
+        open: .Url { url: url.clone() }
+    })
+}
+
+pub fn Notices.gone(n: Notices, url: str, mut out: Vec<NoticeOrder>) {
+    for id in [BLOCKED, ANSWER] { out.push(.Cancel { tag: .Some(core.chat_of(url)), id }) }
+}
+
+/// Only the requests if `blocked`.
+pub fn Notices.clear(n: Notices, blocked: bool, mut out: Vec<NoticeOrder>) {
+    out.push(.Clear { ids: if blocked { [BLOCKED] } else { [BLOCKED, ANSWER] } })
+}
+
+pub fn Notices.account(mut n: Notices, account: core.Account, mut out: Vec<NoticeOrder>) {
+    // The notice stays while a new sign-in waits.
+    if account is .Waiting { return }
+    let rings = core.sign_in_rings(n.settled, account)
+    let expired = account is .Expired
+    n.settled = .Some(account.clone())
+    if !expired {
+        out.push(.Cancel { tag: .None, id: SIGN_IN })
+    } else if rings {
+        out.push(.Post { tag: .None, id: SIGN_IN, title: "Reconnecte-toi à Open WebUI", text: .None, action: "Ouvrir RELAIS", open: .Account })
+    }
+}
+
+pub fn show_notices(orders: Vec<NoticeOrder>) needs { Java } {
+    for order in orders { scoped() { try { show_notice(order)? } catch { e => logged(e) } } }
+}
+
+priv fn show_notice(order: NoticeOrder) needs { Java } fails { Thrown } {
+    let manager = obj(Java.app(), "android/content/Context.getSystemService(Ljava/lang/String;)Ljava/lang/Object;", [.Text { s: "notification" }])?
+    match order {
+        .Channel => {
+            let channel = Java.make("android/app/NotificationChannel(Ljava/lang/String;Ljava/lang/CharSequence;I)", [.Text { s: CHANNEL.clone() }, .Text { s: "Alertes" }, .Int { v: 3 }])?
+            unit(manager, "$MANAGER.createNotificationChannel(Landroid/app/NotificationChannel;)V", [.Obj { o: channel }])?
+        }
+        .Post { tag, id, title, text, action, open } => {
+            let built = notification(title, action, pending(open)?, text)?
+            unit(manager, "$MANAGER.notify(Ljava/lang/String;ILandroid/app/Notification;)V", [.MaybeText { s: tag.clone() }, .Int { v: id }, .Obj { o: built }])?
+        }
+        .Cancel { tag, id } => cancel(manager, tag, id)?
+        .Clear { ids } => {
+            let shown = obj(manager, "$MANAGER.getActiveNotifications()[Landroid/service/notification/StatusBarNotification;", [])?
+            for item in Java.items(shown) {
+                let id = int(item, "android/service/notification/StatusBarNotification.getId()I", [])?
+                if ids.contains(id) { cancel(manager, text(item, "android/service/notification/StatusBarNotification.getTag()Ljava/lang/String;", [])?, id)? }
+            }
+        }
+    }
+}
+
+priv fn cancel(manager: Obj, tag: Option<str>, id: i32) needs { Java } fails { Thrown } {
+    unit(manager, "$MANAGER.cancel(Ljava/lang/String;I)V", [.MaybeText { s: tag.clone() }, .Int { v: id }])?
+}
+
+priv fn pending(open: NoticeOpen) -> Obj needs { Java } fails { Thrown } {
+    let intent = match open {
+        .Url { url } => {
+            let uri = Java.static_call("android/net/Uri.parse(Ljava/lang/String;)Landroid/net/Uri;", [.Text { s: url.clone() }])?.as_obj()
+            Java.make("android/content/Intent(Ljava/lang/String;Landroid/net/Uri;)", [.Text { s: "android.intent.action.VIEW" }, .Obj { o: uri }])?
+        }
+        .Account => {
+            let activity = Java.class("top/supergeoff/relais/MainActivity")?
+            let made = Java.make("android/content/Intent(Landroid/content/Context;Ljava/lang/Class;)", [.Obj { o: Java.app() }, .Obj { o: activity }])?
+            obj(made, "android/content/Intent.setAction(Ljava/lang/String;)Landroid/content/Intent;", [.Text { s: "top.supergeoff.relais.ACCOUNT" }])?
+        }
+    }
+    // FLAG_IMMUTABLE.
+    Java.static_call("$PENDING.getActivity(Landroid/content/Context;ILandroid/content/Intent;I)L$PENDING;", [.Obj { o: Java.app() }, .Int { v: 0 }, .Obj { o: intent }, .Int { v: 67108864 }])?.as_obj()
+}
+
+priv fn notification(title: str, action: str, open: Obj, body: Option<str>) -> Obj needs { Java } fails { Thrown } {
+    let builder = Java.make("$BUILDER(Landroid/content/Context;Ljava/lang/String;)", [.Obj { o: Java.app() }, .Text { s: CHANNEL.clone() }])?
+    let _ = obj(builder, "$BUILDER.setSmallIcon(I)L$BUILDER;", [.Int { v: icon()? }])?
+    let _ = obj(builder, "$BUILDER.setContentTitle(Ljava/lang/CharSequence;)L$BUILDER;", [.Text { s: title.clone() }])?
+    let _ = obj(builder, "$BUILDER.setContentText(Ljava/lang/CharSequence;)L$BUILDER;", [.MaybeText { s: body.clone() }])?
+    let style: Obj = if body is .Some(words) {
+        let big = Java.make("$BIG()", [])?
+        obj(big, "$BIG.bigText(Ljava/lang/CharSequence;)L$BIG;", [.Text { s: words.clone() }])?
+    } else {
+        NULL
+    }
+    let _ = obj(builder, "$BUILDER.setStyle(Landroid/app/Notification$$Style;)L$BUILDER;", [.Obj { o: style }])?
+    let _ = obj(builder, "$BUILDER.setContentIntent(L$PENDING;)L$BUILDER;", [.Obj { o: open }])?
+    let button = Java.make("$ACTION(Landroid/graphics/drawable/Icon;Ljava/lang/CharSequence;L$PENDING;)", [.Obj { o: NULL }, .Text { s: action.clone() }, .Obj { o: open }])?
+    let made = obj(button, "$ACTION.build()Landroid/app/Notification$$Action;", [])?
+    let _ = obj(builder, "$BUILDER.addAction(Landroid/app/Notification$$Action;)L$BUILDER;", [.Obj { o: made }])?
+    let _ = obj(builder, "$BUILDER.setAutoCancel(Z)L$BUILDER;", [.Bool { v: true }])?
+    let _ = obj(builder, "$BUILDER.setOnlyAlertOnce(Z)L$BUILDER;", [.Bool { v: true }])?
+    obj(builder, "$BUILDER.build()Landroid/app/Notification;", [])?
+}
+
+/// `R.drawable.ic_notification`, asked by name.
+priv fn icon() -> i32 needs { Java } fails { Thrown } {
+    let resources = obj(Java.app(), "android/content/Context.getResources()Landroid/content/res/Resources;", [])?
+    let package = obj(Java.app(), "android/content/Context.getPackageName()Ljava/lang/String;", [])?
+    int(resources, "android/content/res/Resources.getIdentifier(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", [.Text { s: "ic_notification" }, .Text { s: "drawable" }, .Text { s: Java.text(package) }])?
+}

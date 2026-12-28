@@ -1,0 +1,138 @@
+/// The wake locks, the alarm, the screen and the network behind the orders of `core.Vigil`.
+namespace droid
+
+/// The `id` of the `Receiver` that hears the screen: `onReceive` is then `core.Vigil.check`.
+pub const SCREEN_RECEIVER: i64 = 100
+/// The `id` of the `Network` callback: `onAvailable` is then `core.Vigil.available`.
+pub const NETWORK_CALLBACK: i64 = 100
+
+priv const WAKE_LOCK: str = "android/os/PowerManager$$WakeLock"
+priv const ALARMS: str = "android/app/AlarmManager"
+priv const CONNECTIVITY: str = "android/net/ConnectivityManager"
+priv const SERVICE_OF: str = "android/content/Context.getSystemService(Ljava/lang/String;)Ljava/lang/Object;"
+
+/// What an order asks of the engine rather than of Android.
+@derive(Copy, Eq, Show)
+pub enum WakeAsk { CheckLive, NetworkBack }
+
+/// The Java objects kept: one per process.
+pub struct Wake {
+    priv event: Obj
+    priv delay: Obj
+    priv check: Obj
+    /// The receiver then the callback while the screen and the network are heard, else nothing.
+    priv heard: Vec<Obj>
+}
+
+pub fn Wake.new() -> Wake needs { Java } {
+    scoped() { try { Wake { event: lock("relais:event")?, delay: lock("relais:delay")?, check: lock("relais:check")?, heard: [] } } catch { e => died(e) } }
+}
+
+/// Executes the orders, and gives back those that are for the engine.
+pub fn Wake.apply(mut w: Wake, orders: Vec<core.Watch>) -> Vec<WakeAsk> needs { Java } {
+    let asks: Vec<WakeAsk> = []
+    for order in orders {
+        match order {
+            .Hold { lock, ms } => {
+                let held = lock_of(w, lock)
+                scoped() { try { unit(held, "$WAKE_LOCK.acquire(J)V", [.Long { v: ms }])? } catch { e => logged(e) } }
+            }
+            .Release { lock } => release(lock_of(w, lock))
+            .Listen { on } => if on { listen(mut w) } else { deafen(mut w) }
+            .Alarm { on } => alarm(on)
+            .CheckLive => asks.push(.CheckLive)
+            .NetworkBack => asks.push(.NetworkBack)
+        }
+    }
+    asks
+}
+
+/// Releases the locks and every object kept.
+pub fn Wake.close(move w: Wake) needs { Java } {
+    let last = w
+    deafen(mut last)
+    for held in [last.event, last.delay, last.check] {
+        release(held)
+        Java.release(held)
+    }
+}
+
+priv fn lock_of(w: Wake, which: core.Lock) -> Obj {
+    match which { .Event => w.event, .Delay => w.delay, .Check => w.check }
+}
+
+priv fn lock(tag: str) -> Obj needs { Java } fails { Thrown } {
+    let power = obj(Java.app(), SERVICE_OF, [.Text { s: "power" }])?
+    // PARTIAL_WAKE_LOCK.
+    let made = obj(power, "android/os/PowerManager.newWakeLock(ILjava/lang/String;)L$WAKE_LOCK;", [.Int { v: 1 }, .Text { s: tag.clone() }])?
+    unit(made, "$WAKE_LOCK.setReferenceCounted(Z)V", [.Bool { v: false }])?
+    Java.keep(made)
+}
+
+/// Keeps the phone awake after the return of the receiver of the alarm, until the engine holds its own lock.
+/// It releases itself.
+pub fn stay_awake() needs { Java } {
+    scoped() { try {
+        let held = lock("relais:check")?
+        unit(held, "$WAKE_LOCK.acquire(J)V", [.Long { v: core.CHECK_MS }])?
+        Java.release(held)
+    } catch { e => died(e) } }
+}
+
+priv fn release(held: Obj) needs { Java } {
+    scoped() { try { if bool(held, "$WAKE_LOCK.isHeld()Z", [])? { unit(held, "$WAKE_LOCK.release()V", [])? } } catch { e => logged(e) } }
+}
+
+/// Not exact: no permission is asked for it.
+priv fn alarm(on: bool) needs { Java } {
+    scoped() { try { set_alarm(on)? } catch { e => logged(e) } }
+}
+
+priv fn set_alarm(on: bool) needs { Java } fails { Thrown } {
+    let receiver = Java.class("top/supergeoff/relais/AlarmReceiver")?
+    let intent = Java.make("android/content/Intent(Landroid/content/Context;Ljava/lang/Class;)", [.Obj { o: Java.app() }, .Obj { o: receiver }])?
+    // FLAG_IMMUTABLE.
+    let pending = Java.static_call("android/app/PendingIntent.getBroadcast(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;", [.Obj { o: Java.app() }, .Int { v: 0 }, .Obj { o: intent }, .Int { v: 67108864 }])?.as_obj()
+    let alarms = obj(Java.app(), SERVICE_OF, [.Text { s: "alarm" }])?
+    if !on { return unit(alarms, "$ALARMS.cancel(Landroid/app/PendingIntent;)V", [.Obj { o: pending }])? }
+    let now = Java.static_call("android/os/SystemClock.elapsedRealtime()J", [])?.as_long()
+    // ELAPSED_REALTIME_WAKEUP.
+    unit(alarms, "$ALARMS.setAndAllowWhileIdle(IJLandroid/app/PendingIntent;)V", [.Int { v: 2 }, .Long { v: now + core.ALARM_MS }, .Obj { o: pending }])?
+}
+
+priv fn listen(mut w: Wake) needs { Java } {
+    w.heard = scoped() { try { register()? } catch { e => {
+        logged(e)
+        []
+    } } }
+}
+
+priv fn register() -> Vec<Obj> needs { Java } fails { Thrown } {
+    let screen = Java.make("top/supergeoff/relais/Receiver(J)", [.Long { v: SCREEN_RECEIVER }])?
+    let filter = Java.make("android/content/IntentFilter(Ljava/lang/String;)", [.Text { s: "android.intent.action.SCREEN_ON" }])?
+    let registration = "android/content/Context.registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;"
+    if Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() >= 33 {
+        // RECEIVER_NOT_EXPORTED.
+        let _ = obj(Java.app(), "${registration}I)Landroid/content/Intent;", [.Obj { o: screen }, .Obj { o: filter }, .Int { v: 4 }])?
+    } else {
+        let _ = obj(Java.app(), "$registration)Landroid/content/Intent;", [.Obj { o: screen }, .Obj { o: filter }])?
+    }
+    // A callback of its own each time: its first network is the one there at its registration.
+    let network = Java.make("top/supergeoff/relais/Network(J)", [.Long { v: NETWORK_CALLBACK }])?
+    let connectivity = obj(Java.app(), SERVICE_OF, [.Text { s: "connectivity" }])?
+    unit(connectivity, "$CONNECTIVITY.registerDefaultNetworkCallback(L$CONNECTIVITY$$NetworkCallback;)V", [.Obj { o: network }])?
+    [Java.keep(screen), Java.keep(network)]
+}
+
+priv fn deafen(mut w: Wake) needs { Java } {
+    if w.heard.is_empty() { return }
+    scoped() { try { unregister(w.heard[0], w.heard[1])? } catch { e => logged(e) } }
+    for kept in w.heard { Java.release(kept) }
+    w.heard = []
+}
+
+priv fn unregister(screen: Obj, network: Obj) needs { Java } fails { Thrown } {
+    unit(Java.app(), "android/content/Context.unregisterReceiver(Landroid/content/BroadcastReceiver;)V", [.Obj { o: screen }])?
+    let connectivity = obj(Java.app(), SERVICE_OF, [.Text { s: "connectivity" }])?
+    unit(connectivity, "$CONNECTIVITY.unregisterNetworkCallback(L$CONNECTIVITY$$NetworkCallback;)V", [.Obj { o: network }])?
+}

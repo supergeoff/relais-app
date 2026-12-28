@@ -1,0 +1,190 @@
+/// The server address typed by the user, normalized as OkHttp's `HttpUrl` does it.
+namespace account
+
+/// Nothing when the address is refused: not HTTPS (or HTTP to `127.0.0.1`), or with a user, a query or a
+/// fragment. The result has no trailing slash.
+fn server_address(address: str) -> Option<str> {
+    let text = strip(address)
+    let colon = try { text.find(":")? } catch { std.NotFound {} => return .None }
+    let scheme = std.text.ascii_lower_str(text[0..colon].clone()).clone()
+    if scheme != "http" && scheme != "https" { return .None }
+    // Query and fragment are refused, even empty.
+    if text.contains("?") || text.contains("#") { return .None }
+    let rest = text[colon + 1..].clone().replace("\\", "/").clone()
+    let start: u64 = 0
+    while start < rest.len() && rest.byte(start) == '/' { start += 1 }
+    let tail = rest[start..].clone()
+    let slash = try { tail.find("/")? } catch { std.NotFound {} => tail.len() }
+    let authority = tail[0..slash].clone()
+    let host_port = authority.clone()
+    let at_parts = authority.split("@")
+    if at_parts.len() > 1 {
+        let user = authority[0..authority.len() - at_parts[at_parts.len() - 1].len() - 1].clone()
+        if user != "" && user != ":" { return .None }
+        host_port = at_parts[at_parts.len() - 1].clone()
+    }
+    let (host, port) = host_and_port(host_port)?
+    let default_port: u64 = if scheme == "http" { 80 } else { 443 }
+    if scheme == "http" && host != "127.0.0.1" { return .None }
+    let out = "$scheme://$host"
+    if port is .Some(number) {
+        if number != default_port { out.push(":$number") }
+    }
+    out.push(path(tail[slash..]))
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    Option.Some(out)
+}
+
+/// Removes the ASCII spaces around, the only ones OkHttp removes.
+fn strip(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && is_space(text.byte(from)) { from += 1 }
+    while to > from && is_space(text.byte(to - 1)) { to -= 1 }
+    text[from..to].clone()
+}
+
+fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+fn host_and_port(text: str) -> Option<(str, Option<u64>)> {
+    let end: u64 = text.len()
+    if text.starts_with("[") {
+        let close = try { text.find("]")? } catch { std.NotFound {} => return .None }
+        end = close + 1
+    } else {
+        end = try { text.find(":")? } catch { std.NotFound {} => text.len() }
+    }
+    let port: Option<u64> = .None
+    if end < text.len() {
+        if text.byte(end) != ':' { return .None }
+        let digits = text[end + 1..].clone()
+        if digits != "" {
+            // As Java's `toInt`, which accepts `+`.
+            let number = try { std.num.parse_i64(digits)? } catch {
+                std.Malformed {} => return .None,
+                std.Overflow {} => return .None,
+            }
+            if number < 1 || number > 65535 { return .None }
+            port = .Some(number.to_u64())
+        }
+    }
+    let host = canonical_host(text[0..end])?
+    Option.Some((host, port))
+}
+
+fn canonical_host(text: str) -> Option<str> {
+    let decoded = percent_decode(text)
+    try {
+        if decoded.starts_with("[") {
+            if decoded.len() < 2 || !decoded.ends_with("]") { return .None }
+            let ip = std.sys.Ipv6Addr.parse(decoded[1..decoded.len() - 1])?
+            let bytes = ip.octets()
+            // OkHttp turns an IPv4-mapped address into the IPv4 one.
+            if is_mapped(bytes) { return .Some("${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}") }
+            return .Some("[${ip.text()}]")
+        }
+        let host = std.text.ascii_lower_str(decoded)
+        for i in 0..host.len() {
+            if host.byte(i) >= 128 {
+                host = std.url.domain_to_ascii(decoded)?
+                break
+            }
+        }
+        if host.len() == 0 || host.len() > 253 { return .None }
+        for i in 0..host.len() {
+            let c = host.byte(i)
+            if c <= ' ' || c >= 127 || is_one_of(c, "#%/:?@[\\]") { return .None }
+        }
+        let labels = host.split(".")
+        for i in 0..labels.len() {
+            let n = labels[i].len()
+            if n > 63 || (n == 0 && (i == 0 || i + 1 < labels.len())) { return .None }
+        }
+        Option.Some(host)
+    } catch {
+        std.Malformed {} => Option.None,
+    }
+}
+
+fn is_one_of(c: u8, set: str) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == c { return true }
+    }
+    false
+}
+
+fn is_mapped(bytes: [u8; 16]) -> bool {
+    for i in 0..10u64 {
+        if bytes[i] != 0 { return false }
+    }
+    bytes[10] == 255 && bytes[11] == 255
+}
+
+/// The path with `.` and `..` resolved and the forbidden bytes percent-encoded; escapes are kept.
+fn path(text: str) -> str {
+    let kept: Vec<str> = []
+    let cleaned = text.replace("\t", "").replace("\n", "").replace("\r", "").replace("\x0c", "")
+    let parts = cleaned.split("/")
+    let trailing = false
+    for i in 1..parts.len() {
+        let dots = std.text.ascii_lower_str(parts[i]).replace("%2e", ".")
+        trailing = dots == "." || dots == ".."
+        if dots == ".." {
+            if kept.len() > 0 { kept.truncate(kept.len() - 1) }
+        } else if dots != "." {
+            kept.push(encode_segment(parts[i]))
+        }
+    }
+    let out = ""
+    for segment in kept { out.push("/$segment") }
+    if trailing { out.push("/") }
+    out
+}
+
+fn encode_segment(segment: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..segment.len() {
+        let c = segment.byte(i)
+        if c <= ' ' || c >= 127 || is_one_of(c, "\"<>^`{}|") {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    text_of(move out)
+}
+
+/// Keeps an incomplete escape as it is.
+fn percent_decode(text: str, plus_is_space: bool = false) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 2 < text.len() && hex_value(text.byte(i + 1)) < 16 && hex_value(text.byte(i + 2)) < 16 {
+            out.push_byte(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
+            i += 3
+        } else {
+            out.push_byte(if c == '+' && plus_is_space { ' ' } else { c })
+            i += 1
+        }
+    }
+    text_of(move out)
+}
+
+/// 16 for a byte that is not a hexadecimal digit.
+fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        c - 'a' + 10
+    } else if c >= 'A' && c <= 'F' {
+        c - 'A' + 10
+    } else {
+        16
+    }
+}

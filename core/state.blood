@@ -1,0 +1,164 @@
+/// The states that the application shows, and what the service must do for them.
+namespace core
+
+@derive(Eq)
+pub enum Account {
+    None
+    /// The approval page at this address waits for an answer.
+    Waiting { url: str }
+    /// The name is empty while the server could not tell it.
+    In { name: str, server: str }
+    Expired
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkStatus { Off, NoBadge, Searching, Connecting, Pairing, Waiting, Linked, Repair, BluetoothOff, UpdateBadge, UpdateApp }
+
+@derive(Eq)
+pub enum LinkTest { Idle, Running, Done { delay_ms: i64 }, Failed { text: str } }
+
+/// The settings of the phone that the app can read.
+@derive(Copy, Eq, Show)
+pub struct Health { pub bluetooth: bool, pub notifications: bool, pub battery: bool }
+
+/// What a colour says, always with a word beside it.
+@derive(Copy, Eq, Show)
+pub enum Tone { Neutral, Success, Warning, Danger }
+
+/// The short word of a status and its colour.
+@derive(Eq)
+pub struct Pill { pub word: str, pub tone: Tone }
+
+pub fn pill(status: LinkStatus) -> Pill {
+    match status {
+        .Off => Pill { word: "Arrêtée", tone: .Neutral }
+        .NoBadge => Pill { word: "Aucun badge", tone: .Neutral }
+        .Searching => Pill { word: "Recherche…", tone: .Neutral }
+        .Connecting => Pill { word: "Connexion…", tone: .Neutral }
+        .Pairing => Pill { word: "Association", tone: .Neutral }
+        .Waiting => Pill { word: "En attente", tone: .Neutral }
+        .Linked => Pill { word: "Relié", tone: .Success }
+        .Repair => Pill { word: "À associer", tone: .Danger }
+        .BluetoothOff => Pill { word: "Bluetooth coupé", tone: .Neutral }
+        .UpdateBadge => Pill { word: "Mets à jour le badge", tone: .Danger }
+        .UpdateApp => Pill { word: "Mets à jour RELAIS", tone: .Danger }
+    }
+}
+
+pub const PAIRING_TEXT: str = "Tape le code à six chiffres affiché sur le badge."
+pub const UNPAIR_BY_HAND: str = "Retire le badge dans les réglages Bluetooth d'Android."
+pub const REPAIR_TEXT: str = "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau."
+pub const PERMISSION_TEXT: str = "Autorise les appareils à proximité."
+pub const BLUETOOTH_TEXT: str = "Active le Bluetooth."
+pub const REFUSED_TEXT: str = "Android a refusé de démarrer la liaison."
+
+/// What the permanent notification says.
+pub fn notice_text(status: LinkStatus, account: Account, trying: bool, calling: bool) -> str {
+    if trying { return "Essai d'appel en cours" }
+    if status == .Pairing { return PAIRING_TEXT.clone() }
+    if account is .Waiting { return "Connexion au compte" }
+    if account is .None { return "Aucun compte relié" }
+    match status {
+        .Linked => if calling { "Badge relié, appel en cours" } else { "Badge relié" }
+        .Waiting => "En attente du badge"
+        .Off => "Liaison arrêtée"
+        .NoBadge => "Aucun badge associé"
+        .Repair => REPAIR_TEXT.clone()
+        _ => pill(status).word.clone()
+    }
+}
+/// Whether there is a badge to reach, as the user wants it.
+pub fn wants_link(settings: Settings) -> bool {
+    !settings.needs_repair && settings.badge.is_some() && settings.link_on
+}
+/// What the settings alone say, without a connection.
+pub fn idle_status(settings: Settings) -> LinkStatus {
+    if settings.needs_repair { return .Repair }
+    if settings.badge.is_none() { return .NoBadge }
+    if !settings.link_on { return .Off }
+    let version = settings.badge_version ?? link.VERSION
+    if version == link.VERSION {
+        .Waiting
+    } else if version < link.VERSION {
+        .UpdateBadge
+    } else {
+        .UpdateApp
+    }
+}
+/// [idle_status], where a badge that the app may not reach is not said to be awaited.
+pub fn shown_status(settings: Settings, allowed: bool) -> LinkStatus {
+    if !allowed && wants_link(settings) { .Off } else { idle_status(settings) }
+}
+/// Why a test of the link cannot succeed now.
+pub fn test_refusal(settings: Settings, allowed: bool, bluetooth_on: bool) -> Option<str> {
+    let status = idle_status(settings)
+    match status {
+        .Off => .Some("Liaison arrêtée.")
+        .Repair => .Some(REPAIR_TEXT.clone())
+        .NoBadge => .Some("Aucun badge associé.")
+        _ => if !allowed {
+            .Some(PERMISSION_TEXT.clone())
+        } else if !bluetooth_on {
+            .Some(BLUETOOTH_TEXT.clone())
+        } else if status != .Waiting {
+            .Some("${pill(status).word}.")
+        } else {
+            .None
+        }
+    }
+}
+/// Whether the service must run. Without the permission, the badge alone is no reason to.
+pub fn needed(settings: Settings, account: Account, trial: TrialState, voicing: bool) -> bool {
+    account is .Waiting || trial.running() || voicing || wants_link(settings)
+}
+pub fn wanted(settings: Settings, account: Account, trial: TrialState, voicing: bool, associating: bool, allowed: bool) -> bool {
+    if associating { return true }
+    if !needed(settings, account, trial, voicing) { return false }
+    // Without the permission, the badge alone is no reason to run.
+    allowed || account is .Waiting || trial.running() || voicing
+}
+
+/// The words of a notification. The text is missing for an approval that a call asked for.
+@derive(Eq)
+pub struct Wording { pub title: str, pub text: Option<str> }
+/// The chat of an alert, which names its notification.
+pub fn chat_of(url: str) -> str {
+    let parts = url.split("/")
+    parts[parts.len() - 1].clone()
+}
+pub fn wording(told: Option<phone.alerts.Told>) -> Wording {
+    let .Some(alert) = told else { return Wording { title: "À valider dans Open WebUI", text: .None } }
+    let text = match alert.kind {
+        .Permission => "Autorisation demandée : ${alert.text}"
+        .Question => "Question : ${alert.text}"
+        .Message => if alert.text.is_empty() { "Réponse terminée" } else { alert.text.clone() }
+    }
+    Wording { title: alert.title.clone(), text: .Some(text) }
+}
+/// Whether the account has just expired: a restart or a cancelled sign-in does not say it again.
+pub fn sign_in_rings(last: Option<Account>, now: Account) -> bool {
+    let .Some(before) = last else { return false }
+    now is .Expired && before is .In
+}
+/// Why a sign-in failed, as said to the user.
+pub fn sign_in_error(failure: account.SignInFailed) -> str {
+    match failure {
+        .BadAddress => "Adresse refusée : elle doit commencer par https://"
+        .Refused => "La connexion a été refusée. Recommence."
+        .TimedOut => "Aucune approbation reçue en 10 minutes. Recommence."
+        .NotSaved => "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
+        // A cancelled sign-in is never shown.
+        .Cancelled => "Erreur inattendue (Cancelled)."
+        .Net { problem } => match problem {
+            .Unreachable { .. } => "Le serveur ne répond pas. Réessaie plus tard."
+            .Server { status } => "Le serveur a répondu de façon inattendue (HTTP $status)."
+            .SessionExpired => "Erreur inattendue (SessionExpired)."
+            .Broken => "Erreur inattendue (Broken)."
+        }
+    }
+}
+/// An update stops the app: the service is then started again, as at boot.
+pub fn restarts(action: Option<str>) -> bool {
+    let .Some(name) = action else { return false }
+    name == "android.intent.action.BOOT_COMPLETED" || name == "android.intent.action.MY_PACKAGE_REPLACED"
+}

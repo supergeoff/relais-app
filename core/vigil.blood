@@ -1,0 +1,104 @@
+/// When the phone must stay awake, or look at the connection again, while the signals of the server are
+/// followed. The caller keeps it under a lock.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Lock { Event, Delay, Check }
+
+@derive(Copy, Eq, Show)
+pub enum Watch {
+    /// Holds this wake lock for a time, which replaces the one before.
+    Hold { lock: Lock, ms: i64 }
+    Release { lock: Lock }
+    /// Listens to the screen and the network, or no longer.
+    Listen { on: bool }
+    /// Sets the alarm of 15 minutes, or cancels it.
+    Alarm { on: bool }
+    CheckLive
+    NetworkBack
+}
+
+pub const ALARM_MS: i64 = 900000
+
+@derive(Copy)
+pub struct Vigil {
+    priv running: bool
+    /// A loss already held for: the attempts that fail after it do not keep the phone awake.
+    priv lost: bool
+    priv delayed: bool
+    priv first_network: bool
+    /// When the hold of the events ends.
+    priv held_until: i64
+}
+
+/// Long enough for the 10 s before an answer is read, the reading and its new try.
+priv const EVENT_MS: i64 = 45000
+/// For what is only followed: an answer being written, or a chat read elsewhere.
+priv const FOLLOWED_MS: i64 = 5000
+/// Renewed while delays run; a count that never comes back to 0 cannot drain the battery.
+priv const DELAY_MS: i64 = 60000
+/// The count of the delays is 0 between two of them, and while what follows one is read.
+priv const SETTLED_MS: i64 = 10000
+/// To connect and join again.
+pub const CHECK_MS: i64 = 15000
+pub fn Vigil.new() -> Vigil {
+    Vigil { running: false, lost: false, delayed: false, first_network: true, held_until: 0 }
+}
+pub fn Vigil.live(mut v: Vigil, on: bool, mut out: Vec<Watch>) {
+    if on == v.running { return }
+    v.running = on
+    v.lost = false
+    v.delayed = false
+    v.first_network = true
+    v.held_until = 0
+    out.push(.Listen { on })
+    out.push(.Alarm { on })
+    if on { return }
+    out.push(.Release { lock: .Event })
+    out.push(.Release { lock: .Delay })
+    out.push(.Release { lock: .Check })
+}
+/// On the thread that reads the server, before the event goes on.
+pub fn Vigil.event(mut v: Vigil, happened: webui.live.Signal, now_ms: i64, mut out: Vec<Watch>) {
+    let loss = happened is .Lost
+    if loss && v.lost { return }
+    v.lost = loss
+    let followed = match happened {
+        .Changed { change, .. } => change is .Output || change is .Read
+        _ => false
+    }
+    let ms = if followed { FOLLOWED_MS } else { EVENT_MS }
+    // A hold replaces the one before: a shorter one must not cut a longer one short.
+    if now_ms + ms >= v.held_until {
+        v.held_until = now_ms + ms
+        out.push(.Hold { lock: .Event, ms })
+    }
+    if v.delayed { out.push(.Hold { lock: .Delay, ms: DELAY_MS }) }
+}
+pub fn Vigil.delays(mut v: Vigil, count: i64, mut out: Vec<Watch>) {
+    if v.running && count > 0 {
+        v.delayed = true
+        out.push(.Hold { lock: .Delay, ms: DELAY_MS })
+    } else if v.delayed {
+        v.delayed = false
+        out.push(.Hold { lock: .Delay, ms: SETTLED_MS })
+    }
+}
+pub fn Vigil.check(mut v: Vigil, mut out: Vec<Watch>) {
+    if !v.running { return }
+    out.push(.Hold { lock: .Check, ms: CHECK_MS })
+    out.push(.CheckLive)
+}
+pub fn Vigil.alarmed(mut v: Vigil, mut out: Vec<Watch>) {
+    v.check(mut out)
+    if v.running { out.push(.Alarm { on: true }) }
+}
+/// A network is there. The first one told is the one that a joined connection already uses.
+pub fn Vigil.available(mut v: Vigil, joined: bool, mut out: Vec<Watch>) {
+    if !v.running { return }
+    let first = v.first_network
+    v.first_network = false
+    if first && joined { return }
+    out.push(.Hold { lock: .Check, ms: CHECK_MS })
+    out.push(.NetworkBack)
+}

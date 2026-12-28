@@ -1,0 +1,124 @@
+/// The kept session, over the ciphers of Java and the files of the app.
+namespace robo
+
+/// What version 2.3 wrote for the session of [signed].
+priv const JSON_2_3: str = "{\"server\":\"https://webui.example.test\",\"session_id\":\"session-1\",\"access_token\":\"access-é\",\"expires_at\":100,\"refresh_token\":\"refresh-secret\",\"pending_request_id\":\"request\",\"refresh_expires_at\":200}"
+
+priv fn signed() -> account.Stored {
+    account.Stored {
+        server: "https://webui.example.test", session_id: "session-1", access_token: "access-é", expires_at: 100, refresh_token: "refresh-secret"
+        pending_request_id: .Some("request"), refresh_expires_at: .Some(200)
+    }
+}
+
+priv fn session_file() -> str needs { droid.Java } fails { droid.Thrown } {
+    let dir = droid.obj(droid.Java.app(), "android/content/Context.getFilesDir()Ljava/io/File;", [])?
+    "${droid.text(dir, "java/io/File.getPath()Ljava/lang/String;", [])? ?? ""}/session"
+}
+
+/// The cipher of version 2.3 with the kept key: to encrypt (1), or to decrypt (2) with this IV.
+priv fn cipher_2_3(mode: i32, iv: Vec<u8>) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let c = droid.Java.static_call("javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;", [.Text { s: "AES/GCM/NoPadding" }])?.as_obj()
+    let key = kept("robo.key.session")?
+    if mode == 1 {
+        droid.unit(c, "javax/crypto/Cipher.init(ILjava/security/Key;)V", [.Int { v: 1 }, .Obj { o: key }])?
+    } else {
+        let spec = droid.Java.make("javax/crypto/spec/GCMParameterSpec(I[B)", [.Int { v: 128 }, .Bytes { b: iv.clone() }])?
+        droid.unit(c, "javax/crypto/Cipher.init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V", [.Int { v: 2 }, .Obj { o: key }, .Obj { o: spec }])?
+    }
+    c
+}
+priv fn done(c: droid.Obj, data: [u8]) -> Vec<u8> needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.bytes(droid.obj(c, "javax/crypto/Cipher.doFinal([B)[B", [.Bytes { b: data.to_vec() }])?)
+}
+
+/// A-055 A-056 A-057 A-058 A-060 A-063 both versions read the files of each other, with a key of the same kind
+@export("Java_top_supergeoff_relais_RoboVault_sameFileAsVersion23")
+pub fn same_file_as_version_2_3(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.SystemFs } { provide { droid.Vault.Live } { try {
+            install_keystore()?
+            let path = session_file()?
+            assert account.Store.load()? is .None
+            // Nothing to read: no key was needed yet.
+            assert kept("robo.key.session")?.is_null()
+
+            account.Store.save(signed())?
+            let spec = kept("robo.spec")?
+            let kind = "android/security/keystore/KeyGenParameterSpec"
+            assert droid.text(spec, "$kind.getKeystoreAlias()Ljava/lang/String;", [])? == .Some("session")
+            assert droid.int(spec, "$kind.getPurposes()I", [])? == 3 && droid.int(spec, "$kind.getKeySize()I", [])? == 256
+            for (member, value) in [("getBlockModes", "GCM"), ("getEncryptionPaddings", "NoPadding")] {
+                let list = droid.Java.items(droid.obj(spec, "$kind.$member()[Ljava/lang/String;", [])?)
+                assert list.len() == 1 && droid.Java.text(list[0]) == value
+            }
+            assert droid.bool(spec, "$kind.isRandomizedEncryptionRequired()Z", [])? && !droid.bool(spec, "$kind.isUserAuthenticationRequired()Z", [])?
+            assert !droid.bool(spec, "$kind.isUnlockedDeviceRequired()Z", [])? && !droid.bool(spec, "$kind.isStrongBoxBacked()Z", [])?
+
+            // What this version writes, read as version 2.3 did.
+            let file = std.sys.Fs.read(path)?
+            assert !std.sys.Fs.exists("$path.tmp")?
+            let plain = done(cipher_2_3(2, file.slice(0, 12))?, file.view_of()[12..])?
+            assert std.bytes.to_str(plain)? == JSON_2_3
+
+            // What version 2.3 wrote, read by this one, with the key already there.
+            let old = cipher_2_3(1, [])?
+            let written = droid.Java.bytes(droid.obj(old, "javax/crypto/Cipher.getIV()[B", [])?)
+            assert written.len() == 12
+            written.append_move(done(old, std.bytes.of_str(JSON_2_3))?)
+            std.sys.Fs.write(path, written)?
+            forget("robo.spec")?
+            assert account.Store.load()? == .Some(signed())
+            assert kept("robo.spec")?.is_null()
+
+            // The cipher draws another IV each time.
+            account.Store.save(signed())?
+            assert std.sys.Fs.read(path)?.slice(0, 12) != file.slice(0, 12)
+            assert kept("robo.spec")?.is_null()
+
+            // One damaged byte, then another key: no session, and no failure.
+            let bad = std.sys.Fs.read(path)?
+            bad[20] = bad[20] ^ 1
+            std.sys.Fs.write(path, bad)?
+            assert account.Store.load()? is .None
+            account.Store.save(signed())?
+            forget("robo.key.session")?
+            assert account.Store.load()? is .None
+
+            account.Store.save(signed())?
+            std.sys.Fs.write("$path.tmp", [1])?
+            account.Store.clear()
+            assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.tmp")?
+            remove_keystore()?
+            passed("RoboVault.sameFileAsVersion23")?
+        } catch {
+            droid.Thrown { class } => droid.died(droid.Thrown { class: class.clone() })
+            _ => assert false
+        } } }
+    } }
+}
+
+/// A-061 without a Keystore, which is so on Robolectric, a kept session is not a missing one
+@export("Java_top_supergeoff_relais_RoboVault_brokenKeystore")
+pub fn broken_keystore(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.SystemFs } { provide { droid.Vault.Live } { try {
+            remove_keystore()?
+            let path = session_file()?
+            std.sys.Fs.write(path, Vec.filled(28, 4u8))?
+            assert (try account.Store.load()) is .Err(_)
+            assert (try account.Store.save(signed())) is .Err(_)
+            assert std.sys.Fs.read(path)? == Vec.filled(28, 4u8)
+            // Too short to hold a session: the Keystore is not even asked.
+            std.sys.Fs.write(path, Vec.filled(27, 4u8))?
+            assert account.Store.load()? is .None
+            account.Store.clear()
+            passed("RoboVault.brokenKeystore")?
+        } catch {
+            droid.Thrown { class } => droid.died(droid.Thrown { class: class.clone() })
+            _ => assert false
+        } } }
+    } }
+}

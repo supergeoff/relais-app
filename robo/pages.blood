@@ -1,0 +1,448 @@
+/// The activity as Android runs it: its permissions, the pages of Android it opens, what it keeps of itself.
+namespace robo
+
+priv const SETTINGS_PAGE: str = "android.settings.APPLICATION_DETAILS_SETTINGS"
+
+/// The user refuses everything asked.
+priv fn refuse(activity: droid.Obj, code: i32, permissions: Vec<str>) needs { droid.Java } fails { droid.Thrown } {
+    let list: Vec<droid.Obj> = []
+    for permission in permissions {
+        list.push(droid.Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: permission.clone() }])?)
+    }
+    let names = droid.Java.new_array("java/lang/String", list)?
+    let kind = droid.Java.static_field("java/lang/Integer.TYPE:Ljava/lang/Class;")?.as_obj()
+    let results = droid.Java.static_call("java/lang/reflect/Array.newInstance(Ljava/lang/Class;I)Ljava/lang/Object;", [.Obj { o: kind }, .Int { v: permissions.len().to_i32() }])?.as_obj()
+    for i in 0..permissions.len() {
+        // PERMISSION_DENIED.
+        let _ = droid.Java.static_call("java/lang/reflect/Array.setInt(Ljava/lang/Object;II)V", [.Obj { o: results }, .Int { v: i.to_i32() }, .Int { v: -1 }])?
+    }
+    answered(activity)?
+    droid.unit(activity, "android/app/Activity.onRequestPermissionsResult(I[Ljava/lang/String;[I)V", [.Int { v: code }, .Obj { o: names }, .Obj { o: results }])?
+}
+
+/// The action and the data of the next page that the app opened, or nothing. The requests of permissions, which
+/// Android makes as activities too, are passed over.
+priv fn next_page() -> Option<(str, str)> needs { droid.Java } fails { droid.Thrown } {
+    loop {
+        let intent = droid.obj(application()?, "org/robolectric/shadows/ShadowContextWrapper.getNextStartedActivity()Landroid/content/Intent;", [])?
+        if intent.is_null() { return .None }
+        let action = action_of(intent)? ?? ""
+        if action != "android.content.pm.action.REQUEST_PERMISSIONS" {
+            return .Some((action, droid.text(intent, "android/content/Intent.getDataString()Ljava/lang/String;", [])? ?? ""))
+        }
+    }
+}
+
+/// Waits for the app to open a page.
+priv fn page_opened(mut p: Phone) -> (str, str) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..500 {
+        pump(mut p)?
+        if next_page()? is .Some(found) { return found.clone() }
+    }
+    droid.log_error("jamais : une page ouverte")
+    assert false
+    ("", "")
+}
+
+/// Waits for the request of `count` permissions that starts with `first`.
+priv fn asked(mut p: Phone, activity: droid.Obj, first: str, count: u64 = 0) -> Vec<str> needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..500 {
+        pump(mut p)?
+        let now = asked_now(activity)?
+        // Until the new one is made, the last request is still the one of before.
+        if !now.is_empty() && now[0] == first && (count == 0 || now.len() == count) { return now }
+    }
+    droid.log_error("jamais : la demande de $first")
+    assert false
+    []
+}
+
+/// Waits until the screen shows what `done` looks for.
+priv fn shows_soon(mut p: Phone, what: str, done: |Phone| -> bool) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..500 {
+        pump(mut p)?
+        if done(p) { return }
+    }
+    droid.log_error("jamais : $what")
+    assert false
+}
+
+/// Lets what is under way happen, before saying that nothing did.
+priv fn settle(mut p: Phone) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..30 { pump(mut p)? }
+}
+
+priv fn step(controller: droid.Obj, name: str) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.$name()Lorg/robolectric/android/controller/ActivityController;", [])?
+}
+
+/// Back from a page of Android: paused, then resumed, when what the phone allows is read again.
+priv fn come_back(controller: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    step(controller, "pause")?
+    step(controller, "resume")?
+}
+
+priv fn page_is(p: Phone, page: core.Page) -> bool { model(p) is .Some(m) && m.page == page }
+
+/// An intent of a notification.
+priv fn notice_intent(action: str, flags: i32) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let intent = droid.Java.make("android/content/Intent(Ljava/lang/String;)", [.Text { s: action.clone() }])?
+    let _ = droid.obj(intent, "android/content/Intent.addFlags(I)Landroid/content/Intent;", [.Int { v: flags }])?
+    droid.Java.keep(intent)
+}
+
+/// An activity opened by `intent`, with the state that another one kept, or none.
+priv fn open_with(intent: droid.Obj, bundle: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let controller = droid.Java.static_call(
+        "org/robolectric/Robolectric.buildActivity(Ljava/lang/Class;Landroid/content/Intent;)Lorg/robolectric/android/controller/ActivityController;",
+        [.Obj { o: droid.Java.class("top/supergeoff/relais/MainActivity")? }, .Obj { o: intent }])?.as_obj()
+    let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.create(Landroid/os/Bundle;)Lorg/robolectric/android/controller/ActivityController;", [.Obj { o: bundle }])?
+    for name in ["start", "resume", "visible"] { step(controller, name)? }
+    droid.Java.keep(controller)
+}
+
+priv fn kept_on(activity: droid.Obj) -> bool needs { droid.Java } fails { droid.Thrown } {
+    let window = droid.obj(activity, "android/app/Activity.getWindow()Landroid/view/Window;", [])?
+    let attributes = droid.obj(window, "android/view/Window.getAttributes()Landroid/view/WindowManager$$LayoutParams;", [])?
+    droid.Java.field(attributes, "android/view/WindowManager$$LayoutParams.flags:I")?.as_int() & 128 != 0
+}
+
+/// A-021 A-022 A-023 A-024 A-029 A-032 refused twice is refused for good: the page of the app is opened
+@export("Java_top_supergeoff_relais_RoboPages_refusedForGood")
+pub fn pages_refused_for_good(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let p = Phone { engine }
+            let controller = screen()?
+            let activity = activity_of(controller)?
+            click(p, .Associate)
+            let wanted = asked(mut p, activity, "android.permission.BLUETOOTH_SCAN")?
+            assert wanted == ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT", "android.permission.POST_NOTIFICATIONS"]
+            // An interrupted request says nothing.
+            refuse(activity, app.ASK_TO_ASSOCIATE, [])?
+            settle(mut p)?
+            assert model(p) is .Some(m) && m.problem != .Some(core.PERMISSION_TEXT.clone())
+            // The first refusal only says why.
+            refuse(activity, app.ASK_TO_ASSOCIATE, wanted)?
+            shows_soon(mut p, "le refus") { p => model(p) is .Some(m) && m.problem == .Some(core.PERMISSION_TEXT.clone()) }?
+            assert next_page()? is .None
+            // The second one, asked before and with nothing to explain, opens the page of the app.
+            click(p, .Associate)
+            settle(mut p)?
+            refuse(activity, app.ASK_TO_ASSOCIATE, wanted)?
+            let (action, data) = page_opened(mut p)?
+            assert action == SETTINGS_PAGE && data == "package:top.supergeoff.relais"
+            // Allowed there: the refusal is gone.
+            decide("grant", "android.permission.BLUETOOTH_SCAN")?
+            decide("grant", "android.permission.BLUETOOTH_CONNECT")?
+            come_back(controller)?
+            shows_soon(mut p, "le refus effacé") { p => model(p) is .Some(m) && m.health.bluetooth && m.problem != .Some(core.PERMISSION_TEXT.clone()) }?
+            click(p, .AppSettings)
+            let (again, _) = page_opened(mut p)?
+            assert again == SETTINGS_PAGE
+            hush(mut p)?
+            finished("RoboPages.refusedForGood")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-025 A-027 A-028 A-030 A-031 the health of the phone and what corrects it
+@export("Java_top_supergeoff_relais_RoboPages_health")
+pub fn pages_health(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let p = Phone { engine }
+            let notifications = shadow(system("notification")?, "android/app/NotificationManager", "ShadowNotificationManager")?
+            droid.unit(notifications, "org/robolectric/shadows/ShadowNotificationManager.setNotificationsEnabled(Z)V", [.Bool { v: false }])?
+            let controller = screen()?
+            let activity = activity_of(controller)?
+            shows_soon(mut p, "la santé") { p => model(p) is .Some(m) && !m.health.notifications && !m.health.battery && !m.health.bluetooth }?
+
+            // Not granted: asked for.
+            click(p, .Fix { fix: .Notifications })
+            let wanted = asked(mut p, activity, "android.permission.POST_NOTIFICATIONS")?
+            assert wanted.len() == 1
+            allow(activity, app.ASK_NOTIFICATIONS, wanted)?
+            settle(mut p)?
+            // Granted and still off: the settings of the notifications.
+            click(p, .Fix { fix: .Notifications })
+            let (action, _) = page_opened(mut p)?
+            assert action == "android.settings.APP_NOTIFICATION_SETTINGS"
+            droid.unit(notifications, "org/robolectric/shadows/ShadowNotificationManager.setNotificationsEnabled(Z)V", [.Bool { v: true }])?
+
+            click(p, .Fix { fix: .Battery })
+            let (action, data) = page_opened(mut p)?
+            assert action == "android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" && data == "package:top.supergeoff.relais"
+
+            // Nothing answers to the request nor to the list: the page of the app.
+            let packages = droid.obj(droid.Java.app(), "android/content/Context.getPackageManager()Landroid/content/pm/PackageManager;", [])?
+            let seen = extract(packages)?
+            let settings = droid.Java.make("android/content/ComponentName(Ljava/lang/String;Ljava/lang/String;)", [.Text { s: "reglages" }, .Text { s: "reglages.Fiche" }])?
+            let _ = droid.obj(seen, "org/robolectric/shadows/ShadowPackageManager.addActivityIfNotPresent(Landroid/content/ComponentName;)Landroid/content/pm/ActivityInfo;", [.Obj { o: settings }])?
+            let filter = droid.Java.make("android/content/IntentFilter(Ljava/lang/String;)", [.Text { s: SETTINGS_PAGE }])?
+            droid.unit(filter, "android/content/IntentFilter.addDataScheme(Ljava/lang/String;)V", [.Text { s: "package" }])?
+            droid.unit(filter, "android/content/IntentFilter.addCategory(Ljava/lang/String;)V", [.Text { s: "android.intent.category.DEFAULT" }])?
+            droid.unit(seen, "org/robolectric/shadows/ShadowPackageManager.addIntentFilterForActivity(Landroid/content/ComponentName;Landroid/content/IntentFilter;)V",
+                [.Obj { o: settings }, .Obj { o: filter }])?
+            droid.unit(application()?, "org/robolectric/shadows/ShadowApplication.checkActivities(Z)V", [.Bool { v: true }])?
+            click(p, .Fix { fix: .Battery })
+            let (action, data) = page_opened(mut p)?
+            assert action == SETTINGS_PAGE && data == "package:top.supergeoff.relais"
+
+            // Read again at each return to the screen.
+            let power = shadow(system("power")?, "android/os/PowerManager", "ShadowPowerManager")?
+            droid.unit(power, "org/robolectric/shadows/ShadowPowerManager.setIgnoringBatteryOptimizations(Ljava/lang/String;Z)V",
+                [.Text { s: "top.supergeoff.relais" }, .Bool { v: true }])?
+            come_back(controller)?
+            shows_soon(mut p, "la santé relue") { p => model(p) is .Some(m) && m.health.notifications && m.health.battery }?
+            hush(mut p)?
+            finished("RoboPages.health")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-226 A-228 the page, the sheet and the typed address come back; a notification opens its page once
+@export("Java_top_supergeoff_relais_RoboPages_restored")
+pub fn pages_restored(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Clock.Live } { try {
+            let p = Phone { engine: first }
+            let controller = open_with(notice_intent(app.ACTION_ACCOUNT, 0)?, droid.NULL)?
+            reach_page(mut p, .Account)?
+            click(p, .Typed { address: "https://chez.moi" })
+            settle(mut p)?
+
+            // A rotation.
+            step(controller, "recreate")?
+            settle(mut p)?
+            shows_soon(mut p, "la page après la rotation") { p => model(p) is .Some(m) && m.page == .Account && m.address == "https://chez.moi" }?
+
+            // A new intent moves the screen.
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.newIntent(Landroid/content/Intent;)Lorg/robolectric/android/controller/ActivityController;",
+                [.Obj { o: notice_intent(app.ACTION_HOME, 0)? }])?
+            reach_page(mut p, .Home)?
+            click(p, .Open { page: .Conversation })
+            click(p, .Sheet { sheet: .Some(.Model) })
+            settle(mut p)?
+
+            // The process is killed: only the bundle is left.
+            let bundle = droid.Java.keep(droid.Java.make("android/os/Bundle()", [])?)
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.saveInstanceState(Landroid/os/Bundle;)Lorg/robolectric/android/controller/ActivityController;", [.Obj { o: bundle }])?
+            for name in ["pause", "stop", "destroy"] { step(controller, name)? }
+            settle(mut p)?
+            let p = Phone { engine: relaunch(env)? }
+            // Restored from the notification that opened it first: the intent is not followed again.
+            let restored = open_with(notice_intent(app.ACTION_ACCOUNT, 0)?, bundle)?
+            shows_soon(mut p, "la page du processus relancé") { p =>
+                model(p) is .Some(m) && m.page == .Conversation && m.sheet == .Some(.Model) && m.address == "https://chez.moi"
+            }?
+            for name in ["pause", "stop", "destroy"] { step(restored, name)? }
+            settle(mut p)?
+            // Opened again from the recent apps: FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY.
+            let _ = open_with(notice_intent(app.ACTION_ACCOUNT, 0x00100000)?, droid.NULL)?
+            reach_page(mut p, .Home)?
+            hush(mut p)?
+            finished("RoboPages.restored")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn reach_page(mut p: Phone, page: core.Page) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..300 {
+        pump(mut p)?
+        if page_is(p, page) { return }
+    }
+    droid.log_error("jamais : la page demandée")
+    assert false
+}
+
+/// A-014 the blocked alerts of an earlier run go, the answers stay
+@export("Java_top_supergeoff_relais_RoboPages_earlierAlerts")
+pub fn pages_earlier_alerts(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Clock.Live } { try {
+            let manager = system("notification")?
+            // The ids of a blocked chat and of a finished answer.
+            for id in [2i32, 4i32] {
+                let builder = droid.Java.make("android/app/Notification$$Builder(Landroid/content/Context;Ljava/lang/String;)", [.Obj { o: droid.Java.app() }, .Text { s: "alerts" }])?
+                let notice = droid.obj(builder, "android/app/Notification$$Builder.build()Landroid/app/Notification;", [])?
+                droid.unit(manager, "android/app/NotificationManager.notify(Ljava/lang/String;ILandroid/app/Notification;)V",
+                    [.Text { s: "chat" }, .Int { v: id }, .Obj { o: notice }])?
+            }
+            let p = Phone { engine: relaunch(env)? }
+            let left: Vec<i32> = []
+            for _ in 0..300 {
+                settle_once()?
+                let all = droid.obj(manager, "android/app/NotificationManager.getActiveNotifications()[Landroid/service/notification/StatusBarNotification;", [])?
+                left.clear()
+                for one in droid.Java.items(all) { left.push(droid.int(one, "android/service/notification/StatusBarNotification.getId()I", [])?) }
+                if left.len() == 1 { break }
+            }
+            assert left == [4]
+            let _ = p
+            hush(mut p)?
+            finished("RoboPages.earlierAlerts")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn settle_once() needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    std.sys.Clock.sleep(std.time.millis(10))
+    let _ = droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper()V", [])?
+}
+
+/// The microphone is open, as the page of the diagnostic shows it.
+priv fn talking(p: Phone) -> bool { model(p) is .Some(m) && m.trial is .Talking { .. } }
+
+priv fn trial(engine: u64) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let p = Phone { engine }
+    let b = Badge.make()?
+    let controller = screen()?
+    let activity = activity_of(controller)?
+    reach(mut p, mut b, "compte connecté") { p, _ => signed_in(p) }?
+    click(p, .Open { page: .Diagnostic })
+
+    // Refused, the microphone still starts a trial, which says why it cannot.
+    click(p, .StartTrial)
+    let wanted = asked(mut p, activity, "android.permission.RECORD_AUDIO")?
+    // With it, the notifications, once in the life of the app.
+    assert wanted == ["android.permission.RECORD_AUDIO", "android.permission.POST_NOTIFICATIONS"]
+    refuse(activity, app.ASK_MICROPHONE, wanted)?
+    reach(mut p, mut b, "essai en échec") { p, _ => model(p) is .Some(m) && m.trial is .Failed { .. } }?
+    // The screen is let go on the main thread, after the model says so.
+    reach(mut p, mut b, "écran libre après l'échec") { _, _ => try { !kept_on(activity)? } catch { e => droid.died(e) } }?
+    click(p, .CloseTrial)
+    click(p, .StartTrial)
+    let again = asked(mut p, activity, "android.permission.RECORD_AUDIO", 1)?
+    assert again == ["android.permission.RECORD_AUDIO"]
+
+    allow(activity, app.ASK_MICROPHONE, again)?
+    reach(mut p, mut b, "on parle") { p, _ => talking(p) }?
+    reach(mut p, mut b, "écran allumé") { _, _ => try { kept_on(activity)? } catch { e => droid.died(e) } }?
+    // Leaving the page of the diagnostic closes the microphone.
+    click(p, .Open { page: .Home })
+    reach(mut p, mut b, "micro fermé") { p, _ => page_is(p, .Home) && !talking(p) }?
+    reach(mut p, mut b, "écran relâché") { _, _ => try { !kept_on(activity)? } catch { e => droid.died(e) } }?
+    hush(mut p)?
+}
+
+/// A-026 A-027 A-230 A-232 the trial of the microphone: its permissions, the screen kept on, the page left
+@export("Java_top_supergeoff_relais_RoboPages_microphone")
+pub fn pages_microphone(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } { try {
+            try {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                seed_account("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+                let engine = relaunch(env)?
+                let site: std.sync.Mutex<bench.Site> = std.sync.Mutex.new(bench.Site.new())
+                let failed: Option<str> = .None
+                scope {
+                    let server = fork { serve_plain(listener, site) }
+                    match move try trial(engine) {
+                        .Ok(_) => ()
+                        .Err(e) => failed = .Some(e.class.clone())
+                    }
+                    server.cancel()
+                }
+                let _ = std.sync.Mutex.into_inner(move site)
+                if failed is .Some(class) { droid.log_error("exception $class") } else { finished("RoboPages.microphone")? }
+            } catch {
+                std.sys.IoError { .. } => droid.log_error("pas de serveur local")
+                _ => ?
+            }
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn audible() -> bool needs { droid.Java } {
+    provide { droid.Audible.Live } { phone.alerts.Audible.audible() }
+}
+
+/// A-013 the phone makes a sound only without a filter on its interruptions
+@export("Java_top_supergeoff_relais_RoboPages_audible")
+pub fn pages_audible(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let manager = system("notification")?
+            // ALL, PRIORITY, NONE, ALARMS.
+            for (filter, sound) in [(1i32, true), (2i32, false), (3i32, false), (4i32, false), (1i32, true)] {
+                droid.unit(manager, "android/app/NotificationManager.setInterruptionFilter(I)V", [.Int { v: filter }])?
+                assert audible() == sound
+            }
+            // The engine is still starting: it must be up and waiting before the application goes.
+            let p = Phone { engine }
+            hush(mut p)?
+            finished("RoboPages.audible")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The threads of the engines that are alive, by their numbers. Every test of this process left one.
+priv fn engine_threads() -> Vec<i64> needs { droid.Java } fails { droid.Thrown } {
+    let map = droid.Java.static_call("java/lang/Thread.getAllStackTraces()Ljava/util/Map;", [])?.as_obj()
+    let keys = droid.obj(map, "java/util/Map.keySet()Ljava/util/Set;", [])?
+    let out: Vec<i64> = []
+    for thread in droid.Java.items(droid.obj(keys, "java/util/Set.toArray()[Ljava/lang/Object;", [])?) {
+        if droid.text(thread, "java/lang/Thread.getName()Ljava/lang/String;", [])? == .Some("engine") {
+            out.push(droid.Java.call(thread, "java/lang/Thread.getId()J", [])?.as_long())
+        }
+    }
+    out
+}
+
+/// What the thread numbered `id` has used of a processor.
+priv fn cpu_of(id: i64) -> i64 needs { droid.Java } fails { droid.Thrown } {
+    let bean = droid.Java.static_call("java/lang/management/ManagementFactory.getThreadMXBean()Ljava/lang/management/ThreadMXBean;", [])?.as_obj()
+    droid.Java.call(bean, "java/lang/management/ThreadMXBean.getThreadCpuTime(J)J", [.Long { v: id }])?.as_long()
+}
+
+priv fn type_many(engine: u64, task: u64) {
+    for i in 0..100 { app.post(engine, .Act { action: .Typed { address: "$task-$i" } }) }
+}
+
+/// A-011 what several threads send at once is all handled, by the one thread named `engine`
+@export("Java_top_supergeoff_relais_RoboPages_engineThread")
+pub fn pages_engine_thread(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Clock.Live, std.tasks.PoolTasks } { try {
+            // The thread of `App.onCreate` may not be listed yet.
+            for _ in 0..30 { settle_once()? }
+            let before = engine_threads()?
+            let engine = relaunch(env)?
+            let p = Phone { engine }
+            let controller = screen()?
+            click(p, .Open { page: .Account })
+            reach_page(mut p, .Account)?
+            let new: Vec<i64> = []
+            for id in engine_threads()? { if !before.contains(id) { new.push(id) } }
+            // One engine, one thread.
+            assert new.len() == 1
+            let used = cpu_of(new[0])?
+            scope {
+                let a = fork { type_many(engine, 1) }
+                let b = fork { type_many(engine, 2) }
+                let c = fork { type_many(engine, 3) }
+                type_many(engine, 4)
+                a.join_ok()
+                b.join_ok()
+                c.join_ok()
+            }
+            click(p, .Typed { address: "fin" })
+            shows_soon(mut p, "la dernière saisie") { p => model(p) is .Some(m) && m.address == "fin" }?
+            assert cpu_of(new[0])? > used
+            assert engine_threads()?.contains(new[0])
+            let _ = controller
+            hush(mut p)?
+            finished("RoboPages.engineThread")?
+        } catch { e => droid.died(e) } }
+    } }
+}

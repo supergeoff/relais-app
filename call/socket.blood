@@ -1,0 +1,230 @@
+/// The voice link over its WebSocket, in a task of its own.
+namespace call
+
+/// The server already knows this `User-Agent`, which OkHttp 5.3.2 sends.
+priv const USER_AGENT: str = "okhttp/5.3.2"
+priv const PATH: str = "/api/v1/audio/realtime"
+/// Each address has 10 s to connect, and the whole opening 25 s. `http.WsConn.connect` has one limit for both:
+/// a server that does not answer would end the call instead of being tried again.
+priv const CONNECT_SECONDS: i64 = 10
+priv const OPENING_MS: u64 = 25000
+priv const WRITE_MS: u64 = 10000
+/// How long a read waits before the commands are looked at again.
+priv const READ_MS: u64 = 10
+/// A block of sound may be large, and the original set no limit.
+priv const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
+
+fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
+
+/// The WebSocket address of the server, or nothing for cleartext that would leave this machine.
+fn socket_url(server: str) -> Option<str> {
+    if server.starts_with("https:") { return .Some("wss:${server[6..]}$PATH") }
+    if server.starts_with("http://127.0.0.1:") || server.starts_with("http://127.0.0.1/") {
+        return .Some("ws:${server[5..]}$PATH")
+    }
+    .None
+}
+
+/// What a failed opening means: a reply other than 101 is a refusal, with its status.
+fn opening_cause(error: http.WsConnError) -> Cause {
+    match error {
+        .Protocol(problem) => match problem {
+            .BadUpgrade { status, .. } =>
+                if status == 101 {
+                    lost(.Protocol)
+                } else {
+                    .Bridge { code: .Some(status.to_i64()), refusal: .None, loss: .Refused }
+                }
+            _ => lost(.Protocol)
+        }
+        .Transport(_) => lost(.Network)
+    }
+}
+
+fn reading_cause(error: http.WsConnError) -> Cause {
+    match error {
+        .Protocol(_) => lost(.Protocol)
+        .Transport(_) => lost(.Network)
+    }
+}
+
+fn close_cause(closed: http.WsClosed) -> Cause {
+    let code: Option<i64> = match closed {
+        .Clean(close) => match close {
+            .NoStatus => .Some(1005)
+            .Status { code, .. } => .Some(code.to_i64())
+        }
+        .Abnormal => .None
+    }
+    .Bridge { code, refusal: .None, loss: .Network }
+}
+
+/// Opens one voice link and keeps it until it is lost or `commands` is closed. What the server says is given
+/// to `said`, in its order; `.Lost` is the last thing said. Closing `commands` once the call is ready closes
+/// the link with code 1000. Before `.Ready`, the opening does not look at `commands`: cancelling the task
+/// that runs this cuts the link and nothing more is said. For [Effect.Close], the host cancels only before
+/// `.Ready` and closes `commands` only after: a link cancelled later would be cut without its code 1000.
+pub fn run_link(auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(url) = socket_url(auth.server) else {
+        said(.Lost { cause: lost(.Network) })
+        return
+    }
+    provide { http.DnsLookup } {
+        try {
+            carry(open(url)?, auth, commands, said)
+        } catch {
+            error => if !commands.is_closed() && !std.tasks.scope_cancelled() {
+                said(.Lost { cause: opening_cause(error) })
+            },
+        }
+    }
+}
+
+/// An open WebSocket, for the voice and for the signals. `http.WsConn.connect` knows no IPv6 address.
+pub fn open(url: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError } {
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
+    let deadline = after_ms(OPENING_MS)
+    let parsed = try { http.ws_parse_url(url)? } catch { e => fail http.WsConnError.Protocol(e) }
+    let secure = parsed.scheme is .Https
+    let host = if parsed.port == http.default_port(parsed.scheme) { parsed.host.clone() } else { "${parsed.host}:${parsed.port}" }
+    let nonce: [u8; 16] = [0; 16]
+    let random = drawn(16)?
+    for i in 0..16 { nonce[i] = random[i] }
+    let client = try {
+        http.WsClient.connect(host, parsed.target, nonce, [("User-Agent", USER_AGENT)], .None, limits)?
+    } catch { e => fail http.WsConnError.Protocol(e) }
+    let fd = dial(parsed)?
+    let socket = if secure { secured(move fd, parsed.host, deadline)? } else {
+        try { http.Socket.from_fd(move fd)? } catch { e => fail unreachable(e) }
+    }
+    http.WsConn.from_socket(move socket, move client, deadline)?
+}
+
+fn unreachable(move e: std.sys.IoError) -> http.WsConnError { .Transport(.Network { err: e }) }
+
+fn drawn(count: u64) -> Vec<u8> needs { std.sys.Random } fails { http.WsConnError } {
+    try { std.sys.Random.bytes(count)? } catch { e => fail unreachable(std.sys.io_of(e.code, "random")) }
+}
+
+/// Connects to the first address of the server that answers, those of IPv4 first.
+fn dial(url: http.Url) -> std.os.Fd needs { std.sys.Net, http.HostLookup } fails { http.WsConnError } {
+    let last = http.WsConnError.Transport(.NoAddress { host: url.host.clone() })
+    let found = try { http.HostLookup.resolve(url.host)? } catch { e => fail http.WsConnError.Transport(e) }
+    for newer in [false, true] {
+        for address in found {
+            if std.tasks.scope_cancelled() { fail http.WsConnError.Transport(.Cancelled) }
+            let ip = try { std.sys.IpAddr.parse(address)? } catch { std.Malformed { .. } => continue }
+            if (ip is .V6 { .. }) != newer { continue }
+            let to = std.sys.SocketAddr.from_ip(ip, url.port)
+            let tried = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 }))
+            match move tried {
+                .Ok(fd) => return fd
+                .Err(e) => { last = unreachable(e) }
+            }
+        }
+    }
+    fail last
+}
+
+fn secured(move fd: std.os.Fd, host: str, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.WsConnError } {
+    let ready: Result<(tls.ClientConfig, [u8; 32]), http.WsConnError> = try {
+        let name = try { tls.ServerName.parse(host)? } catch { _ => fail http.WsConnError.Protocol(.BadUrl { url: host.clone() }) }
+        let roots = try { tls.TrustStore.system()? } catch { e => fail http.WsConnError.Transport(.Tls { err: e }) }
+        let seed: [u8; 32] = [0; 32]
+        let random = drawn(32)?
+        for i in 0..32 { seed[i] = random[i] }
+        Result<(tls.ClientConfig, [u8; 32]), http.WsConnError>.Ok(
+            (tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }, seed),
+        )
+    } catch { e => Result<(tls.ClientConfig, [u8; 32]), http.WsConnError>.Err(e) }
+    match move ready {
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        }
+        .Ok(pair) => {
+            let (config, seed) = move pair
+            // A read with a deadline only keeps it on a socket that never blocks.
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err { .. } {
+                std.sys.Net.close(move fd) ?? ()
+                fail http.WsConnError.Transport(.Short)
+            }
+            let hello = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+            try { http.Socket.handshake(move hello, deadline)? } catch {
+                // Whatever it is, the link reports a lost network.
+                _ => fail http.WsConnError.Transport(.Short)
+            }
+        }
+    }
+}
+
+/// The life of an open socket.
+fn carry(move conn: http.WsConn, auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let outcome: Result<bool, Cause> = try {
+        Result<bool, Cause>.Ok(pump(mut conn, auth, commands, said)?)
+    } catch {
+        cause => Result<bool, Cause>.Err(cause),
+    }
+    match outcome {
+        .Ok(ready) => if ready { conn.close(.Status { code: 1000, reason: "" }, WRITE_MS) } else { conn.abort() }
+        .Err(cause) => {
+            // Cancelling may stop a write, which then looks like a lost network.
+            if !commands.is_closed() && !std.tasks.scope_cancelled() { said(.Lost { cause }) }
+            conn.close(.Status { code: 1000, reason: "" }, 1000)
+        }
+    }
+}
+
+/// Carries commands and what is said until `commands` is closed. True when the server was ready by then.
+fn pump(mut conn: http.WsConn, auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ()) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Cause } {
+    let listener = Listener.new()
+    let ready = false
+    if !commands.is_closed() { send(mut conn, auth.first_message())? }
+    loop {
+        // The caller has no command to send before the server is ready.
+        loop {
+            match commands.try_recv() {
+                // Once the server has closed, the command is dropped: what it said before is still to be read.
+                .Ok(command) => if conn.phase() is .Open { send(mut conn, command.to_json())? }
+                .Err(.Empty) => break
+                .Err(.Closed) => return ready
+            }
+        }
+        let read: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(after_ms(READ_MS))
+        let event: Option<http.WsEvent> = match move read {
+            .Ok(found) => found.clone()
+            .Err(.Transport(.Timeout)) => continue
+            .Err(.Transport(.Cancelled)) => return ready
+            .Err(error) => fail reading_cause(error)
+        }
+        let .Some(found) = event else { fail lost(.Network) }
+        match found {
+            .Message(.Text(text)) => {
+                if listener.received(text) is .Some(heard) {
+                    match heard {
+                        .Lost { cause } => fail cause
+                        .Ready { ready: opened } => {
+                            ready = true
+                            said(.Ready { ready: Ready { model: opened.model.clone(), voice: opened.voice.clone() } })
+                        }
+                        .Message { event: message } => said(.Message { event: message.clone() })
+                    }
+                }
+            }
+            .Closed(closed) => fail close_cause(closed)
+            _ => {}
+        }
+    }
+}
+
+fn send(mut conn: http.WsConn, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Cause } {
+    let sent: Result<(), http.WsConnError> = try conn.send_text(text, after_ms(WRITE_MS))
+    if sent is .Err(error) { fail reading_cause(error) }
+}

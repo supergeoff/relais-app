@@ -1,0 +1,44 @@
+namespace droid
+
+priv layer core.Prefs.StoreAsked(asked: bool): core.Prefs {
+    fn text(key: str) -> Option<str> { .None }
+    fn int(key: str) -> Option<i32> { .None }
+    fn long(key: str) -> Option<i64> { .None }
+    fn flag(key: str) -> Option<bool> {
+        if asked && key == "asked:android.permission.POST_NOTIFICATIONS" { .Some(true) } else { .None }
+    }
+    fn write(changes: Vec<core.Change>) { assert false }
+}
+
+priv fn permissions_on(sdk: i32, check: i32, asked: bool, action: Action) -> Vec<str> {
+    provide { Java.StoreFake, core.Prefs.StoreAsked(asked) } {
+        StorePhone.reply("Build$$VERSION.SDK_INT", .Int { v: sdk })
+        StorePhone.reply("Context.checkSelfPermission", .Int { v: check })
+        permissions_for(action)
+    }
+}
+
+test "A-054 the permissions asked before each action" {
+    let nearby = ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+    let notifications = "android.permission.POST_NOTIFICATIONS"
+    assert permissions_on(33, -1, false, .Associate) == [nearby[0].clone(), nearby[1].clone(), notifications.clone()]
+    assert permissions_on(32, -1, false, .Associate) == [nearby[0].clone(), nearby[1].clone()]
+    assert permissions_on(34, -1, false, .AllowBluetooth) == [nearby[0].clone(), nearby[1].clone()]
+    assert permissions_on(33, -1, false, .AllowNotifications) == [notifications.clone()]
+    assert permissions_on(33, 0, false, .AllowNotifications).is_empty()
+    assert permissions_on(32, -1, false, .AllowNotifications).is_empty()
+    assert permissions_on(33, -1, false, .Trial) == ["android.permission.RECORD_AUDIO", notifications.clone()]
+    assert permissions_on(33, -1, true, .Trial) == ["android.permission.RECORD_AUDIO"]
+    assert permissions_on(33, 0, false, .Trial).is_empty()
+}
+
+test "a permission is granted when Android answers zero" {
+    provide { Java.StoreFake } {
+        assert bluetooth_allowed()
+        assert bluetooth_health()
+        StorePhone.reply("Context.checkSelfPermission", .Int { v: -1 })
+        assert !granted("android.permission.RECORD_AUDIO")
+        assert !bluetooth_health()
+        assert StorePhone.log()[0] == "Context.checkSelfPermission android.permission.BLUETOOTH_CONNECT"
+    }
+}

@@ -1,0 +1,62 @@
+/// The driver of `speaker`: the thread of the host is played by the `step` operation.
+namespace bench
+
+fn close_left(mut s: call.LineSpeaker) needs { call.Outputs } {
+    for line in s.left() { call.Outputs.close(line) }
+}
+
+/// One turn of the thread that moves the sound.
+fn move_sound(w: Wires, mut s: call.LineSpeaker) needs { call.Outputs } {
+    close_left(mut s)
+    if s.wants() is .Some(real) {
+        let line: Option<u64> = if real { call.Outputs.open() } else { .None }
+        s.opened(line)
+    }
+    if s.move_on() {
+        std.sync.Shared.with_mutex(w.env) { mut e => e.put("idle") }
+    }
+    close_left(mut s)
+}
+
+/// What the scenario does to the last output, if any was opened.
+fn on_output(w: Wires, op: std.json.Value) {
+    std.sync.Shared.with_mutex(w.env) { mut e =>
+        if !e.outputs.is_empty() {
+            let last = e.outputs.len() - 1
+            if s(op, 0) == "heard" {
+                e.outputs[last].position += std.num.min(n(op, 1), e.outputs[last].written - e.outputs[last].position)
+            } else {
+                e.outputs[last].broken = true
+            }
+        }
+    }
+}
+
+pub fn speaker_case(w: Wires, c: Case) {
+    let speaker = call.LineSpeaker.new()
+    provide { call.Outputs.Bench(w.env.share()) } {
+        for op in c.ops {
+            let word = s(op, 0)
+            if word == "play" {
+                speaker.play(noise(n(op, 1), u(op, 2)))
+            } else if word == "stop" {
+                speaker.stop()
+            } else if word == "step" {
+                std.sync.Shared.with_mutex(w.env) { mut e => e.nanos += n(op, 1) * 1000000 }
+                move_sound(w, mut speaker)
+            } else if word == "heard" || word == "break" {
+                on_output(w, op)
+            } else if word == "output" {
+                std.sync.Shared.with_mutex(w.env) { mut e => e.output = b(op, 1) }
+            } else if word == "present" {
+                std.sync.Shared.with_mutex(w.env) { mut e => e.present = b(op, 1) }
+            } else {
+                assert word == "available"
+                let available = speaker.available()
+                std.sync.Shared.with_mutex(w.env) { mut e => e.put("available $available") }
+            }
+            let played = speaker.played_samples()
+            std.sync.Shared.with_mutex(w.env) { mut e => e.put("$word $played") }
+        }
+    }
+}

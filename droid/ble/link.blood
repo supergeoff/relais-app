@@ -1,0 +1,749 @@
+/// The Bluetooth link with the badge: a machine that one thread drives with [Link.step] and its actions. What
+/// Kotlin posted to its handler goes through the queue of the host ([Out.Post]), so that the callbacks already
+/// waiting there come first.
+namespace droid.ble
+
+/// What happens to the link. A callback of Android carries the number of its connection or of its search: one
+/// that comes late, after a close, is ignored.
+pub enum Event {
+    Connection { connection: u64, status: i32, state: i32 }
+    Mtu { connection: u64, mtu: i32, status: i32 }
+    Services { connection: u64, status: i32 }
+    /// A descriptor or a characteristic was written.
+    Written { connection: u64, status: i32 }
+    Changed { connection: u64, uuid: str, value: Vec<u8> }
+    /// The badge was seen: `device` is released by the link.
+    Found { scan: u64, address: str, device: u64 }
+    ScanFailed { scan: u64, code: i32 }
+    BluetoothState { state: i32 }
+    BondState { address: str, state: i32 }
+    KeyMissing { address: str }
+    /// Asked by [Out.After].
+    Timer { id: u64 }
+    /// Asked by [Out.Post].
+    Posted { id: u64 }
+    /// From the engine, for the link of this number.
+    Send { link: u64, message: link.FromPhone }
+    /// The voice of the answer.
+    Say { frame: Vec<u8> }
+    Hush { stream: u32, stop: Option<Vec<u8>> }
+}
+
+priv const STATE_CONNECTED: i32 = 2
+priv const STATE_DISCONNECTED: i32 = 0
+priv const BOND_NONE: i32 = 10
+priv const BOND_BONDING: i32 = 11
+priv const BOND_BONDED: i32 = 12
+priv const ADAPTER_OFF: i32 = 10
+priv const ADAPTER_ON: i32 = 12
+/// The badge closed the link itself.
+priv const PEER_CLOSED: i32 = 19
+priv const MTU: i32 = 247
+priv const SCAN_MS: i64 = 30000
+priv const BOND_MS: i64 = 60000
+priv const TEST_TIMER_MS: i64 = 30000
+priv const OPERATION_MS: i64 = 10000
+priv const RETRY_MS: i64 = 5000
+priv const RETRY_LOCK_MS: i64 = 15000
+/// Between a refused voice write and the next one.
+priv const REFUSED_MS: i64 = 10
+priv const AWAKE_LOCK_MS: i64 = 600000
+priv const TIMED_OUT: i32 = -1
+priv const NOT_STARTED: i32 = -2
+
+priv struct Gatt { id: u64, address: str }
+
+/// What Kotlin posted to its handler.
+priv enum Post {
+    Write { connection: u64, bytes: Vec<u8> }
+    Voice { connection: u64, bytes: Vec<u8> }
+    NeedsRepair
+}
+
+/// One GATT operation at a time. Only a voice frame may be lost: any other failure is one of the link.
+priv enum Op {
+    Mtu
+    Discover
+    Subscribe { uuid: str }
+    Message { bytes: Vec<u8> }
+    Voice { bytes: Vec<u8> }
+}
+
+priv struct Waiting { id: u64, post: Post }
+
+@derive(Copy)
+priv struct Refused { id: u64, connection: u64 }
+
+pub struct Link {
+    priv session: Session
+    priv gatt: Option<Gatt>
+    priv connected: bool
+    priv setup_started: bool
+    priv scan: Option<u64>
+    /// The device that the search found, kept while the link to it lasts.
+    priv device: Option<(str, u64)>
+    /// The badge being associated, while Android removes the pairing it had.
+    priv unbonding: Option<str>
+    priv associating: bool
+    priv destroyed: bool
+    priv waiting: Vec<Op>
+    priv current: Option<Op>
+    priv posts: Vec<Waiting>
+    /// The last number given to a timer or a post.
+    priv numbers: u64
+    priv retry: Option<u64>
+    priv scan_timer: Option<u64>
+    priv bond_timer: Option<u64>
+    priv test_timer: Option<u64>
+    priv op_timer: Option<u64>
+    priv refused: Vec<Refused>
+}
+
+/// Listens to Bluetooth. Links, timers and posts are numbered after `after`: [Link.last_number] of the link
+/// before, so that what the host still holds for it is ignored.
+pub fn Link.new(after: u64 = 0) -> Link needs { Radio } {
+    Radio.watch()
+    Link {
+        session: Session.new(after)
+        gatt: .None
+        connected: false
+        setup_started: false
+        scan: .None
+        device: .None
+        unbonding: .None
+        associating: false
+        destroyed: false
+        waiting: []
+        current: .None
+        posts: []
+        numbers: after
+        retry: .None
+        scan_timer: .None
+        bond_timer: .None
+        test_timer: .None
+        op_timer: .None
+        refused: []
+    }
+}
+
+/// Whether an association is under way: the service must then stay.
+pub fn Link.associating(l: Link) -> bool { l.associating }
+
+/// What [Link.new] wants of the link that follows this one.
+pub fn Link.last_number(l: Link) -> u64 { std.num.max(l.numbers, l.session.last_link()) }
+
+pub fn Link.step(mut l: Link, move event: Event, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if l.destroyed {
+        if event is .Found { device, .. } { Radio.release_device(device) }
+        return
+    }
+    handle(mut l, move event, now_ms, mut out)
+}
+
+/// Waits for the badge, unless the link is already there or not wanted.
+pub fn Link.open(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    open(mut l, now_ms, mut out)
+}
+
+/// Ends the link and everything under way. [Link.open] starts it again.
+pub fn Link.stop(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    stop(mut l, now_ms, mut out)
+}
+
+pub fn Link.destroy(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    Radio.unwatch()
+    stop(mut l, now_ms, mut out)
+    l.posts.clear()
+    l.retry = .None
+    l.test_timer = .None
+    l.refused.clear()
+    l.destroyed = true
+}
+
+pub fn Link.request_association(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    l.associating = true
+    associate(mut l, now_ms, mut out)
+}
+
+/// Ends the association under way, and goes back to the badge there was before.
+pub fn Link.cancel_association(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if !l.associating { return }
+    l.associating = false
+    l.unbonding = .None
+    stop_scan(mut l)
+    l.bond_timer = .None
+    close_gatt(mut l, now_ms, mut out)
+    out.push(.Problem { text: .None })
+    open(mut l, now_ms, mut out)
+    out.push(.Ended)
+}
+
+/// Ends the link, then removes the pairing.
+pub fn Link.forget(mut l: Link, address: str, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    stop(mut l, now_ms, mut out)
+    if !unpair(address) { out.push(.Problem { text: .Some(core.UNPAIR_BY_HAND) }) }
+}
+
+pub fn Link.r#test(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let said: Vec<Out> = []
+    l.session.start_test(now_ms, mut said)
+    relay(mut l, move said, mut out)
+    l.test_timer = .Some(after(mut l, TEST_TIMER_MS, mut out))
+    open(mut l, now_ms, mut out)
+}
+
+pub fn Link.settings_changed(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let said: Vec<Out> = []
+    l.session.settings_changed(mut said)
+    relay(mut l, move said, mut out)
+}
+
+priv fn handle(mut l: Link, move event: Event, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    match move event {
+        .Connection { connection, status, state } => {
+            if is_current(l, connection) { connection_changed(mut l, status, state, now_ms, mut out) }
+        }
+        .Mtu { connection, mtu, status } => {
+            if is_current(l, connection) {
+                if status == 0 { l.session.mtu(mtu.to_u64()) }
+                finished(mut l, status, now_ms, mut out)
+            }
+        }
+        .Services { connection, status } | .Written { connection, status } => {
+            if is_current(l, connection) { finished(mut l, status, now_ms, mut out) }
+        }
+        .Changed { connection, uuid, value } => {
+            if is_current(l, connection) { received(mut l, uuid, value, now_ms, mut out) }
+        }
+        .Found { scan, address, device } => found(mut l, scan, address, device, now_ms, mut out)
+        .ScanFailed { scan, code } => {
+            if l.scan == .Some(scan) { association_failed(mut l, "Recherche impossible ($code)", now_ms, mut out) }
+        }
+        .BluetoothState { state } => bluetooth(mut l, state, now_ms, mut out)
+        .BondState { address, state } => bond_changed(mut l, address, state, now_ms, mut out)
+        .KeyMissing { address } => key_missing(mut l, address, now_ms, mut out)
+        .Timer { id } => timer(mut l, id, now_ms, mut out)
+        .Posted { id } => posted(mut l, id, now_ms, mut out)
+        .Send { link: number, message } => {
+            let said: Vec<Out> = []
+            l.session.send_from(number, move message, now_ms, mut said)
+            relay(mut l, move said, mut out)
+        }
+        .Say { frame } => {
+            let said: Vec<Out> = []
+            l.session.say(move frame, now_ms, mut said)
+            relay(mut l, move said, mut out)
+        }
+        .Hush { stream, stop } => {
+            let said: Vec<Out> = []
+            l.session.hush(stream, move stop, now_ms, mut said)
+            relay(mut l, move said, mut out)
+        }
+    }
+}
+
+/// Does what the session asked, in its order.
+priv fn relay(mut l: Link, move said: Vec<Out>, mut out: Vec<Out>) needs { Radio } {
+    for item in move said {
+        match item {
+            .Write { bytes } => {
+                if l.gatt is .Some(g) { post(mut l, .Write { connection: g.id, bytes: bytes.clone() }, mut out) }
+            }
+            .WriteVoice { bytes } => {
+                if l.gatt is .Some(g) { post(mut l, .Voice { connection: g.id, bytes: bytes.clone() }, mut out) }
+            }
+            .Forgotten => {
+                post(mut l, .NeedsRepair, mut out)
+                out.push(.Forgotten)
+            }
+            .Stay { ms } => Radio.hold(.Session, ms)
+            .Log { line } => Radio.log(line)
+            other => out.push(move other)
+        }
+    }
+}
+
+/// What Kotlin gave to `handler.post`.
+priv fn post(mut l: Link, move what: Post, mut out: Vec<Out>) {
+    l.numbers += 1
+    out.push(.Post { id: l.numbers })
+    l.posts.push(Waiting { id: l.numbers, post: move what })
+}
+
+/// The host comes back to what [post] left. What it cleared since is not there any more.
+priv fn posted(mut l: Link, id: u64, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let due: Option<Post> = .None
+    let rest: Vec<Waiting> = []
+    for waiting in move std.mem.take(mut l.posts) {
+        let Waiting { id: number, post: what } = move waiting
+        if number == id { due = .Some(move what) } else { rest.push(Waiting { id: number, post: move what }) }
+    }
+    l.posts = move rest
+    if move due is .Some(what) { run_post(mut l, move what, now_ms, mut out) }
+}
+
+priv fn run_post(mut l: Link, move post: Post, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    match move post {
+        .Write { connection, bytes } => {
+            if !is_current(l, connection) { return }
+            if !Radio.has(connection, link.TO_BADGE) {
+                restart_later(mut l, now_ms, mut out)
+                return
+            }
+            add(mut l, .Message { bytes: bytes.clone() }, now_ms, mut out)
+        }
+        .Voice { connection, bytes } => {
+            if !is_current(l, connection) { return }
+            if !Radio.has(connection, link.SPEAKER) {
+                voice_written(mut l, false, mut out)
+                return
+            }
+            add(mut l, .Voice { bytes: bytes.clone() }, now_ms, mut out)
+        }
+        .NeedsRepair => needs_repair(mut l, now_ms, mut out)
+    }
+}
+
+priv fn voice_written(mut l: Link, sent: bool, mut out: Vec<Out>) needs { Radio } {
+    let said: Vec<Out> = []
+    l.session.voice_written(sent, mut said)
+    relay(mut l, move said, mut out)
+}
+
+priv fn is_current(l: Link, connection: u64) -> bool {
+    if l.gatt is .Some(g) { g.id == connection } else { false }
+}
+
+priv fn after(mut l: Link, ms: i64, mut out: Vec<Out>) -> u64 {
+    l.numbers += 1
+    out.push(.After { ms, id: l.numbers })
+    l.numbers
+}
+
+priv fn timer(mut l: Link, id: u64, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let due: Option<u64> = .Some(id)
+    if l.retry == due {
+        l.retry = .None
+        open(mut l, now_ms, mut out)
+    } else if l.scan_timer == due {
+        l.scan_timer = .None
+        association_failed(mut l, "Badge introuvable", now_ms, mut out)
+    } else if l.bond_timer == due {
+        l.bond_timer = .None
+        association_failed(mut l, "Association sans réponse", now_ms, mut out)
+    } else if l.test_timer == due {
+        l.test_timer = .None
+        let said: Vec<Out> = []
+        l.session.tick(now_ms, mut said)
+        relay(mut l, move said, mut out)
+    } else if l.op_timer == due {
+        l.op_timer = .None
+        fail_queue(mut l, TIMED_OUT, now_ms, mut out)
+    } else if l.refused.find_index({ r => r.id == id }) is .Some(at) {
+        let connection = l.refused[at].connection
+        l.refused.retain { r => r.id != id }
+        if is_current(l, connection) { voice_written(mut l, false, mut out) }
+    }
+}
+
+priv fn idle(mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    out.push(.Status { status: core.shown_status(core.Settings.read(), Radio.allowed()) })
+}
+
+priv fn open(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if Radio.allowed() { out.push(.ClearProblem { text: core.PERMISSION_TEXT }) }
+    let settings = core.Settings.read()
+    if !settings.link_on {
+        stop(mut l, now_ms, mut out)
+        return
+    }
+    if l.associating || l.gatt.is_some() { return }
+    l.retry = .None
+    let .Some(address) = settings.badge else {
+        idle(mut out)
+        return
+    }
+    if settings.needs_repair {
+        idle(mut out)
+        return
+    }
+    if !Radio.allowed() {
+        out.push(.Problem { text: .Some(core.PERMISSION_TEXT) })
+        idle(mut out)
+        return
+    }
+    if !Radio.enabled() {
+        out.push(.Status { status: .BluetoothOff })
+        return
+    }
+    out.push(.ClearProblem { text: core.BLUETOOTH_TEXT })
+    idle(mut out)
+    connect(mut l, address, true, now_ms, mut out)
+}
+
+priv fn stop(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let was_associating = l.associating
+    l.associating = false
+    l.unbonding = .None
+    let reason = core.test_refusal(core.Settings.read(), Radio.allowed(), true) ?? "Liaison arrêtée."
+    end_test(mut l, reason, mut out)
+    stop_scan(mut l)
+    l.retry = .None
+    l.bond_timer = .None
+    close_gatt(mut l, now_ms, mut out)
+    Radio.release(.Retry)
+    idle(mut out)
+    if was_associating { out.push(.Ended) }
+}
+
+priv fn end_test(mut l: Link, reason: str, mut out: Vec<Out>) needs { Radio } {
+    let said: Vec<Out> = []
+    l.session.end_test(reason, mut said)
+    relay(mut l, move said, mut out)
+}
+
+priv fn associate(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    l.unbonding = .None
+    stop_scan(mut l)
+    l.retry = .None
+    l.bond_timer = .None
+    close_gatt(mut l, now_ms, mut out)
+    if !Radio.may_scan() || !Radio.allowed() {
+        association_failed(mut l, core.PERMISSION_TEXT, now_ms, mut out)
+        return
+    }
+    // None without Bluetooth on or without a scanner: nothing is then said to be searched.
+    let .Some(scan) = Radio.start_scan() else {
+        association_failed(mut l, core.BLUETOOTH_TEXT, now_ms, mut out)
+        return
+    }
+    out.push(.Status { status: .Searching })
+    l.scan = .Some(scan)
+    l.scan_timer = .Some(after(mut l, SCAN_MS, mut out))
+}
+
+priv fn found(mut l: Link, scan: u64, address: str, device: u64, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if l.scan != .Some(scan) {
+        Radio.release_device(device)
+        return
+    }
+    stop_scan(mut l)
+    out.push(.Status { status: .Connecting })
+    l.bond_timer = .Some(after(mut l, BOND_MS, mut out))
+    l.device = .Some((address.clone(), device))
+    // Android keeps its pairing when the badge loses its own, and encryption then fails for ever: the old one is
+    // removed before pairing.
+    if Radio.bond_state(address, device) != BOND_BONDED {
+        connect(mut l, address, false, now_ms, mut out)
+        return
+    }
+    l.unbonding = .Some(address.clone())
+    if !unpair(address) { association_failed(mut l, core.UNPAIR_BY_HAND, now_ms, mut out) }
+}
+
+priv fn stop_scan(mut l: Link) needs { Radio } {
+    l.scan_timer = .None
+    if l.scan is .Some(scan) {
+        // Android takes no stop without the permission: its callback is only let go.
+        if Radio.allowed() { Radio.stop_scan(scan) } else { Radio.drop_scan(scan) }
+    }
+    l.scan = .None
+}
+
+/// The device found for this address, or 0.
+priv fn device_of(l: Link, address: str) -> u64 {
+    if l.device is .Some((found, device)) {
+        if found == address { return device }
+    }
+    0
+}
+
+priv fn connect(mut l: Link, address: str, auto: bool, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if Radio.connect(address, device_of(l, address), auto) is .Some(id) {
+        l.gatt = .Some(Gatt { id, address: address.clone() })
+    } else if l.associating {
+        l.gatt = .None
+        association_failed(mut l, "Association impossible", now_ms, mut out)
+    } else {
+        l.gatt = .None
+        restart_later(mut l, now_ms, mut out)
+    }
+}
+
+priv fn close_gatt(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio } {
+    l.waiting.clear()
+    l.current = .None
+    l.op_timer = .None
+    // First: a write asked from now on is dropped.
+    if std.mem.replace(mut l.gatt, .None) is .Some(old) { Radio.close(old.id) }
+    l.connected = false
+    l.setup_started = false
+    let said: Vec<Out> = []
+    l.session.closed(now_ms, mut said)
+    relay(mut l, move said, mut out)
+    Radio.release(.Session)
+    if std.mem.replace(mut l.device, .None) is .Some((_, device)) { Radio.release_device(device) }
+}
+
+priv fn restart_later(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    close_gatt(mut l, now_ms, mut out)
+    idle(mut out)
+    if !core.Settings.read().link_on { return }
+    // A delayed message does not run while the CPU sleeps.
+    Radio.hold(.Retry, RETRY_LOCK_MS)
+    l.retry = .Some(after(mut l, RETRY_MS, mut out))
+}
+
+priv fn association_failed(mut l: Link, reason: str, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    stop_scan(mut l)
+    l.bond_timer = .None
+    l.associating = false
+    l.unbonding = .None
+    close_gatt(mut l, now_ms, mut out)
+    report(if reason.ends_with(".") { reason[0..reason.len() - 1].clone() } else { reason.clone() }, now_ms, mut out)
+    idle(mut out)
+    // The badge associated before, if any.
+    if core.wants_link(core.Settings.read()) { restart_later(mut l, now_ms, mut out) }
+    out.push(.Ended)
+}
+
+priv fn report(reason: str, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
+    out.push(.Problem { text: .Some("$reason.") })
+    core.set(.LastError { error: .Some(core.Said { at_ms: now_ms, text: reason.clone() }) })
+}
+
+priv fn needs_repair(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    core.set(.NeedsRepair { needed: true })
+    if l.associating { report(core.REPAIR_TEXT[0..core.REPAIR_TEXT.len() - 1].clone(), now_ms, mut out) }
+    end_test(mut l, core.REPAIR_TEXT, mut out)
+    l.associating = false
+    l.unbonding = .None
+    l.retry = .None
+    l.bond_timer = .None
+    close_gatt(mut l, now_ms, mut out)
+    idle(mut out)
+    out.push(.Ended)
+}
+
+/// Insufficient authentication or encryption, missing key, MIC failure.
+priv fn refuses_the_phone(status: i32) -> bool {
+    status == 5 || status == 6 || status == 15 || status == 61 || status == 137
+}
+
+priv fn connection_changed(mut l: Link, status: i32, state: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if state == STATE_CONNECTED && status == 0 {
+        connected(mut l, now_ms, mut out)
+    } else if state == STATE_DISCONNECTED {
+        let normal = l.connected && (status == 0 || status == PEER_CLOSED)
+        if l.associating {
+            association_failed(mut l, "Association échouée ($status)", now_ms, mut out)
+        } else if refuses_the_phone(status) {
+            needs_repair(mut l, now_ms, mut out)
+        } else if normal {
+            // The badge closes the link at the end of each session: wait for it again at once.
+            close_gatt(mut l, now_ms, mut out)
+            open(mut l, now_ms, mut out)
+        } else {
+            restart_later(mut l, now_ms, mut out)
+        }
+    }
+}
+
+priv fn connected(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let .Some(g) = l.gatt else { return }
+    let address = g.address.clone()
+    l.connected = true
+    Radio.hold(.Session, AWAKE_LOCK_MS)
+    l.retry = .None
+    out.push(.Status { status: .Connecting })
+    let device = device_of(l, address)
+    if Radio.bond_state(address, device) == BOND_BONDED {
+        set_up(mut l, now_ms, mut out)
+    } else if !l.associating {
+        needs_repair(mut l, now_ms, mut out)
+    } else {
+        out.push(.Status { status: .Pairing })
+        // False while the system is already pairing: wait for the bond broadcast.
+        if Radio.bond_state(address, device) == BOND_NONE && !Radio.create_bond(address, device) && Radio.bond_state(address, device) != BOND_BONDING {
+            association_failed(mut l, "Association impossible", now_ms, mut out)
+        }
+    }
+}
+
+priv fn set_up(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if l.gatt.is_none() || l.setup_started { return }
+    l.setup_started = true
+    out.push(.Status { status: .Connecting })
+    add(mut l, .Mtu, now_ms, mut out)
+    add(mut l, .Discover, now_ms, mut out)
+}
+
+priv fn bluetooth(mut l: Link, state: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if state == ADAPTER_OFF {
+        if l.associating { association_failed(mut l, "Active le Bluetooth", now_ms, mut out) }
+        l.retry = .None
+        end_test(mut l, core.BLUETOOTH_TEXT, mut out)
+        close_gatt(mut l, now_ms, mut out)
+        if core.wants_link(core.Settings.read()) { out.push(.Status { status: .BluetoothOff }) }
+    } else if state == ADAPTER_ON {
+        out.push(.ClearProblem { text: core.BLUETOOTH_TEXT })
+        if core.wants_link(core.Settings.read()) { restart_later(mut l, now_ms, mut out) }
+    }
+}
+
+/// A broadcast about the badge being unbonded is handled by the association; `true` means so.
+priv fn is_unbonding(l: Link, address: str) -> bool {
+    if l.unbonding is .Some(removing) { removing == address } else { false }
+}
+
+priv fn is_the_badge(l: Link, address: str) -> bool {
+    if l.gatt is .Some(g) { g.address == address } else { false }
+}
+
+priv fn bond_changed(mut l: Link, address: str, state: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if is_unbonding(l, address) {
+        // Asked for by the association itself: not a refusal. It goes on once the pairing is gone.
+        if state == BOND_NONE {
+            l.unbonding = .None
+            connect(mut l, address, false, now_ms, mut out)
+        }
+        return
+    }
+    if !is_the_badge(l, address) { return }
+    if state == BOND_BONDED {
+        if l.connected { set_up(mut l, now_ms, mut out) }
+    } else if state == BOND_NONE {
+        if l.associating { association_failed(mut l, "Association refusée", now_ms, mut out) } else { needs_repair(mut l, now_ms, mut out) }
+    }
+}
+
+priv fn key_missing(mut l: Link, address: str, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if is_unbonding(l, address) || !is_the_badge(l, address) { return }
+    // During an association, the badge saved before is not to blame.
+    if l.associating { association_failed(mut l, "Association refusée", now_ms, mut out) } else { needs_repair(mut l, now_ms, mut out) }
+}
+
+priv fn received(mut l: Link, from: str, value: Vec<u8>, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let said: Vec<Out> = []
+    if from == link.VOICE {
+        l.session.voice(value.view_of(), mut said)
+    } else if from == link.TO_PHONE {
+        l.session.message(value.view_of(), now_ms, mut said)
+    }
+    relay(mut l, move said, mut out)
+}
+
+priv fn add(mut l: Link, move op: Op, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    l.waiting.push(move op)
+    next(mut l, now_ms, mut out)
+}
+
+/// The GATT callback of the running operation.
+priv fn finished(mut l: Link, status: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if l.current.is_none() { return }
+    if status != 0 && !(l.current is .Some(.Voice { .. })) {
+        fail_queue(mut l, status, now_ms, mut out)
+        return
+    }
+    l.op_timer = .None
+    let .Some(op) = std.mem.replace(mut l.current, .None) else { return }
+    if status != 0 { refused(mut l, mut out) } else { done(mut l, move op, now_ms, mut out) }
+    next(mut l, now_ms, mut out)
+}
+
+priv fn next(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    if l.current.is_some() || l.waiting.is_empty() { return }
+    let .Some(op) = take_first(mut l.waiting) else { return }
+    l.op_timer = .Some(after(mut l, OPERATION_MS, mut out))
+    let voice = op is .Voice { .. }
+    let started = start(l, op)
+    l.current = .Some(move op)
+    if started { return }
+    if !voice {
+        fail_queue(mut l, NOT_STARTED, now_ms, mut out)
+        return
+    }
+    l.op_timer = .None
+    l.current = .None
+    refused(mut l, mut out)
+    next(mut l, now_ms, mut out)
+}
+
+/// False once the link is closed.
+priv fn start(l: Link, op: Op) -> bool needs { Radio } {
+    let .Some(g) = l.gatt else { return false }
+    match op {
+        .Mtu => Radio.request_mtu(g.id, MTU)
+        .Discover => Radio.discover(g.id)
+        .Subscribe { uuid } => Radio.subscribe(g.id, uuid)
+        .Message { bytes } => Radio.write(g.id, link.TO_BADGE, bytes, true)
+        .Voice { bytes } => Radio.write(g.id, link.SPEAKER, bytes, false)
+    }
+}
+
+/// A refused frame does not end the link: the session is told a little later.
+priv fn refused(mut l: Link, mut out: Vec<Out>) {
+    let .Some(g) = l.gatt else { return }
+    let connection = g.id
+    let id = after(mut l, REFUSED_MS, mut out)
+    l.refused.push(Refused { id, connection })
+}
+
+priv fn done(mut l: Link, move op: Op, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    match move op {
+        .Mtu => {
+            if l.gatt is .Some(g) { Radio.fast(g.id) }
+        }
+        .Discover => discovered(mut l, now_ms, mut out)
+        // Subscribing needs the encrypted link: the badge is kept once it has succeeded.
+        .Subscribe { uuid } => {
+            if uuid == link.TO_PHONE { keep_badge(mut l, mut out) }
+        }
+        .Message { .. } => {
+            let said: Vec<Out> = []
+            l.session.written(now_ms, mut said)
+            relay(mut l, move said, mut out)
+        }
+        .Voice { .. } => voice_written(mut l, true, mut out)
+    }
+}
+
+priv fn discovered(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let .Some(g) = l.gatt else { return }
+    let id = g.id
+    if !Radio.has(id, link.VOICE) || !Radio.has(id, link.TO_PHONE) || !Radio.has(id, link.TO_BADGE) {
+        if l.associating { association_failed(mut l, "Service du badge absent", now_ms, mut out) } else { restart_later(mut l, now_ms, mut out) }
+        return
+    }
+    // Android may keep the list of a badge bonded before it had a speaker.
+    l.session.speaker(Radio.has(id, link.SPEAKER))
+    add(mut l, .Subscribe { uuid: link.VOICE }, now_ms, mut out)
+    add(mut l, .Subscribe { uuid: link.TO_PHONE }, now_ms, mut out)
+}
+
+/// Saved first: the service reads them once the association is over.
+priv fn keep_badge(mut l: Link, mut out: Vec<Out>) needs { core.Prefs } {
+    if !l.associating { return }
+    let .Some(g) = l.gatt else { return }
+    l.bond_timer = .None
+    let before = core.Settings.read().badge
+    if before != .Some(g.address.clone()) { core.set(.BadgeVersion { version: .None }) }
+    core.set(.Badge { address: .Some(g.address.clone()) })
+    core.set(.NeedsRepair { needed: false })
+    l.associating = false
+    out.push(.Problem { text: .None })
+    out.push(.Ended)
+}
+
+priv fn fail_queue(mut l: Link, code: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    l.waiting.clear()
+    l.current = .None
+    l.op_timer = .None
+    if l.associating {
+        association_failed(mut l, "Association échouée ($code)", now_ms, mut out)
+    } else if refuses_the_phone(code) {
+        needs_repair(mut l, now_ms, mut out)
+    } else {
+        restart_later(mut l, now_ms, mut out)
+    }
+}

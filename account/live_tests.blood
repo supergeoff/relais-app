@@ -1,0 +1,200 @@
+namespace account
+
+/// Connects like a browser and sends `request`.
+fn visit(port: u16, request: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+    fd
+}
+
+/// Everything received until the other side closes.
+fn read_all(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop () {
+        let n = try { std.sys.Net.recv(fd, mut got)? } catch { std.sys.IoError {} => 0 }
+        if n == 0 { break }
+        continue()
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "R-088 R-095 R-102 R-103 a request is read and answered on 127.0.0.1" {
+    provide { std.sys.Host, account.Callback.Live } {
+        let port = account.Callback.open()?
+        assert port != 0
+        assert (try account.Callback.next()) == .Ok(.None)
+        let browser = visit(port, "GET /callback?a=b HTTP/1.1\r\nHost: x\r\n\r\n")?
+        assert (try account.Callback.next()) == .Ok(.Some("GET /callback?a=b HTTP/1.1"))
+        account.Callback.answer("200 OK", "é")
+        assert read_all(move browser) == "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 2\r\nCache-Control: no-store\r\nConnection: close\r\n\r\né"
+        account.Callback.close()
+        match move try visit(port, "x") {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+test "R-095 a long line is cut at 8192 characters and headers stop at 100" {
+    provide { std.sys.Host, account.Callback.Live } {
+        let port = account.Callback.open()?
+        let long = std.text.with_capacity(9000)
+        for _ in 0..9000u64 { long.push("a") }
+        let first = visit(port, "$long\r\n\r\n")?
+        let .Ok(.Some(line)) = try account.Callback.next() else { return assert false }
+        assert line.len() == 8192
+        account.Callback.answer("400 Bad Request", "")
+        let _ = read_all(move first)
+
+        // No empty line: only the limit of 100 headers ends the reading.
+        let headers = "GET / HTTP/1.1\r\n"
+        for _ in 0..100u64 { headers.push("a: b\r\n") }
+        let second = visit(port, headers)?
+        assert (try account.Callback.next()) == .Ok(.Some("GET / HTTP/1.1"))
+        account.Callback.close()
+        std.sys.Net.close_quiet(move second)
+    }
+}
+
+/// One byte every 250 ms for 6 s, or until the other side closes.
+fn trickle(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..24u64 {
+        std.sys.Net.send(fd, std.bytes.of_str("G").view_of())?
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+test "R-094 a request that trickles in is dropped two seconds after its start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, account.Callback.Live } {
+        let port = account.Callback.open()?
+        let slow = visit(port, "G")?
+        defer std.sys.Net.close_quiet(move slow)
+        scope {
+            let writer = fork { try trickle(slow) }
+            let started = std.sys.Clock.now()
+            assert (try account.Callback.next()) == .Ok(.None)
+            let took = std.sys.Clock.now() - started
+            assert took >= 2_000_000_000 && took < 3_500_000_000
+            // The writer finds the connection closed before its 6 s are over.
+            assert std.tasks.Task.join_ok(move writer) is .Err(_)
+        }
+        account.Callback.close()
+    }
+}
+
+/// A network where no connection can be accepted.
+layer Deaf: std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io(.Invalid, "") }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.sys.Net.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+test "R-093 R-103 a listener that cannot accept ends the wait and closes" {
+    provide { std.sys.Host, Deaf, account.Callback.Live } {
+        let port = account.Callback.open()?
+        let browser = visit(port, "x")?
+        defer std.sys.Net.close_quiet(move browser)
+        assert (try account.Callback.next()) is .Err(.Broken)
+        match move try visit(port, "x") {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+test "R-089 the live secrets are random" {
+    provide { std.sys.Host, account.Secrets.Live } {
+        let first = account.Secrets.bytes(32)
+        assert first.len() == 32
+        assert first != account.Secrets.bytes(32)
+    }
+}
+
+/// Reads the renewal, says so, and answers a little later.
+fn slow_server(listener: std.os.Fd, received: std.sync.WaitFlag) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("request_id") {
+        if std.sys.Net.recv(client, mut got)? == 0 { break }
+    }
+    received.notify_all()
+    std.sys.Clock.sleep(std.time.millis(300))
+    let body = renewed("access-2", "refresh-2")
+    let reply = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    std.sys.Net.send(client, std.bytes.of_str(reply).view_of())?
+}
+
+test "R-079 a cancellation does not lose the renewed token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live, Disk.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let value = stored(0)
+        value.server = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        Store.save(value)?
+        let received = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move received)
+        scope {
+            let server = fork { try slow_server(listener, received) }
+            let renewal = fork { try account.Session.token(30) }
+            assert received.wait_timeout(5_000_000_000)
+            std.tasks.Task.cancel(move renewal)
+            assert std.tasks.Task.join_ok(move server) is .Ok
+        }
+        let .Some(after) = Store.load()? else { return assert false }
+        assert after.refresh_token == "refresh-2"
+        assert after.pending_request_id == .None
+    }
+}
+
+/// Accepts two connections and closes each one once something came.
+fn drop_two(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..2u64 {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let got = std.bytes.Bytes.new()
+        if std.sys.Net.recv(client, mut got)? == 0 { break }
+    }
+}
+
+test "R-059 R-062 a lost GET leaves twice through `send`" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let started = std.sys.Clock.now()
+        scope {
+            let server = fork { try drop_two(listener) }
+            assert (try send(net.Request { method: .Get, url: url.clone() })) is .Err(.Unreachable { unsent: false })
+            assert std.tasks.Task.join_ok(move server) is .Ok
+        }
+        // A third connection would find nobody and wait 30 s.
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}

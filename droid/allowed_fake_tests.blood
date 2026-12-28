@@ -1,0 +1,163 @@
+/// A Java in memory for the tests of this module: it writes down each use and answers what it was told.
+namespace droid
+
+/// What a test tells the fake phone, and reads of it.
+shareable service StorePhone {
+    fn log() -> Vec<str>;
+    fn forget();
+    /// The object that each call was made on, as `WakeLock.acquire 101`.
+    fn targets() -> Vec<str>;
+    /// `member` is written as `Context.checkSelfPermission`.
+    fn reply(member: str, value: Val);
+    fn throws(member: str, class: str);
+    fn text_of(value: str) -> Obj;
+    fn bytes_of(data: Vec<u8>) -> Obj;
+    fn list_of(items: Vec<Obj>) -> Obj;
+}
+
+struct StoreState {
+    log: Vec<str> = []
+    targets: Vec<str> = []
+    replies: Map<str, Val> = Map.new()
+    throws: Map<str, str> = Map.new()
+    texts: Map<u64, str> = Map.new()
+    arrays: Map<u64, Vec<u8>> = Map.new()
+    lists: Map<u64, Vec<Obj>> = Map.new()
+    next: u64 = 100
+}
+
+priv fn store_arg(a: Arg) -> str {
+    match a {
+        .Int { v } => "$v"
+        .Long { v } => "$v"
+        .Bool { v } => "$v"
+        .Float { .. } => "float"
+        .Obj { o } => "#${o.raw()}"
+        .Text { s } => s.clone()
+        .MaybeText { s } => if s is .Some(t) { t.clone() } else { "null" }
+        .Bytes { b } => "${b.len()} bytes"
+    }
+}
+
+/// `a/b/C.m(..)R` is written `C.m`, followed by its arguments.
+priv fn store_name(member: str) -> str {
+    let head = member.split("(")[0].split(":")[0].clone()
+    let parts = head.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn store_note(phone: std.sync.Shared<std.sync.Mutex<StoreState>>, name: str, args: Vec<Arg>) {
+    let shown: Vec<str> = []
+    for a in args { shown.push(store_arg(a)) }
+    let line = "$name "
+    for i in 0..shown.len() {
+        if i > 0 { line.push(",") }
+        line.push(shown[i])
+    }
+    std.sync.Shared.with_mutex(phone, { mut p => p.log.push(line.clone()) })
+}
+
+/// What the member answers: what it was told, else the zero or a new object of its type.
+priv fn store_answer(phone: std.sync.Shared<std.sync.Mutex<StoreState>>, member: str) -> Val {
+    let name = store_name(member)
+    std.sync.Shared.with_mutex(phone, { mut p =>
+        if p.replies.lookup(name) is .Some(v) { return v }
+        // A method ends with its return type, a field with its type after `:`.
+        let kind = member.byte((member.rfind(")") ?? member.rfind(":") ?? 0) + 1)
+        if kind == 'V' { Val.None }
+        else if kind == 'Z' { Val.Bool { v: false } }
+        else if kind == 'I' { Val.Int { v: 0 } }
+        else if kind == 'J' { Val.Long { v: 0 } }
+        else {
+            p.next += 1
+            Val.Obj { o: Obj.from_raw(p.next) }
+        }
+    })
+}
+
+priv fn store_use(phone: std.sync.Shared<std.sync.Mutex<StoreState>>, member: str, args: Vec<Arg>) -> Val fails { Thrown } {
+    let name = store_name(member)
+    store_note(phone, name, args)
+    let thrown: Option<str> = std.sync.Shared.with_mutex(phone, { mut p => p.throws.lookup(name) })
+    if thrown is .Some(class) { fail Thrown { class: class.clone() } }
+    store_answer(phone, member)
+}
+
+priv fn store_named(phone: std.sync.Shared<std.sync.Mutex<StoreState>>, name: str) -> Obj {
+    std.sync.Shared.with_mutex(phone, { mut p =>
+        p.next += 1
+        p.texts.insert(p.next, name.clone())
+        Obj.from_raw(p.next)
+    })
+}
+
+layer Java.StoreFake: Java, StorePhone {
+    let phone: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(StoreState {})
+
+    fn log() -> Vec<str> { std.sync.Shared.with_mutex(phone, { mut p => p.log.clone() }) }
+    fn forget() { std.sync.Shared.with_mutex(phone, { mut p => p.log = []
+        p.targets = [] }) }
+    fn targets() -> Vec<str> { std.sync.Shared.with_mutex(phone, { mut p => p.targets.clone() }) }
+    fn reply(member: str, value: Val) { std.sync.Shared.with_mutex(phone, { mut p => p.replies.insert(member.clone(), value) }) }
+    fn throws(member: str, class: str) { std.sync.Shared.with_mutex(phone, { mut p => p.throws.insert(member.clone(), class.clone()) }) }
+    fn text_of(value: str) -> Obj {
+        std.sync.Shared.with_mutex(phone, { mut p =>
+            p.next += 1
+            p.texts.insert(p.next, value.clone())
+            Obj.from_raw(p.next)
+        })
+    }
+    fn bytes_of(data: Vec<u8>) -> Obj {
+        std.sync.Shared.with_mutex(phone, { mut p =>
+            p.next += 1
+            p.arrays.insert(p.next, data.clone())
+            Obj.from_raw(p.next)
+        })
+    }
+    fn list_of(items: Vec<Obj>) -> Obj {
+        std.sync.Shared.with_mutex(phone, { mut p =>
+            p.next += 1
+            p.lists.insert(p.next, items.clone())
+            Obj.from_raw(p.next)
+        })
+    }
+
+    fn call(target: Obj, member: str, args: Vec<Arg>) -> Val fails { Thrown } {
+        let on = "${store_name(member)} ${target.raw()}"
+        std.sync.Shared.with_mutex(phone, { mut p => p.targets.push(on.clone()) })
+        store_use(phone, member, args)?
+    }
+    fn parent(target: Obj, member: str, args: Vec<Arg>) fails { Thrown } { let _ = store_use(phone, member, args)? }
+    fn static_call(member: str, args: Vec<Arg>) -> Val fails { Thrown } { store_use(phone, member, args)? }
+    fn make(constructor: str, args: Vec<Arg>) -> Obj fails { Thrown } {
+        store_note(phone, "new ${store_name(constructor)}", args)
+        std.sync.Shared.with_mutex(phone, { mut p =>
+            p.next += 1
+            Obj.from_raw(p.next)
+        })
+    }
+    fn static_field(member: str) -> Val fails { Thrown } { store_use(phone, member, [])? }
+    fn field(target: Obj, member: str) -> Val fails { Thrown } { store_use(phone, member, [])? }
+    fn set_static_long(member: str, value: i64) fails { Thrown } { assert false }
+    fn class(name: str) -> Obj fails { Thrown } { store_named(phone, name) }
+    fn text(s: Obj) -> str { std.sync.Shared.with_mutex(phone, { mut p => p.texts.lookup(s.raw()) ?? "" }) }
+    fn bytes(array: Obj) -> Vec<u8> {
+        std.sync.Shared.with_mutex(phone, { mut p => p.arrays.lookup(array.raw()) ?? [] })
+    }
+    fn shorts(array: Obj) -> Vec<i16> { [] }
+    fn ints(array: Obj) -> Vec<i32> { [] }
+    fn items(array: Obj) -> Vec<Obj> {
+        std.sync.Shared.with_mutex(phone, { mut p => p.lists.lookup(array.raw()) ?? [] })
+    }
+    fn new_shorts(data: [i16]) -> Obj { NULL }
+    fn new_array(class: str, items: Vec<Obj>) -> Obj fails { Thrown } { store_named(phone, class) }
+    fn keep(o: Obj) -> Obj {
+        store_note(phone, "keep", [.Obj { o }])
+        o
+    }
+    fn release(o: Obj) { store_note(phone, "release", [.Obj { o }]) }
+    fn same(a: Obj, b: Obj) -> bool { a == b }
+    fn enter() {}
+    fn leave() {}
+    fn app() -> Obj { Obj.from_raw(1) }
+}

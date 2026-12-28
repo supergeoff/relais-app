@@ -1,0 +1,115 @@
+/// The whole application with a badge over the Bluetooth of Robolectric: association, link, messages, a take,
+/// the end of a connection and the forgetting.
+namespace robo
+
+/// The flags and the handler of the receiver of the Bluetooth broadcasts, once registered.
+priv fn bluetooth_receiver() -> (i32, bool) needs { droid.Java } fails { droid.Thrown } {
+    let all = droid.obj(application()?, "org/robolectric/shadows/ShadowApplication.getRegisteredReceivers()Lcom/google/common/collect/ImmutableList;", [])?
+    let count = droid.int(all, "java/util/List.size()I", [])?
+    for i in 0..count {
+        let one = at(all, i)?
+        let filter = droid.Java.field(one, "org/robolectric/shadows/ShadowApplication$$Wrapper.intentFilter:Landroid/content/IntentFilter;")?.as_obj()
+        if droid.bool(filter, "android/content/IntentFilter.hasAction(Ljava/lang/String;)Z", [.Text { s: "android.bluetooth.device.action.BOND_STATE_CHANGED" }])? {
+            let flags = droid.Java.field(one, "org/robolectric/shadows/ShadowApplication$$Wrapper.flags:I")?.as_int()
+            let handler = droid.Java.field(one, "org/robolectric/shadows/ShadowApplication$$Wrapper.scheduler:Landroid/os/Handler;")?.as_obj()
+            return (flags, !handler.is_null())
+        }
+    }
+    assert false
+    (0, false)
+}
+
+/// A-162 A-024 A-025 the badge is associated, linked, heard and forgotten
+@export("Java_top_supergeoff_relais_RoboBadge_journey")
+pub fn badge_journey(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            bluetooth_on()?
+            let controller = screen()?
+            let p = Phone { engine }
+            let b = Badge.make()?
+            reach(mut p, mut b, "accueil") { p, _ => model(p) is .Some(m) && m.page == .Home }?
+            associate(mut p, mut b, controller, false)?
+            // RECEIVER_EXPORTED, and the callbacks on a handler.
+            let (flags, handled) = bluetooth_receiver()?
+            assert flags == 2 && handled
+            // The service was started once for all of it, and keeps a connected device.
+            assert p.made == 1
+            assert droid.int(p.service, "android/app/Service.getForegroundServiceType()I", [])? == 16
+            b.hold_writes()?
+            greet(mut p, mut b, false)?
+            let version = b.find(r#"{"type":"hello","version":1}"#)
+            assert version == .Some(0)
+            // A-012 the name of the phone is its model.
+            let name = droid.Java.static_field("android/os/Build.MODEL:Ljava/lang/String;")?.as_obj()
+            let phone_name = droid.Java.text(name)
+            reach(mut p, mut b, "nom du téléphone") { _, b => b.find("\"type\":\"phone\"").is_some() }?
+            assert b.find("\"name\":\"$phone_name\"").is_some()
+            assert b.find(r#""type":"settings""#).is_some()
+            b.say(r#"{"type":"battery","percent":73}"#)?
+            reach(mut p, mut b, "batterie") { p, _ => model(p) is .Some(m) && m.battery == .Some(73) }?
+
+            // A take without an account: the badge is told why nothing comes back.
+            let before = b.heard.len()
+            b.say(r#"{"type":"start","turn":1}"#)?
+            b.speak(1, 10)?
+            b.say(r#"{"type":"send","turn":1}"#)?
+            reach(mut p, mut b, "échec de la prise") { _, b => b.find(r#""type":"failed","turn":1"#).is_some() }?
+            assert b.find(r#""failure":"session_expired""#, before).is_some()
+
+            // The badge closes the link at the end of its session: the phone waits for it again at once.
+            b.state(19, 0)?
+            reach(mut p, mut b, "nouvelle attente") { _, b => try { b.gatts()? == 2 } catch { e => droid.died(e) } }?
+            b.accept()?
+            b.state(0, 2)?
+            reach(mut p, mut b, "services du retour") { _, b =>
+                try {
+                    // Its subscriptions were written: the descriptor is the last write.
+                    !droid.obj(extract(b.gatt)?, "org/robolectric/shadows/ShadowBluetoothGatt.getLatestWrittenBytes()[B", [])?.is_null()
+                } catch { e => droid.died(e) }
+            }?
+            for _ in 0..20 { pump(mut p)? }
+            b.hold_writes()?
+            b.heard.clear()
+            greet(mut p, mut b, false)?
+
+            // Forgotten: the pairing is removed, and nothing keeps the service.
+            click(p, .Forget)
+            reach(mut p, mut b, "oubli") { _, _ => saved_badge() is .None }?
+            // The link removes the pairing on its own thread.
+            reach(mut p, mut b, "appairage retiré") { _, b =>
+                try { droid.int(extract(b.device)?, "org/robolectric/shadows/ShadowBluetoothDevice.getBondState()I", [])? == 10 } catch { e => droid.died(e) }
+            }?
+            reach(mut p, mut b, "arrêt du service") { p, _ => p.service.is_null() }?
+            hush(mut p)?
+            finished("RoboBadge.journey")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-165 A-162 before Android 13, the former Bluetooth calls and an unflagged receiver
+@export("Java_top_supergeoff_relais_RoboBadge_formerAndroid")
+pub fn badge_former_android(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            become(32)?
+            bluetooth_on()?
+            let controller = screen()?
+            let p = Phone { engine }
+            let b = Badge.make()?
+            reach(mut p, mut b, "accueil") { p, _ => model(p) is .Some(m) && m.page == .Home }?
+            associate(mut p, mut b, controller, true)?
+            let (flags, handled) = bluetooth_receiver()?
+            assert flags == 0 && handled
+            b.hold_writes()?
+            greet(mut p, mut b, true)?
+            b.say(r#"{"type":"battery","percent":41}"#, true)?
+            reach(mut p, mut b, "batterie") { p, _ => model(p) is .Some(m) && m.battery == .Some(41) }?
+            become(35)?
+            hush(mut p)?
+            finished("RoboBadge.formerAndroid")?
+        } catch { e => droid.died(e) } }
+    } }
+}

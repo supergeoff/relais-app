@@ -1,0 +1,987 @@
+namespace droid.ble
+
+/// What Android answers, and what it was asked.
+priv struct World {
+    calls: Vec<str> = []
+    allowed: bool = true
+    may_scan: bool = true
+    enabled: bool = true
+    paired: bool = true
+    bond: i32 = 12
+    bonds: bool = true
+    removes: bool = true
+    connects: bool = true
+    scanner: bool = true
+    /// Android starts pairing by itself while it is asked to.
+    pairing: bool = false
+    /// The operations that Android does not take.
+    refused: Vec<str> = []
+    /// The characteristics that the badge does not have.
+    missing: Vec<str> = []
+    numbers: u64 = 0
+}
+
+priv service Rig {
+    fn calls() -> Vec<str>;
+    fn set(knob: str, value: bool);
+    fn set_bond(state: i32);
+    fn refuse(operation: str);
+    fn lose(uuid: str);
+}
+
+priv fn note(mut w: World, line: str) { w.calls.push(line.clone()) }
+
+priv fn takes(mut w: World, operation: str) -> bool {
+    w.calls.push(operation.clone())
+    !w.refused.contains(operation.clone())
+}
+
+/// `VOICE` is "2", and so on: the digit that tells the characteristics apart.
+priv fn short(uuid: str) -> str { uuid[7..8].clone() }
+
+priv layer FakeRadio: Radio, Rig {
+    let state: std.sync.Mutex<World> = std.sync.Mutex.new(World {})
+
+    fn allowed() -> bool { state.with({ (mut w: World) -> bool => w.allowed }) }
+    fn may_scan() -> bool { state.with({ (mut w: World) -> bool => w.may_scan }) }
+    fn enabled() -> bool { state.with({ (mut w: World) -> bool => w.enabled }) }
+    fn watch() { state.with({ (mut w: World) -> () => note(mut w, "watch") }) }
+    fn unwatch() { state.with({ (mut w: World) -> () => note(mut w, "unwatch") }) }
+    fn start_scan() -> Option<u64> {
+        state.with({ (mut w: World) -> Option<u64> =>
+            if !w.enabled || !w.scanner { return .None }
+            w.numbers += 1
+            note(mut w, "scan ${w.numbers}")
+            .Some(w.numbers)
+        })
+    }
+    fn stop_scan(scan: u64) { state.with({ (mut w: World) -> () => note(mut w, "stop_scan $scan") }) }
+    fn drop_scan(scan: u64) { state.with({ (mut w: World) -> () => note(mut w, "drop_scan $scan") }) }
+    fn connect(address: str, device: u64, auto: bool) -> Option<u64> {
+        state.with({ (mut w: World) -> Option<u64> =>
+            w.numbers += 1
+            note(mut w, "connect $address $device ${if auto { "auto" } else { "now" }}")
+            if w.connects { .Some(w.numbers) } else { .None }
+        })
+    }
+    fn close(connection: u64) { state.with({ (mut w: World) -> () => note(mut w, "close $connection") }) }
+    fn release_device(device: u64) { state.with({ (mut w: World) -> () => note(mut w, "free $device") }) }
+    fn bonded(address: str) -> bool { state.with({ (mut w: World) -> bool => w.paired }) }
+    fn bond_state(address: str, device: u64) -> i32 { state.with({ (mut w: World) -> i32 => w.bond }) }
+    fn create_bond(address: str, device: u64) -> bool {
+        state.with({ (mut w: World) -> bool =>
+            note(mut w, "create_bond")
+            if w.pairing {
+                w.bond = 11
+                return false
+            }
+            w.bonds
+        })
+    }
+    fn remove_bond(address: str) -> bool {
+        state.with({ (mut w: World) -> bool =>
+            note(mut w, "remove_bond $address")
+            w.removes
+        })
+    }
+    fn request_mtu(connection: u64, mtu: i32) -> bool { state.with({ (mut w: World) -> bool => takes(mut w, "mtu $mtu") }) }
+    fn fast(connection: u64) { state.with({ (mut w: World) -> () => note(mut w, "fast") }) }
+    fn discover(connection: u64) -> bool { state.with({ (mut w: World) -> bool => takes(mut w, "discover") }) }
+    fn has(connection: u64, uuid: str) -> bool { state.with({ (mut w: World) -> bool => !w.missing.contains(uuid.clone()) }) }
+    fn subscribe(connection: u64, uuid: str) -> bool { state.with({ (mut w: World) -> bool => takes(mut w, "subscribe ${short(uuid)}") }) }
+    fn write(connection: u64, uuid: str, bytes: Vec<u8>, response: bool) -> bool {
+        state.with({ (mut w: World) -> bool =>
+            let taken = takes(mut w, "write ${short(uuid)}")
+            if response { note(mut w, "with response") }
+            taken
+        })
+    }
+    fn hold(lock: Lock, ms: i64) { state.with({ (mut w: World) -> () => note(mut w, "hold $lock $ms") }) }
+    fn release(lock: Lock) { state.with({ (mut w: World) -> () => note(mut w, "release $lock") }) }
+    fn log(line: str) { state.with({ (mut w: World) -> () => note(mut w, "log $line") }) }
+
+    fn calls() -> Vec<str> { state.with({ (mut w: World) -> Vec<str> => std.mem.take(mut w.calls) }) }
+    fn set(knob: str, value: bool) {
+        state.with({ (mut w: World) -> () =>
+            match knob {
+                "allowed" => w.allowed = value
+                "may_scan" => w.may_scan = value
+                "enabled" => w.enabled = value
+                "paired" => w.paired = value
+                "bonds" => w.bonds = value
+                "removes" => w.removes = value
+                "connects" => w.connects = value
+                "scanner" => w.scanner = value
+                "pairing" => w.pairing = value
+                _ => assert false
+            }
+        })
+    }
+    fn set_bond(bond: i32) { state.with({ (mut w: World) -> () => w.bond = bond }) }
+    fn refuse(operation: str) { state.with({ (mut w: World) -> () => w.refused.push(operation.clone()) }) }
+    fn lose(uuid: str) { state.with({ (mut w: World) -> () => w.missing.push(uuid.clone()) }) }
+}
+
+priv const BADGE: str = "C0:11:22:33:44:55"
+priv const OTHER: str = "C0:99:99:99:99:99"
+
+/// The link and what it told, in words.
+priv struct Run {
+    l: Link
+    now: i64 = 1000
+    said: Vec<str> = []
+    /// The timers asked, newest last.
+    timers: Vec<(u64, i64)> = []
+    /// The posts that the host still holds, which [step] delivers unless `busy`.
+    posts: Vec<u64> = []
+    busy: bool = false
+    cleared: Vec<str> = []
+}
+
+priv fn new_run() -> Run needs { Radio } { Run { l: Link.new() } }
+
+priv fn tell(mut r: Run, move out: Vec<Out>) {
+    for item in move out {
+        match item {
+            .Status { status } => r.said.push("status $status")
+            .Forgotten => r.said.push("forgotten")
+            .Test { result } => r.said.push(match result {
+                .Idle => "test idle"
+                .Running => "test running"
+                .Done { delay_ms } => "test done $delay_ms"
+                .Failed { text } => "test failed $text"
+            })
+            .Attach => r.said.push("attach")
+            .Detach => r.said.push("detach")
+            .Join { link: number, .. } => r.said.push("join $number")
+            .Leave { link: number } => r.said.push("leave $number")
+            .Receive { .. } => r.said.push("receive")
+            .Voice { turn, .. } => r.said.push("voice $turn")
+            .After { ms, id } => r.timers.push((id, ms))
+            .Ended => r.said.push("ended")
+            .Problem { text } => r.said.push("problem ${text ?? ""}")
+            .Post { id } => r.posts.push(id)
+            .ClearProblem { text } => r.cleared.push(text.clone())
+            .Write { .. } | .WriteVoice { .. } | .Stay { .. } | .Log { .. } => assert false
+        }
+    }
+}
+
+priv fn step(mut r: Run, move event: Event) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    r.l.step(move event, r.now, mut out)
+    tell(mut r, move out)
+    if !r.busy { deliver(mut r) }
+}
+
+/// Comes back to the posts, oldest first.
+priv fn deliver(mut r: Run) needs { Radio, core.Prefs } {
+    loop {
+        if r.posts.is_empty() { break }
+        r.posts.reverse()
+        let next = r.posts.try_pop()
+        r.posts.reverse()
+        let .Some(id) = next else { break }
+        let out: Vec<Out> = []
+        r.l.step(.Posted { id }, r.now, mut out)
+        tell(mut r, move out)
+    }
+}
+
+priv fn open_link(mut r: Run) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    r.l.open(r.now, mut out)
+    tell(mut r, move out)
+    deliver(mut r)
+}
+
+priv fn stop_link(mut r: Run) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    r.l.stop(r.now, mut out)
+    tell(mut r, move out)
+    deliver(mut r)
+}
+
+priv fn associate_link(mut r: Run) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    r.l.request_association(r.now, mut out)
+    tell(mut r, move out)
+    deliver(mut r)
+}
+
+priv fn cancel(mut r: Run) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    r.l.cancel_association(r.now, mut out)
+    tell(mut r, move out)
+    deliver(mut r)
+}
+
+priv fn try_link(mut r: Run) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    r.l.r#test(r.now, mut out)
+    tell(mut r, move out)
+    deliver(mut r)
+}
+
+/// Fires the newest timer of this length.
+priv fn fire(mut r: Run, ms: i64) needs { Radio, core.Prefs } {
+    let found: u64 = 0
+    for timer in r.timers {
+        if timer.1 == ms { found = timer.0 }
+    }
+    assert found != 0
+    step(mut r, .Timer { id: found })
+}
+
+priv fn told(mut r: Run) -> Vec<str> { std.mem.take(mut r.said) }
+
+priv fn count(lines: Vec<str>, line: str) -> u64 {
+    let n: u64 = 0
+    for l in lines {
+        if l == line { n += 1 }
+    }
+    n
+}
+
+priv fn saved() needs { core.Prefs } { core.set(.Badge { address: .Some(BADGE) }) }
+
+priv fn state_of(r: Run, connection: u64, status: i32, state: i32) -> Event {
+    .Connection { connection, status, state }
+}
+
+/// Opens the saved badge and takes it to its two subscriptions. The connection is number 1.
+priv fn ready(mut r: Run) needs { Radio, core.Prefs } {
+    saved()
+    open_link(mut r)
+    step(mut r, .Connection { connection: 1, status: 0, state: 2 })
+    step(mut r, .Mtu { connection: 1, mtu: 247, status: 0 })
+    step(mut r, .Services { connection: 1, status: 0 })
+    step(mut r, .Written { connection: 1, status: 0 })
+    step(mut r, .Written { connection: 1, status: 0 })
+}
+
+priv fn notify(mut r: Run, json: str, connection: u64 = 1) needs { Radio, core.Prefs } {
+    for fragment in link.fragments(json, 247) {
+        step(mut r, .Changed { connection, uuid: link.TO_PHONE, value: fragment.clone() })
+    }
+}
+
+priv fn greet(mut r: Run, connection: u64 = 1) needs { Radio, core.Prefs } {
+    notify(mut r, "{\"type\":\"hello\",\"version\":1,\"session\":\"s1\"}", connection)
+}
+
+/// Both fragments of the hello of the phone are written.
+priv fn greeted(mut r: Run) needs { Radio, core.Prefs } {
+    ready(mut r)
+    greet(mut r)
+    step(mut r, .Written { connection: 1, status: 0 })
+    step(mut r, .Written { connection: 1, status: 0 })
+}
+
+priv fn scanned(mut r: Run) needs { Radio, core.Prefs } {
+    associate_link(mut r)
+    step(mut r, .Found { scan: 1, address: BADGE, device: 77 })
+}
+
+// The Robolectric test of [Radio.Live] is where these are to be proven: A-162 (the receiver is exported from
+// Android 13 and delivered to the handler) and A-165 (byte arrays from Android 13, `value` before).
+
+test "A-139 the name and the service are both asked of an advertisement" {
+    assert advertises(.Some("RELAIS"), [link.SERVICE])
+    assert !advertises(.Some("RELAIS"), [link.VOICE])
+    assert !advertises(.Some("relais"), [link.SERVICE])
+    assert !advertises(.None, [link.SERVICE])
+}
+
+test "A-140 A-141 the characteristics and the descriptor of the badge" {
+    assert link.VOICE == "6f1d0002-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert link.TO_PHONE == "6f1d0003-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert link.TO_BADGE == "6f1d0004-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert link.SPEAKER == "6f1d0005-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert CCCD == "00002902-0000-1000-8000-00805f9b34fb"
+}
+
+test "A-153 A-154 A-168 the saved badge is awaited, set up and linked" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        assert Rig.calls() == ["watch"]
+        ready(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("connect $BADGE 0 auto")
+        assert calls.contains("hold Lock.Session 600000")
+        let order: Vec<str> = []
+        for call in calls {
+            if call.starts_with("mtu") || call == "fast" || call == "discover" || call.starts_with("subscribe") { order.push(call.clone()) }
+        }
+        assert order == ["mtu 247", "fast", "discover", "subscribe 2", "subscribe 3"]
+        assert told(mut r) == ["status LinkStatus.Waiting", "status LinkStatus.Connecting", "status LinkStatus.Connecting"]
+        greet(mut r)
+        assert told(mut r) == ["join 1", "attach", "status LinkStatus.Linked"]
+    }
+}
+
+test "A-171 A-140 a message is written with response, the voice without" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let calls = Rig.calls()
+        assert count(calls, "write 4") == 2 && count(calls, "with response") == 2
+        step(mut r, .Say { frame: Vec.filled(169, 1u8) })
+        let voice = Rig.calls()
+        assert voice.contains("write 5") && !voice.contains("with response")
+    }
+}
+
+test "A-156 a refused voice write does not cut the link and is told 10 ms later" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        Rig.refuse("write 5")
+        step(mut r, .Say { frame: Vec.filled(169, 1u8) })
+        step(mut r, .Say { frame: Vec.filled(169, 2u8) })
+        assert count(Rig.calls(), "write 5") == 1
+        fire(mut r, 10)
+        let calls = Rig.calls()
+        assert count(calls, "write 5") == 1 && !calls.contains("close 1")
+    }
+}
+
+test "A-156 a voice write that ends badly does not cut the link, any other one does" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        step(mut r, .Say { frame: Vec.filled(169, 1u8) })
+        step(mut r, .Written { connection: 1, status: 3 })
+        assert !Rig.calls().contains("close 1")
+        fire(mut r, 10)
+        step(mut r, .Send { link: 1, message: .AlertGone { id: "a1" } })
+        step(mut r, .Written { connection: 1, status: 3 })
+        assert Rig.calls().contains("close 1")
+    }
+}
+
+test "A-155 one operation at a time, given 10 seconds, then the link is cut" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        saved()
+        open_link(mut r)
+        step(mut r, state_of(r, 1, 0, 2))
+        let calls = Rig.calls()
+        assert calls.contains("mtu 247") && !calls.contains("discover")
+        fire(mut r, 10000)
+        let after = Rig.calls()
+        assert after.contains("close 1") && after.contains("hold Lock.Retry 15000")
+    }
+}
+
+test "A-155 an operation that is not started cuts the link" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        saved()
+        Rig.refuse("discover")
+        open_link(mut r)
+        step(mut r, state_of(r, 1, 0, 2))
+        step(mut r, .Mtu { connection: 1, mtu: 247, status: 0 })
+        assert Rig.calls().contains("close 1")
+    }
+}
+
+test "A-157 A-158 a normal cut waits again at once, any other after 5 seconds" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let _ = told(mut r)
+        let _ = Rig.calls()
+        step(mut r, state_of(r, 1, 19, 0))
+        let calls = Rig.calls()
+        assert calls.contains("close 1") && calls.contains("connect $BADGE 0 auto")
+        assert !calls.contains("hold Lock.Retry 15000")
+        assert told(mut r) == ["leave 1", "detach", "status LinkStatus.Waiting"]
+        // Cut before being connected: not normal, whatever its status.
+        step(mut r, state_of(r, 2, 0, 0))
+        let later = Rig.calls()
+        assert later.contains("hold Lock.Retry 15000") && !later.contains("connect $BADGE 0 auto")
+        fire(mut r, 5000)
+        assert Rig.calls().contains("connect $BADGE 0 auto")
+    }
+}
+
+test "A-157 a callback of a closed connection is ignored" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        step(mut r, state_of(r, 1, 19, 0))
+        let _ = Rig.calls()
+        let _ = told(mut r)
+        step(mut r, state_of(r, 1, 8, 0))
+        step(mut r, .Mtu { connection: 1, mtu: 247, status: 1 })
+        step(mut r, .Written { connection: 1, status: 1 })
+        notify(mut r, "{\"type\":\"battery\",\"percent\":5}")
+        assert told(mut r).is_empty()
+        assert Rig.calls().is_empty()
+        assert core.Settings.read().battery == .None
+    }
+}
+
+test "A-159 a refusal status asks for a new association" {
+    for status in [5i32, 6, 15, 61, 137] {
+        provide { MemoryPrefs, FakeRadio } {
+            let r = new_run()
+            greeted(mut r)
+            let _ = told(mut r)
+            step(mut r, state_of(r, 1, status, 0))
+            assert core.Settings.read().needs_repair
+            assert told(mut r) == ["leave 1", "detach", "status LinkStatus.Repair", "ended"]
+        }
+    }
+}
+
+test "A-160 a lost key, a lost bond or an unbonded connection asks for a new association" {
+    for event in [0u64, 1, 2] {
+        provide { MemoryPrefs, FakeRadio } {
+            let r = new_run()
+            saved()
+            open_link(mut r)
+            if event == 2 { Rig.set_bond(10) }
+            step(mut r, state_of(r, 1, 0, 2))
+            step(mut r, .KeyMissing { address: OTHER })
+            if event == 0 { step(mut r, .KeyMissing { address: BADGE }) }
+            if event == 1 { step(mut r, .BondState { address: BADGE, state: 10 }) }
+            assert core.Settings.read().needs_repair
+            assert told(mut r).contains("ended")
+        }
+    }
+}
+
+test "A-161 Bluetooth off closes the link, and on again waits 5 seconds" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        try_link(mut r)
+        let _ = told(mut r)
+        let _ = Rig.calls()
+        step(mut r, .BluetoothState { state: 10 })
+        assert told(mut r) == ["test failed Active le Bluetooth.", "leave 1", "detach", "status LinkStatus.BluetoothOff"]
+        assert Rig.calls().contains("close 1")
+        step(mut r, .BluetoothState { state: 12 })
+        assert told(mut r) == ["status LinkStatus.Waiting"]
+        fire(mut r, 5000)
+        assert Rig.calls().contains("connect $BADGE 0 auto")
+    }
+}
+
+test "A-149 without Bluetooth or its permission, the link and the association say so" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        saved()
+        Rig.set("enabled", false)
+        open_link(mut r)
+        assert told(mut r) == ["status LinkStatus.BluetoothOff"]
+        associate_link(mut r)
+        let said = told(mut r)
+        assert said.contains("problem Active le Bluetooth.")
+        assert core.Settings.read().last_error == .Some(core.Said { at_ms: 1000, text: "Active le Bluetooth" })
+        Rig.set("enabled", true)
+        Rig.set("may_scan", false)
+        associate_link(mut r)
+        assert told(mut r).contains("problem Autorise les appareils à proximité.")
+        Rig.set("allowed", false)
+        open_link(mut r)
+        assert told(mut r) == ["problem Autorise les appareils à proximité.", "status LinkStatus.Off"]
+    }
+}
+
+test "A-149 Bluetooth off during an association fails it" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        associate_link(mut r)
+        step(mut r, .BluetoothState { state: 10 })
+        assert !r.l.associating()
+        assert told(mut r).contains("problem Active le Bluetooth.")
+    }
+}
+
+test "A-142 the search lasts 30 seconds" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        associate_link(mut r)
+        assert told(mut r) == ["status LinkStatus.Searching"]
+        assert r.l.associating()
+        fire(mut r, 30000)
+        assert Rig.calls().contains("stop_scan 1")
+        assert told(mut r) == ["problem Badge introuvable.", "status LinkStatus.NoBadge", "ended"]
+    }
+}
+
+test "A-143 a failed search says its code, and one of an old search is ignored" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        associate_link(mut r)
+        step(mut r, .ScanFailed { scan: 9, code: 2 })
+        assert r.l.associating()
+        step(mut r, .ScanFailed { scan: 1, code: 2 })
+        assert told(mut r).contains("problem Recherche impossible (2).")
+    }
+}
+
+test "A-144 A-146 A-147 A-150 A-154 a whole association keeps the badge after its subscription" {
+    provide { MemoryPrefs, FakeRadio } {
+        core.set(.Badge { address: .Some(OTHER) })
+        core.set(.BadgeVersion { version: .Some(0) })
+        core.set(.NeedsRepair { needed: true })
+        let r = new_run()
+        Rig.set_bond(10)
+        scanned(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("stop_scan 1") && calls.contains("connect $BADGE 77 now")
+        step(mut r, state_of(r, 2, 0, 2))
+        assert Rig.calls().contains("create_bond")
+        assert told(mut r) == ["status LinkStatus.Searching", "status LinkStatus.Connecting", "status LinkStatus.Connecting", "status LinkStatus.Pairing"]
+        Rig.set_bond(12)
+        step(mut r, .BondState { address: BADGE, state: 12 })
+        step(mut r, .Mtu { connection: 2, mtu: 247, status: 0 })
+        step(mut r, .Services { connection: 2, status: 0 })
+        step(mut r, .Written { connection: 2, status: 0 })
+        assert core.Settings.read().badge == .Some(OTHER)
+        step(mut r, .Written { connection: 2, status: 0 })
+        let settings = core.Settings.read()
+        assert settings.badge == .Some(BADGE) && settings.badge_version == .None && !settings.needs_repair
+        assert !r.l.associating()
+        assert told(mut r) == ["status LinkStatus.Connecting", "problem ", "ended"]
+    }
+}
+
+test "A-144 an association without an answer fails after 60 seconds" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set_bond(10)
+        scanned(mut r)
+        let _ = told(mut r)
+        fire(mut r, 60000)
+        assert told(mut r).contains("problem Association sans réponse.")
+        assert Rig.calls().contains("free 77")
+    }
+}
+
+test "A-145 an old pairing is removed first, and the connection waits for it to be gone" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        scanned(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("remove_bond $BADGE") && !calls.contains("connect $BADGE 77 now")
+        let _ = told(mut r)
+        step(mut r, .KeyMissing { address: BADGE })
+        step(mut r, .BondState { address: BADGE, state: 11 })
+        assert r.l.associating() && Rig.calls().is_empty()
+        step(mut r, .BondState { address: BADGE, state: 10 })
+        assert Rig.calls() == ["connect $BADGE 77 now"]
+        assert told(mut r).is_empty()
+    }
+}
+
+test "A-145 A-148 a pairing that Android does not remove is left to the user" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set("removes", false)
+        scanned(mut r)
+        assert told(mut r).contains("problem Retire le badge dans les réglages Bluetooth d'Android.")
+    }
+}
+
+test "A-148 the failures of an association" {
+    for case in [0u64, 1, 2, 3, 4] {
+        provide { MemoryPrefs, FakeRadio } {
+            let r = new_run()
+            Rig.set_bond(10)
+            let problem = ""
+            if case == 0 {
+                Rig.set("connects", false)
+                problem = "Association impossible."
+            }
+            if case == 1 {
+                Rig.set("bonds", false)
+                problem = "Association impossible."
+            }
+            scanned(mut r)
+            if case != 0 { step(mut r, state_of(r, 2, 0, 2)) }
+            if case == 2 {
+                step(mut r, .BondState { address: BADGE, state: 10 })
+                problem = "Association refusée."
+            }
+            if case == 3 {
+                step(mut r, state_of(r, 2, 133, 0))
+                problem = "Association échouée (133)."
+            }
+            if case == 4 {
+                Rig.lose(link.TO_BADGE)
+                step(mut r, .BondState { address: BADGE, state: 12 })
+                step(mut r, .Mtu { connection: 2, mtu: 247, status: 0 })
+                step(mut r, .Services { connection: 2, status: 0 })
+                problem = "Service du badge absent."
+            }
+            assert told(mut r).contains("problem $problem")
+            assert !r.l.associating()
+            assert !core.Settings.read().needs_repair
+        }
+    }
+}
+
+test "A-151 a failed association shows its reason, keeps it without the point, and waits for the old badge" {
+    provide { MemoryPrefs, FakeRadio } {
+        core.set(.Badge { address: .Some(OTHER) })
+        let r = new_run()
+        associate_link(mut r)
+        let _ = told(mut r)
+        fire(mut r, 30000)
+        assert told(mut r) == ["problem Badge introuvable.", "status LinkStatus.Waiting", "status LinkStatus.Waiting", "ended"]
+        assert core.Settings.read().last_error == .Some(core.Said { at_ms: 1000, text: "Badge introuvable" })
+        fire(mut r, 5000)
+        assert Rig.calls().contains("connect $OTHER 0 auto")
+    }
+}
+
+test "A-152 a cancelled association closes all, clears the problem and goes back to the badge before" {
+    provide { MemoryPrefs, FakeRadio } {
+        saved()
+        let r = new_run()
+        Rig.set_bond(10)
+        scanned(mut r)
+        let _ = Rig.calls()
+        let _ = told(mut r)
+        cancel(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("close 2") && calls.contains("free 77") && calls.contains("connect $BADGE 0 auto")
+        assert told(mut r) == ["problem ", "status LinkStatus.Waiting", "ended"]
+        cancel(mut r)
+        assert told(mut r).is_empty()
+    }
+}
+
+test "A-163 a missing characteristic is a new try, a missing speaker is not" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.lose(link.VOICE)
+        ready(mut r)
+        assert Rig.calls().contains("hold Lock.Retry 15000")
+    }
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.lose(link.SPEAKER)
+        ready(mut r)
+        greet(mut r)
+        assert !Rig.calls().contains("close 1")
+        assert !told(mut r).contains("attach")
+        assert core.Settings.read().badge_without_voice
+    }
+}
+
+test "A-176 a phone forgotten by the badge closes the link" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let _ = told(mut r)
+        notify(mut r, "{\"type\":\"forget_phone\"}")
+        assert told(mut r) == ["leave 1", "detach", "forgotten", "status LinkStatus.Repair", "ended"]
+        assert Rig.calls().contains("close 1")
+    }
+}
+
+test "A-179 A-180 the test of the link waits 30 seconds, and stopping ends it" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        saved()
+        try_link(mut r)
+        assert told(mut r) == ["test running", "status LinkStatus.Waiting"]
+        r.now += 30000
+        fire(mut r, 30000)
+        assert told(mut r) == ["test failed Badge introuvable. Allume-le, puis recommence."]
+        try_link(mut r)
+        let _ = told(mut r)
+        stop_link(mut r)
+        assert told(mut r) == ["test failed Liaison arrêtée.", "status LinkStatus.Waiting"]
+        core.set(.LinkOn { on: false })
+        open_link(mut r)
+        assert told(mut r) == ["status LinkStatus.Off"]
+    }
+}
+
+test "A-181 the report of the voice goes to the log" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        step(mut r, .Say { frame: Vec.filled(169, 1u8) })
+        step(mut r, .Written { connection: 1, status: 0 })
+        r.now += 20
+        step(mut r, .Hush { stream: 1, stop: .None })
+        assert Rig.calls().contains("log voice: 1 frames sent, 0 dropped in 20 ms")
+    }
+}
+
+test "A-145 A-161 forgetting ends the link then removes the pairing, and a destroyed link hears nothing" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let _ = Rig.calls()
+        Rig.set("removes", false)
+        let out: Vec<Out> = []
+        r.l.forget(BADGE, r.now, mut out)
+        tell(mut r, move out)
+        let calls = Rig.calls()
+        assert calls.contains("close 1") && calls.contains("remove_bond $BADGE")
+        assert told(mut r).contains("problem Retire le badge dans les réglages Bluetooth d'Android.")
+        let end: Vec<Out> = []
+        r.l.destroy(r.now, mut end)
+        tell(mut r, move end)
+        assert Rig.calls().contains("unwatch")
+        let _ = told(mut r)
+        step(mut r, .BluetoothState { state: 12 })
+        step(mut r, .Found { scan: 1, address: BADGE, device: 5 })
+        assert told(mut r).is_empty()
+        assert Rig.calls() == ["free 5"]
+    }
+}
+
+test "A-157 a timer or a post of a destroyed link does nothing to the next one" {
+    provide { MemoryPrefs, FakeRadio } {
+        let old = new_run()
+        greeted(mut old)
+        step(mut old, state_of(old, 1, 8, 0))
+        let retry = old.timers[old.timers.len() - 1].0
+        let out: Vec<Out> = []
+        old.l.destroy(old.now, mut out)
+        let next = Run { l: Link.new(old.l.last_number()) }
+        open_link(mut next)
+        step(mut next, state_of(next, 2, 8, 0))
+        let _ = Rig.calls()
+        let _ = told(mut next)
+        step(mut next, .Timer { id: retry })
+        assert Rig.calls().is_empty() && told(mut next).is_empty()
+        for timer in next.timers { assert timer.0 > retry }
+        fire(mut next, 5000)
+        assert Rig.calls().contains("connect $BADGE 0 auto")
+    }
+}
+
+test "A-171 a write waits behind what is already queued, so a cut drops it" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        ready(mut r)
+        r.busy = true
+        greet(mut r)
+        assert r.posts.len() == 1
+        assert !Rig.calls().contains("write 4")
+        step(mut r, state_of(r, 1, 19, 0))
+        let _ = Rig.calls()
+        deliver(mut r)
+        assert !Rig.calls().contains("write 4")
+    }
+}
+
+test "A-176 the repair of a forgotten phone waits behind what is already queued" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let _ = told(mut r)
+        r.busy = true
+        notify(mut r, "{\"type\":\"forget_phone\"}")
+        assert told(mut r) == ["leave 1", "detach", "forgotten"]
+        deliver(mut r)
+        assert told(mut r) == ["status LinkStatus.Repair", "ended"]
+    }
+}
+
+test "A-155 A-148 an operation without an answer is -1, one not started is -2" {
+    for started in [true, false] {
+        provide { MemoryPrefs, FakeRadio } {
+            let r = new_run()
+            Rig.set_bond(10)
+            if !started { Rig.refuse("mtu 247") }
+            scanned(mut r)
+            step(mut r, state_of(r, 2, 0, 2))
+            Rig.set_bond(12)
+            step(mut r, .BondState { address: BADGE, state: 12 })
+            if started { fire(mut r, 10000) }
+            let code = if started { "-1" } else { "-2" }
+            assert told(mut r).contains("problem Association échouée ($code).")
+        }
+    }
+}
+
+test "A-155 the 10 seconds of a finished operation do nothing" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        ready(mut r)
+        let _ = Rig.calls()
+        let _ = told(mut r)
+        fire(mut r, 10000)
+        assert Rig.calls().is_empty() && told(mut r).is_empty()
+    }
+}
+
+test "A-155 A-156 a voice frame without an answer for 10 seconds cuts the link" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        step(mut r, .Say { frame: Vec.filled(169, 1u8) })
+        let _ = Rig.calls()
+        fire(mut r, 10000)
+        assert Rig.calls().contains("close 1")
+    }
+}
+
+test "A-157 a cut of status 0 after the connection waits again at once" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let _ = Rig.calls()
+        step(mut r, state_of(r, 1, 0, 0))
+        let calls = Rig.calls()
+        assert calls.contains("connect $BADGE 0 auto") && !calls.contains("hold Lock.Retry 15000")
+    }
+}
+
+test "A-159 a refusal status on a GATT operation asks for a new association" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        ready(mut r)
+        greet(mut r)
+        step(mut r, .Written { connection: 1, status: 5 })
+        assert core.Settings.read().needs_repair
+        assert told(mut r).contains("ended")
+    }
+}
+
+test "A-160 a lost key during an association refuses it, without blaming the saved badge" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set_bond(10)
+        scanned(mut r)
+        step(mut r, .KeyMissing { address: BADGE })
+        assert told(mut r).contains("problem Association refusée.")
+        assert !core.Settings.read().needs_repair
+    }
+}
+
+test "A-147 nothing is asked while Android already pairs" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set_bond(10)
+        Rig.set("pairing", true)
+        scanned(mut r)
+        step(mut r, state_of(r, 2, 0, 2))
+        assert Rig.calls().contains("create_bond")
+        assert r.l.associating()
+        assert !told(mut r).contains("problem Association impossible.")
+    }
+}
+
+test "A-144 A-150 the 60 seconds of a successful association do nothing" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set_bond(10)
+        scanned(mut r)
+        step(mut r, state_of(r, 2, 0, 2))
+        Rig.set_bond(12)
+        step(mut r, .BondState { address: BADGE, state: 12 })
+        step(mut r, .Mtu { connection: 2, mtu: 247, status: 0 })
+        step(mut r, .Services { connection: 2, status: 0 })
+        step(mut r, .Written { connection: 2, status: 0 })
+        step(mut r, .Written { connection: 2, status: 0 })
+        assert !r.l.associating()
+        let _ = Rig.calls()
+        let _ = told(mut r)
+        fire(mut r, 60000)
+        assert Rig.calls().is_empty() && told(mut r).is_empty()
+    }
+}
+
+test "A-163 TO_PHONE is required too" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.lose(link.TO_PHONE)
+        ready(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("hold Lock.Retry 15000") && !calls.contains("subscribe 2")
+    }
+}
+
+test "A-164 what passes holds relais:session, and closing releases it" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        let _ = Rig.calls()
+        notify(mut r, "{\"type\":\"awake\",\"on\":false}")
+        assert Rig.calls().contains("hold Lock.Session 10000")
+        step(mut r, state_of(r, 1, 8, 0))
+        assert Rig.calls().contains("release Lock.Session")
+    }
+}
+
+test "A-158 stopping releases relais:retry" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        step(mut r, state_of(r, 1, 8, 0))
+        let _ = Rig.calls()
+        stop_link(mut r)
+        assert Rig.calls().contains("release Lock.Retry")
+    }
+}
+
+test "A-153 A-158 opening cancels the wait of 5 seconds" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        step(mut r, state_of(r, 1, 8, 0))
+        Rig.set("enabled", false)
+        open_link(mut r)
+        Rig.set("enabled", true)
+        let _ = Rig.calls()
+        fire(mut r, 5000)
+        assert Rig.calls().is_empty()
+    }
+}
+
+test "A-149 A-161 the Bluetooth problem is cleared by opening and by Bluetooth coming back" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        saved()
+        open_link(mut r)
+        assert r.cleared == [core.PERMISSION_TEXT, core.BLUETOOTH_TEXT]
+        r.cleared = []
+        step(mut r, .BluetoothState { state: 12 })
+        assert r.cleared == [core.BLUETOOTH_TEXT]
+    }
+}
+
+test "A-145 with Bluetooth off the pairing cannot be removed" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set("enabled", false)
+        Rig.set("paired", false)
+        let out: Vec<Out> = []
+        r.l.forget(BADGE, r.now, mut out)
+        tell(mut r, move out)
+        assert told(mut r).contains("problem Retire le badge dans les réglages Bluetooth d'Android.")
+    }
+}
+
+test "A-142 A-149 without a scanner nothing is said to be searched" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set("scanner", false)
+        associate_link(mut r)
+        assert told(mut r) == ["problem Active le Bluetooth.", "status LinkStatus.NoBadge", "ended"]
+    }
+}
+
+test "A-142 a search that cannot be stopped is let go" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        associate_link(mut r)
+        Rig.set("allowed", false)
+        stop_link(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("drop_scan 1") && !calls.contains("stop_scan 1")
+    }
+}

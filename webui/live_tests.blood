@@ -1,0 +1,409 @@
+namespace webui.live
+
+const OPEN: str = r#"0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+const HELLO: str = r#"40{"sid":"s"}"#
+const ACCOUNT: str = r#"430[{"id":"u","name":"n"}]"#
+const BLOCKED: str = r#"42["events",{"chat_id":"c","data":{"type":"chat:active","data":{"pending_approval":true}}}]"#
+
+/// A host that notes the effects and keeps the last link, token request and timer.
+struct Host {
+    state: State
+    ticks: i64 = 0
+    link: u64 = 0
+    ask: u64 = 0
+    timer: u64 = 0
+}
+
+fn started() -> (Host, Vec<str>) {
+    let host = Host { state: State.new() }
+    let seen = feed(mut host, .Start)
+    (move host, move seen)
+}
+
+fn signal_text(signal: Signal) -> str {
+    match signal {
+        .Joined => "joined"
+        .Lost => "lost"
+        .Changed { chat_id, message_id, change } => "$chat_id ${message_id.clone().unwrap_or("-")} ${change}"
+    }
+}
+
+fn feed(mut h: Host, move event: Event) -> Vec<str> {
+    let effects: Vec<Effect> = []
+    step(mut h.state, move event, net.Now { wall_ms: 0, ticks_ms: h.ticks }, mut effects)
+    let seen: Vec<str> = []
+    for effect in effects {
+        match effect {
+            .Connect { link } => {
+                h.link = link
+                seen.push("connect")
+            }
+            .Send { text, .. } => seen.push("send $text")
+            .Cut { .. } => seen.push("cut")
+            .Token { ask, .. } => {
+                h.ask = ask
+                seen.push("token")
+            }
+            .After { ms, id } => {
+                h.timer = id
+                seen.push("after $ms")
+            }
+            .Heard { signal } => seen.push("heard ${signal_text(signal)}")
+            .Tell { signal } => seen.push("tell ${signal_text(signal)}")
+            .Expired => seen.push("expired")
+        }
+    }
+    seen
+}
+
+fn frame(mut h: Host, text: str) -> Vec<str> {
+    let link = h.link
+    feed(mut h, .Frame { link, text: text.clone() })
+}
+
+fn closed(mut h: Host) -> Vec<str> {
+    let link = h.link
+    feed(mut h, .Closed { link })
+}
+
+fn given(mut h: Host, token: str) -> Vec<str> {
+    let link = h.link
+    let ask = h.ask
+    feed(mut h, .Token { link, ask, token: .Ok(token.clone()) })
+}
+
+fn refused(mut h: Host, move problem: net.Problem) -> Vec<str> {
+    let link = h.link
+    let ask = h.ask
+    feed(mut h, .Token { link, ask, token: .Err(move problem) })
+}
+
+fn expire_timer(mut h: Host) -> Vec<str> {
+    let id = h.timer
+    feed(mut h, .Timer { id })
+}
+
+/// Takes the connection up to the first join, acknowledged.
+fn shake_hands(mut h: Host) {
+    frame(mut h, OPEN)
+    given(mut h, "token-1")
+    frame(mut h, HELLO)
+    given(mut h, "token-1")
+    let _ = frame(mut h, ACCOUNT)
+}
+
+fn joined() -> Host {
+    let (h, _) = started()
+    shake_hands(mut h)
+    h
+}
+
+test "R-172 the start asks for one connection and waits 45 s" {
+    let (h, seen) = started()
+    assert seen == ["connect", "after 45000"]
+    assert feed(mut h, .Start).is_empty()
+}
+
+test "R-173 R-176 the opening sends the token, then the first 40 joins" {
+    let (h, _) = started()
+    assert frame(mut h, OPEN) == ["token"]
+    assert given(mut h, "token-1") == [r#"send 40{"token":"token-1"}"#, "after 45000"]
+    assert frame(mut h, HELLO) == ["token", "after 45000"]
+    assert given(mut h, "a\"b") == [r#"send 420["user-join",{"auth":{"token":"a\"b"}}]"#]
+    assert frame(mut h, HELLO) == ["after 45000"]
+}
+
+test "R-174 the silence allowed is what the server announces" {
+    let (h, _) = started()
+    frame(mut h, r#"0{"pingInterval":"5","pingTimeout":1}"#)
+    assert given(mut h, "t") == [r#"send 40{"token":"t"}"#, "after 6"]
+    assert expire_timer(mut h) == ["cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-174 an opening that cannot be read cuts" {
+    for open in ["0nope", "0{}", "0[]", r#"0{"pingInterval":2.5,"pingTimeout":1}"#, r#"0{"pingInterval":null,"pingTimeout":1}"#] {
+        let (h, _) = started()
+        assert frame(mut h, open) == ["cut", "heard lost", "tell lost", "after 1000"]
+    }
+}
+
+test "R-174 no silence at all cuts once the token is sent" {
+    let (h, _) = started()
+    frame(mut h, r#"0{"pingInterval":0,"pingTimeout":0}"#)
+    frame(mut h, BLOCKED)
+    assert given(mut h, "t") == [r#"send 40{"token":"t"}"#, "cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-174 a server that never opens is left, and an old timer is ignored" {
+    let (h, _) = started()
+    let first = h.timer
+    frame(mut h, "6")
+    assert feed(mut h, .Timer { id: first }).is_empty()
+    assert expire_timer(mut h) == ["cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-175 R-180 a ping is answered and no heartbeat is sent" {
+    let h = joined()
+    h.ticks = 30000
+    assert frame(mut h, "2") == ["send 3", "after 45000"]
+}
+
+test "R-177 a join answered without the account cuts" {
+    for answer in ["430[]", "430[null]", r#"430["x"]"#, "430[x]"] {
+        let (h, _) = started()
+        frame(mut h, OPEN)
+        given(mut h, "t")
+        assert frame(mut h, answer) == ["cut", "heard lost", "tell lost", "after 1000"]
+    }
+}
+
+test "R-177 an answer that cannot be read is ignored" {
+    let (h, _) = started()
+    for answer in ["43", "430", "430{", "43x", "430{}"] {
+        assert frame(mut h, answer) == ["after 45000"]
+    }
+}
+
+test "R-178 the account is joined once a connection" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    given(mut h, "t")
+    assert frame(mut h, ACCOUNT) == ["heard joined", "tell joined", "after 45000"]
+    assert frame(mut h, "431[{}]") == ["after 45000"]
+}
+
+test "R-179 the first ping 60 s after a join joins again with the token of then" {
+    let h = joined()
+    h.ticks = 59999
+    assert frame(mut h, "2") == ["send 3", "after 45000"]
+    h.ticks = 60000
+    assert frame(mut h, "2") == ["send 3", "token", "after 45000"]
+    assert given(mut h, "token-2") == [r#"send 421["user-join",{"auth":{"token":"token-2"}}]"#]
+}
+
+test "R-179 joins wanted while one waits for its token make only one more" {
+    let h = joined()
+    h.ticks = 60000
+    frame(mut h, "2")
+    h.ticks = 120000
+    assert frame(mut h, "2") == ["send 3", "after 45000"]
+    h.ticks = 180000
+    frame(mut h, "2")
+    assert given(mut h, "a") == [r#"send 421["user-join",{"auth":{"token":"a"}}]"#, "token"]
+    assert given(mut h, "b") == [r#"send 422["user-join",{"auth":{"token":"b"}}]"#]
+}
+
+test "R-179 no ping joins before the first 40" {
+    let (h, _) = started()
+    h.ticks = 100000
+    assert frame(mut h, "2") == ["send 3", "after 45000"]
+}
+
+test "R-181 a 41 or a 44 cuts" {
+    for end in ["41", r#"44{"message":"x"}"#] {
+        let h = joined()
+        assert frame(mut h, end) == ["cut", "heard lost", "tell lost", "after 1000"]
+    }
+}
+
+test "R-182 R-183 R-184 R-185 each signal is translated" {
+    let h = joined()
+    let cases = [
+        ("chat:active", r#"{"active":true,"pending_approval":true}"#, "Change.Blocked"),
+        ("chat:active", r#"{"active":false,"pending_approval":false}"#, "Change.Finished"),
+        ("chat:active", r#"{"active":"FALSE"}"#, "Change.Finished"),
+        ("chat:completion", r#"{"done":true,"output":[]}"#, "Change.Finished"),
+        ("chat:completion", r#"{"done":false,"output":null}"#, "Change.Output"),
+        ("chat:completion", r#"{"output":[],"usage":NaN}"#, "Change.Output"),
+        ("chat:list", "{}", "Change.Finished"),
+        ("chat:list", "null", "Change.Finished"),
+        ("chat:list", r#"{"last_read_at":null}"#, "Change.Read"),
+        ("chat:message:error", "null", "Change.Failed"),
+    ]
+    for (kind, data, change) in cases {
+        let text = """
+            42["events",{"chat_id":"c","message_id":"m","data":{"type":"$kind","data":$data}}]
+            """
+        assert frame(mut h, text) == ["heard c m $change", "tell c m $change", "after 45000"]
+    }
+}
+
+test "R-182 R-185 chat:list takes its chat from the inner data, and an acknowledgement number is skipped" {
+    let h = joined()
+    let text = r#"427["events",{"data":{"type":"chat:list","data":{"chat_id":"other"}}}]"#
+    assert frame(mut h, text) == ["heard other - Change.Finished", "tell other - Change.Finished", "after 45000"]
+}
+
+test "R-182 R-186 what is hidden, unknown or unreadable is ignored without a cut" {
+    let h = joined()
+    let error = r#""chat_id":"c","data":{"type":"chat:message:error"}"#
+    let frames = [
+        """
+            42["events",{$error,"internal":true}]
+            """,
+        """
+            42["events",{$error,"shared":"true"}]
+            """,
+        """
+            42["other",{$error}]
+            """,
+        """
+            42[3,{$error}]
+            """,
+        """
+            42{$error}
+            """,
+        r#"42["events",{"chat_id":3,"data":{"type":"chat:message:error"}}]"#,
+        r#"42["events",{"chat_id":"c","data":{"type":"status","data":{"done":true}}}]"#,
+        r#"42["events",{"chat_id":"c","data":{"type":"chat:active","data":{"active":true}}}]"#,
+        r#"42["events",{"chat_id":"c","data":{"type":"chat:completion","data":{"content":"x"}}}]"#,
+        r#"42["events",{"data":4}]"#,
+        r#"42["events"]"#,
+        "42{",
+        "",
+        "3",
+        "6",
+        "45x",
+    ]
+    for text in frames {
+        assert frame(mut h, text) == ["after 45000"]
+    }
+}
+
+test "R-187 R-188 the attempts wait 1, 2, 5, 15, 30, 60 then 60 s, each after a loss" {
+    let (h, _) = started()
+    let waits: Vec<i64> = [1000, 2000, 5000, 15000, 30000, 60000, 60000]
+    for wait in waits {
+        assert closed(mut h) == ["heard lost", "cut", "heard lost", "tell lost", "after $wait"]
+        assert expire_timer(mut h) == ["connect", "after 45000"]
+    }
+}
+
+test "R-187 the waits start over only after the second join of a link" {
+    let h = joined()
+    closed(mut h)
+    expire_timer(mut h)
+    shake_hands(mut h)
+    assert closed(mut h) == ["heard lost", "cut", "heard lost", "tell lost", "after 2000"]
+    expire_timer(mut h)
+    shake_hands(mut h)
+    frame(mut h, "431[{}]")
+    assert closed(mut h) == ["heard lost", "cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-188 a session that is over ends without a loss" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    assert refused(mut h, .SessionExpired) == ["cut", "expired"]
+    assert feed(mut h, .Check).is_empty()
+
+    let (none, _) = started()
+    let link = none.link
+    assert feed(mut none, .NoSession { link }) == ["expired"]
+
+    let again = joined()
+    again.ticks = 60000
+    frame(mut again, "2")
+    assert refused(mut again, .SessionExpired) == ["cut", "expired"]
+}
+
+test "R-188 a renewal that fails is a loss" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    assert refused(mut h, .Server { status: 500 }) == ["cut", "heard lost", "tell lost", "after 1000"]
+
+    let again = joined()
+    again.ticks = 60000
+    frame(mut again, "2")
+    assert refused(mut again, .Unreachable { unsent: true }) == ["cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-188 a link lost during the renewal of a join is told when the renewal ends" {
+    let h = joined()
+    h.ticks = 60000
+    frame(mut h, "2")
+    assert closed(mut h) == ["heard lost", "cut"]
+    assert feed(mut h, .Check).is_empty()
+    assert given(mut h, "t") == ["heard lost", "tell lost", "after 1000"]
+
+    let over = joined()
+    over.ticks = 60000
+    frame(mut over, "2")
+    closed(mut over)
+    assert refused(mut over, .SessionExpired) == ["expired"]
+}
+
+test "R-189 a change is heard when it arrives and told after the frames before it" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    assert frame(mut h, "2").is_empty()
+    assert frame(mut h, BLOCKED) == ["heard c - Change.Blocked"]
+    assert given(mut h, "t") == [r#"send 40{"token":"t"}"#, "send 3", "tell c - Change.Blocked", "after 45000"]
+}
+
+test "R-189 a loss of the socket is heard at once and the queued frames are still read" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    frame(mut h, BLOCKED)
+    assert closed(mut h) == ["heard lost"]
+    assert given(mut h, "t") == [r#"send 40{"token":"t"}"#, "tell c - Change.Blocked", "cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-189 a link that was given up says nothing more" {
+    let h = joined()
+    let old = h.link
+    frame(mut h, "41")
+    assert feed(mut h, .Frame { link: old, text: BLOCKED.clone() }).is_empty()
+    assert feed(mut h, .Closed { link: old }).is_empty()
+    expire_timer(mut h)
+    assert feed(mut h, .Frame { link: old, text: BLOCKED.clone() }).is_empty()
+    assert feed(mut h, .Closed { link: old }).is_empty()
+    assert feed(mut h, .NoSession { link: old }).is_empty()
+}
+
+test "R-189 an answer to an old token request is ignored" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    let link = h.link
+    let ask = h.ask
+    assert feed(mut h, .Token { link, ask: ask + 100, token: .Ok("t") }).is_empty()
+    closed(mut h)
+    given(mut h, "t")
+    assert feed(mut h, .Token { link, ask, token: .Err(.SessionExpired) }).is_empty()
+}
+
+test "R-190 check closes a link that was silent too long" {
+    let h = joined()
+    h.ticks = 44999
+    assert feed(mut h, .Check).is_empty()
+    h.ticks = 45000
+    assert feed(mut h, .Check) == ["cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-190 check during the opening token stops the reading, not the hearing" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    h.ticks = 45000
+    assert feed(mut h, .Check).is_empty()
+    assert frame(mut h, BLOCKED) == ["heard c - Change.Blocked"]
+    assert given(mut h, "t") == [r#"send 40{"token":"t"}"#, "cut", "heard lost", "tell lost", "after 1000"]
+}
+
+test "R-190 check starts an attempt that is due, and its old timer is ignored" {
+    let (h, _) = started()
+    closed(mut h)
+    let timer = h.timer
+    h.ticks = 999
+    assert feed(mut h, .Check).is_empty()
+    h.ticks = 1000
+    assert feed(mut h, .Check) == ["connect", "after 45000"]
+    assert feed(mut h, .Timer { id: timer }).is_empty()
+}
+
+test "R-191 the pong comes out of the step, whatever is then done with the signals" {
+    let (h, _) = started()
+    frame(mut h, OPEN)
+    frame(mut h, BLOCKED)
+    frame(mut h, "2")
+    assert given(mut h, "t") == [r#"send 40{"token":"t"}"#, "tell c - Change.Blocked", "send 3", "after 45000"]
+}

@@ -1,0 +1,74 @@
+/// The whole application over Robolectric: its engine, its service and its activity.
+namespace robo
+
+/// Lets the main thread and the engine do what they have to, until `done`. The engine runs on its own thread.
+fn until(what: str, done: || -> bool) needs { droid.Java, std.sys.Clock } {
+    for _ in 0..1000 {
+        droid.scoped() { try { droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper()V", [])? } catch { e => droid.died(e) } }
+        droid.Java.enter()
+        let over = done()
+        droid.Java.leave()
+        if over { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    droid.log_error("jamais : $what")
+    assert false
+}
+
+/// The service that Robolectric drives, by its controller.
+priv fn service_made() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("org/robolectric/Robolectric.buildService(Ljava/lang/Class;)Lorg/robolectric/android/controller/ServiceController;",
+        [.Obj { o: droid.Java.class("top/supergeoff/relais/RelayService")? }])?.as_obj()
+}
+
+priv fn permanent() -> droid.Obj needs { droid.Java } {
+    try {
+        let shown = shadow(system("notification")?, "android/app/NotificationManager", "ShadowNotificationManager")?
+        droid.obj(shown, "org/robolectric/shadows/ShadowNotificationManager.getNotification(I)Landroid/app/Notification;", [.Int { v: 1 }])?
+    } catch { e => droid.died(e) }
+}
+
+/// A-093 A-094 A-101 A-107 the channel, the type of the service, and its notification
+@export("Java_top_supergeoff_relais_RoboLife_serviceStarts")
+pub fn life_service_starts(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let controller = service_made()?
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ServiceController.create()Lorg/robolectric/android/controller/ServiceController;", [])?
+            let service = droid.obj(controller, "org/robolectric/android/controller/ComponentController.get()Ljava/lang/Object;", [])?
+            let channel = droid.obj(system("notification")?, "android/app/NotificationManager.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: "link" }])?
+            assert droid.int(channel, "android/app/NotificationChannel.getImportance()I", [])? == 2
+            assert words(droid.obj(channel, "android/app/NotificationChannel.getName()Ljava/lang/CharSequence;", [])?)? == .Some("Liaison avec le badge")
+            // START_STICKY.
+            let kept = droid.int(service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I", [.Obj { o: droid.NULL }, .Int { v: 0 }, .Int { v: 1 }])?
+            assert kept == 1
+            let seen = shadow(service, "android/app/Service", "ShadowService")?
+            // FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE.
+            assert droid.int(service, "android/app/Service.getForegroundServiceType()I", [])? == 16
+            let notice = droid.obj(seen, "org/robolectric/shadows/ShadowService.getLastForegroundNotification()Landroid/app/Notification;", [])?
+            // FLAG_ONLY_ALERT_ONCE and FLAG_ONGOING_EVENT.
+            let flags = droid.Java.field(notice, "android/app/Notification.flags:I")?.as_int()
+            assert flags & 8 != 0 && flags & 2 != 0
+            // Nobody is signed in and there is no badge: nothing keeps it alive.
+            until("arrêt") { => try { droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? } catch { e => droid.died(e) } }
+            until("notification ôtée") { => permanent().is_null() }
+            passed("RoboLife.serviceStarts")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-010 A-012 the activity shows the home page, and its engine publishes it
+@export("Java_top_supergeoff_relais_RoboLife_activityShows")
+pub fn life_activity_shows(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            let controller = droid.Java.static_call("org/robolectric/Robolectric.buildActivity(Ljava/lang/Class;)Lorg/robolectric/android/controller/ActivityController;",
+                [.Obj { o: droid.Java.class("top/supergeoff/relais/MainActivity")? }])?.as_obj()
+            let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.setup()Lorg/robolectric/android/controller/ActivityController;", [])?
+            until("accueil") { => app.shown(engine).0 is .Some(model) && model.page == .Home }
+            passed("RoboLife.activityShows")?
+        } catch { e => droid.died(e) } }
+    } }
+}

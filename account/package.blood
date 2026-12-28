@@ -1,0 +1,10 @@
+/// The account session: signing in, renewing and revoking it.
+Package {
+    name: "account"
+    deps: [
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,126 @@
+/// The wake locks, the alarm and what is listened to.
+namespace robo
+
+fn held(lock: droid.Obj) -> bool needs { droid.Java } fails { droid.Thrown } { droid.bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])? }
+
+/// The clock of the phone goes on.
+fn later(ms: i64) needs { droid.Java } fails { droid.Thrown } { let _ = droid.Java.static_call("android/os/SystemClock.sleep(J)V", [.Long { v: ms }])? }
+
+/// A-129 A-137 a partial lock, not counted, with a limit. Robolectric shows the last lock made: that of the checks.
+@export("Java_top_supergeoff_relais_RoboWake_lockOfTheChecks")
+pub fn lock_of_the_checks(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let wake = droid.Wake.new()
+            let lock = droid.Java.static_call("org/robolectric/shadows/ShadowPowerManager.getLatestWakeLock()Landroid/os/PowerManager$$WakeLock;", [])?.as_obj()
+            let seen = shadow(lock, "android/os/PowerManager$$WakeLock", "ShadowPowerManager$$ShadowWakeLock")?
+            assert droid.text(seen, "org/robolectric/shadows/ShadowPowerManager$$ShadowWakeLock.getTag()Ljava/lang/String;", [])? == .Some("relais:check")
+            assert !droid.bool(seen, "org/robolectric/shadows/ShadowPowerManager$$ShadowWakeLock.isReferenceCounted()Z", [])?
+            // PARTIAL_WAKE_LOCK, and no other flag.
+            assert droid.Java.field(lock, "android/os/PowerManager$$WakeLock.mFlags:I")?.as_int() == 1
+            let _ = wake.apply([.Hold { lock: .Event, ms: 45000 }, .Hold { lock: .Delay, ms: 60000 }])
+            assert !held(lock)?
+            let _ = wake.apply([.Hold { lock: .Check, ms: 15000 }])
+            later(14999)?
+            assert held(lock)?
+            later(2)?
+            assert !held(lock)?
+            // Held twice, released once.
+            let _ = wake.apply([.Hold { lock: .Check, ms: 15000 }, .Hold { lock: .Check, ms: 15000 }, .Release { lock: .Check }])
+            assert !held(lock)?
+            let _ = wake.apply([.Release { lock: .Check }, .Hold { lock: .Check, ms: 15000 }])
+            wake.close()
+            assert !held(lock)?
+            passed("RoboWake.lockOfTheChecks")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn alarms() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let seen = shadow(system("alarm")?, "android/app/AlarmManager", "ShadowAlarmManager")?
+    droid.obj(seen, "org/robolectric/shadows/ShadowAlarmManager.getScheduledAlarms()Ljava/util/List;", [])?
+}
+priv fn size(list: droid.Obj) -> i32 needs { droid.Java } fails { droid.Thrown } { droid.int(list, "java/util/Collection.size()I", [])? }
+
+/// A-133 A-137 one alarm of 15 minutes, not exact, even at rest, to `AlarmReceiver`; cancelled with the following
+@export("Java_top_supergeoff_relais_RoboWake_alarm")
+pub fn wake_alarm(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let kind = "org/robolectric/shadows/ShadowAlarmManager$$ScheduledAlarm"
+            let wake = droid.Wake.new()
+            let _ = wake.apply([.Alarm { on: true }])
+            later(1000)?
+            let now = droid.Java.static_call("android/os/SystemClock.elapsedRealtime()J", [])?.as_long()
+            let _ = wake.apply([.Alarm { on: true }])
+            // The second one replaced the first.
+            assert size(alarms()?)? == 1
+            let alarm = at(alarms()?, 0)?
+            // ELAPSED_REALTIME_WAKEUP.
+            assert droid.int(alarm, "$kind.getType()I", [])? == 2
+            assert droid.long(alarm, "$kind.getTriggerAtMs()J", [])? == now + 900000
+            assert droid.bool(alarm, "$kind.isAllowWhileIdle()Z", [])?
+            // Zero would be an exact alarm.
+            assert droid.long(alarm, "$kind.getWindowLengthMs()J", [])? != 0
+            let intent = intent_of(droid.Java.field(alarm, "$kind.operation:Landroid/app/PendingIntent;")?.as_obj(), "isBroadcastIntent")?
+            assert target_of(intent)? == .Some("top.supergeoff.relais.AlarmReceiver")
+            assert action_of(intent)? is .None
+            let _ = wake.apply([.Alarm { on: false }])
+            assert size(alarms()?)? == 0
+            wake.close()
+            passed("RoboWake.alarm")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The receivers of the app that hear the screen.
+priv fn hearing() -> Vec<droid.Obj> needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<droid.Obj> = []
+    let list = droid.obj(shadow(droid.Java.app(), "android/app/Application", "ShadowApplication")?, "org/robolectric/shadows/ShadowApplication.getRegisteredReceivers()Lcom/google/common/collect/ImmutableList;", [])?
+    for i in 0..size(list)? {
+        let one = at(list, i)?
+        let filter = droid.Java.field(one, "org/robolectric/shadows/ShadowApplication$$Wrapper.intentFilter:Landroid/content/IntentFilter;")?.as_obj()
+        if droid.bool(filter, "android/content/IntentFilter.hasAction(Ljava/lang/String;)Z", [.Text { s: "android.intent.action.SCREEN_ON" }])? {
+            assert droid.int(filter, "android/content/IntentFilter.countActions()I", [])? == 1
+            out.push(one)
+        }
+    }
+    out
+}
+
+priv fn check_listening(mut wake: droid.Wake, flags: i32) needs { droid.Java } fails { droid.Thrown } {
+    let network = shadow(system("connectivity")?, "android/net/ConnectivityManager", "ShadowConnectivityManager")?
+    let callbacks = "org/robolectric/shadows/ShadowConnectivityManager.getNetworkCallbacks()Ljava/util/Set;"
+    let before = size(droid.obj(network, callbacks, [])?)?
+    let _ = wake.apply([.Listen { on: true }])
+    let heard = hearing()?
+    assert heard.len() == 1
+    assert droid.Java.field(heard[0], "org/robolectric/shadows/ShadowApplication$$Wrapper.flags:I")?.as_int() == flags
+    let receiver = droid.Java.field(heard[0], "org/robolectric/shadows/ShadowApplication$$Wrapper.broadcastReceiver:Landroid/content/BroadcastReceiver;")?.as_obj()
+    assert droid.Java.field(receiver, "top/supergeoff/relais/Receiver.id:J")?.as_long() == droid.SCREEN_RECEIVER
+    assert size(droid.obj(network, callbacks, [])?)? == before + 1
+    let _ = wake.apply([.Listen { on: false }, .Listen { on: false }])
+    assert hearing()?.is_empty()
+    assert size(droid.obj(network, callbacks, [])?)? == before
+}
+
+/// A-136 A-137 the screen and the default network, set and removed; not exported from Android 13 on
+@export("Java_top_supergeoff_relais_RoboWake_listening")
+pub fn wake_listening(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let wake = droid.Wake.new()
+            // RECEIVER_NOT_EXPORTED.
+            check_listening(mut wake, 4)?
+            become(32)?
+            let old = try check_listening(mut wake, 0)
+            become(35)?
+            assert old is .Ok(_)
+            wake.close()
+            passed("RoboWake.listening")?
+        } catch { e => droid.died(e) } }
+    } }
+}

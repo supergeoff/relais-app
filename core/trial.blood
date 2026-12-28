@@ -1,0 +1,374 @@
+/// A call tried with the microphone of the phone in place of the badge. It makes a real conversation. This is
+/// the class `MicTrial` of the original, as a state machine: each trial has a number, and what comes from an
+/// older one is ignored.
+namespace core
+
+/// 40 ms of PCM 16 bit mono at 16 kHz.
+pub const MIC_CHUNK: u64 = 1280
+
+@derive(Eq)
+pub enum TrialState {
+    Idle
+    /// The peak of the last chunk, from 0 to 100.
+    Talking { level: i64 }
+    Thinking
+    /// The model waits for an approval in Open WebUI.
+    Waiting
+    /// The times run from the end of the phrase.
+    Done { said: str, said_ms: i64, answer: str, answer_ms: i64 }
+    Failed { text: str }
+}
+pub fn TrialState.running(t: TrialState) -> bool {
+    t is .Talking || t is .Thinking || t is .Waiting
+}
+
+pub enum TrialEvent {
+    Start
+    Send
+    /// The screen is left: the microphone is never left open, but what is asked goes on to its answer.
+    Pause
+    Close
+    /// The answer to `TrialEffect.Borrow`: the link given, or nothing while the badge is there.
+    Borrowed { run: u64, link: Option<u64> }
+    /// The microphone could not be opened. `denied`: without the permission.
+    MicFailed { run: u64, denied: bool }
+    /// What the microphone heard.
+    Sound { run: u64, pcm: Vec<u8> }
+    /// The microphone is closed, whoever asked for it.
+    MicClosed { run: u64 }
+    FromPhone { run: u64, message: link.FromPhone }
+    /// A badge woke and took the place of the trial.
+    Replaced { run: u64 }
+    Timer { id: u64 }
+}
+
+pub enum TrialEffect {
+    /// Asks for the place of the badge, with a new session.
+    Borrow { run: u64 }
+    /// Opens the microphone on its own thread, which reads until [TrialEffect.CloseMic].
+    OpenMic { run: u64 }
+    CloseMic { run: u64 }
+    Receive { link: u64, message: link.ToPhone }
+    Audio { link: u64, turn: u32, pcm16k: Vec<u8> }
+    Leave { link: u64 }
+    /// Why the trial failed, with the words of the page: it is also the last error.
+    Failed { text: str }
+    After { ms: i64, id: u64 }
+}
+
+pub struct Trial {
+    pub state: TrialState
+    /// The voice of an answered trial plays, or is about to: the app must stay alive for it.
+    pub voicing: bool
+    priv runs: u64
+    priv timers: u64
+    /// The wait for that voice to start.
+    priv awaited: Option<u64>
+    /// The trial that is served, or that asks for the place of the badge.
+    priv run: Option<Run>
+}
+
+/// What happens once the microphone is closed, when it was asked to stop.
+@derive(Copy)
+priv enum End { Nothing, Send }
+
+priv struct Run {
+    id: u64
+    /// Missing until the place of the badge is given.
+    link: Option<u64> = .None
+    mic_open: bool = false
+    end: Option<End> = .None
+    started_at: i64 = 0
+    sent_at: i64 = 0
+    /// When the sound that the answer will be timed from started.
+    sound_at: Option<i64> = .None
+    said: str = ""
+    said_ms: i64 = 0
+    voice_on: bool = false
+    approval: Option<u64> = .None
+}
+
+/// Each trial is a badge that has just started, so its take is the first one.
+priv const TURN: u32 = 1
+priv const LONGEST_PHRASE_MS: i64 = 60000
+/// How long the voice of an answer may take to start once its text is there.
+priv const VOICE_WAIT_MS: i64 = 3000
+/// After that, the phone has changed conversation: the answer of an approval does not come here any more.
+priv const APPROVAL_WAIT_MS: i64 = 600000
+pub fn Trial.new() -> Trial {
+    Trial { state: .Idle, voicing: false, runs: 0, timers: 0, awaited: .None, run: .None }
+}
+pub fn Trial.step(mut t: Trial, move event: TrialEvent, now_ms: i64, mut out: Vec<TrialEffect>) {
+    match event {
+        .Start => start(mut t, mut out)
+        .Send => send(mut t, now_ms, mut out)
+        // A trial that still asks for its place would open the microphone behind the screen.
+        .Pause => if t.state is .Talking || pending(t) { close(mut t, mut out) }
+        .Close => close(mut t, mut out)
+        .Borrowed { run, link } => borrowed(mut t, run, link, now_ms, mut out)
+        .MicFailed { run, denied } => mic_failed(mut t, run, denied, mut out)
+        .Sound { run, pcm } => sound(mut t, run, pcm, now_ms, mut out)
+        .MicClosed { run } => mic_closed(mut t, run, mut out)
+        .FromPhone { run, message } => if serves(t, run) { received(mut t, message, now_ms, mut out) }
+        .Replaced { run } => if serves(t, run) { taken_over(mut t, mut out) }
+        .Timer { id } => elapsed(mut t, id, mut out)
+    }
+}
+
+priv fn serves(t: Trial, id: u64) -> bool {
+    let .Some(run) = t.run else { return false }
+    run.id == id
+}
+
+/// The place of the badge is asked for and not yet given: the original was then already listening.
+priv fn pending(t: Trial) -> bool {
+    t.run is .Some(run) && run.link.is_none()
+}
+
+priv fn busy(state: TrialState) -> bool {
+    state.running()
+}
+
+priv fn answering(state: TrialState) -> bool {
+    state is .Thinking || state is .Waiting
+}
+
+priv fn start(mut t: Trial, mut out: Vec<TrialEffect>) {
+    if busy(t.state) || pending(t) { return }
+    drop_run(mut t, mut out)
+    t.runs += 1
+    t.run = .Some(Run { id: t.runs })
+    out.push(.Borrow { run: t.runs })
+}
+
+priv fn borrowed(mut t: Trial, id: u64, link: Option<u64>, now_ms: i64, mut out: Vec<TrialEffect>) {
+    if !serves(t, id) {
+        // Closed while the place was asked for.
+        if link is .Some(given) { out.push(.Leave { link: given }) }
+        return
+    }
+    let .Some(given) = link else {
+        t.run = .None
+        fail_trial(mut t, "Le badge est relié. Attends qu'il se rendorme.", mut out)
+        return
+    }
+    let .Some(run) = take_run(mut t) else { return }
+    run.link = .Some(given)
+    run.started_at = now_ms
+    run.mic_open = true
+    t.run = .Some(run)
+    out.push(.Receive { link: given, message: .NewConversation })
+    out.push(.Receive { link: given, message: .Start { turn: TURN } })
+    t.state = .Talking { level: 0 }
+    out.push(.OpenMic { run: id })
+}
+
+priv fn send(mut t: Trial, now_ms: i64, mut out: Vec<TrialEffect>) {
+    if !(t.state is .Talking) { return }
+    let .Some(run) = take_run(mut t) else { return }
+    run.sent_at = now_ms
+    // Sent once the microphone is closed, after the last of the voice.
+    run.end = .Some(.Send)
+    close_mic(mut run, mut out)
+    t.run = .Some(run)
+    t.state = .Thinking
+}
+
+/// The run out of the trial, to be changed and put back.
+priv fn take_run(mut t: Trial) -> Option<Run> {
+    std.mem.replace(mut t.run, .None)
+}
+
+priv fn close(mut t: Trial, mut out: Vec<TrialEffect>) {
+    drop_run(mut t, mut out)
+    t.state = .Idle
+}
+
+priv fn close_mic(mut run: Run, mut out: Vec<TrialEffect>) {
+    if !run.mic_open { return }
+    run.mic_open = false
+    out.push(.CloseMic { run: run.id })
+}
+
+/// Stops the microphone without sending anything, unless a phrase is already to be sent.
+priv fn stop_mic(mut t: Trial, mut out: Vec<TrialEffect>) {
+    let .Some(run) = take_run(mut t) else { return }
+    if run.end.is_none() { run.end = .Some(.Nothing) }
+    close_mic(mut run, mut out)
+    t.run = .Some(run)
+}
+
+/// Silences what the trial says, forgets its phrase and frees the place of the badge.
+priv fn drop_run(mut t: Trial, mut out: Vec<TrialEffect>) {
+    quiet(mut t)
+    let .Some(run) = take_run(mut t) else { return }
+    close_mic(mut run, mut out)
+    let .Some(link) = run.link else { return }
+    out.push(.Receive { link, message: .Mute { turn: TURN } })
+    out.push(.Receive { link, message: .Discard { turn: TURN } })
+    out.push(.Leave { link })
+}
+
+priv fn fail_trial(mut t: Trial, text: str, mut out: Vec<TrialEffect>) {
+    t.state = .Failed { text: text.clone() }
+    out.push(.Failed { text: text.clone() })
+}
+
+/// No voice of the trial is to be waited for any more.
+priv fn quiet(mut t: Trial) {
+    t.awaited = .None
+    t.voicing = false
+}
+
+priv fn mic_failed(mut t: Trial, id: u64, denied: bool, mut out: Vec<TrialEffect>) {
+    if !serves(t, id) || !busy(t.state) { return }
+    // It never opened: there is nothing to close.
+    forget_mic(mut t)
+    drop_run(mut t, mut out)
+    let text = if denied { "Autorise le micro pour essayer un appel." } else { "Le micro ne s'ouvre pas." }
+    fail_trial(mut t, text, mut out)
+}
+
+/// The microphone is closed already: it must not be asked to close.
+priv fn forget_mic(mut t: Trial) {
+    let .Some(run) = take_run(mut t) else { return }
+    run.mic_open = false
+    t.run = .Some(run)
+}
+
+priv fn sound(mut t: Trial, id: u64, pcm: Vec<u8>, now_ms: i64, mut out: Vec<TrialEffect>) {
+    if !serves(t, id) || pcm.is_empty() { return }
+    let .Some(run) = t.run else { return }
+    let .Some(link) = run.link else { return }
+    let stopping = run.end.is_some()
+    let started_at = run.started_at
+    out.push(.Audio { link, turn: TURN, pcm16k: pcm.clone() })
+    if stopping { return }
+    if now_ms - started_at >= LONGEST_PHRASE_MS {
+        close(mut t, mut out)
+    } else {
+        t.state = .Talking { level: level(pcm) }
+    }
+}
+
+priv fn level(pcm: Vec<u8>) -> i64 {
+    let peak: i64 = 0
+    for i in 0..pcm.len() / 2 {
+        let high = pcm[i * 2 + 1].to_i64()
+        let sample = pcm[i * 2].to_i64() + high * 256 - if high >= 128 { 65536 } else { 0 }
+        peak = std.num.max(peak, if sample < 0 { -sample } else { sample })
+    }
+    peak * 100 / 32768
+}
+
+priv fn mic_closed(mut t: Trial, id: u64, mut out: Vec<TrialEffect>) {
+    if !serves(t, id) { return }
+    let .Some(run) = t.run else { return }
+    let .Some(link) = run.link else { return }
+    if run.end is .Some(end) {
+        if end is .Send { out.push(.Receive { link, message: .Send { turn: TURN } }) }
+        return
+    }
+    // Nobody asked for it: the microphone stopped by itself.
+    forget_mic(mut t)
+    drop_run(mut t, mut out)
+    fail_trial(mut t, "Le micro s'est arrêté.", mut out)
+}
+
+priv fn received(mut t: Trial, message: link.FromPhone, now_ms: i64, mut out: Vec<TrialEffect>) {
+    match message {
+        // The account changed: nothing of the trial belongs to the new one.
+        .Link { on } => if !on { close(mut t, mut out) }
+        .Understood { text, .. } => understood(mut t, text, now_ms)
+        .Speaking { turn, on } => if turn == TURN { speaking(mut t, on, now_ms) }
+        .Approval { turn } => if t.state is .Thinking && turn == TURN { await_approval(mut t, mut out) }
+        .Answer { turn, text, .. } => if answering(t.state) && turn == TURN { answered(mut t, text, now_ms, mut out) }
+        .Failed { failure, .. } => {
+            quiet(mut t)
+            if busy(t.state) {
+                stop_mic(mut t, mut out)
+                fail_trial(mut t, words(failure), mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn understood(mut t: Trial, text: str, now_ms: i64) {
+    let .Some(run) = take_run(mut t) else { return }
+    run.said = text.clone()
+    run.said_ms = now_ms - run.sent_at
+    t.run = .Some(run)
+}
+
+priv fn speaking(mut t: Trial, on: bool, now_ms: i64) {
+    let .Some(run) = take_run(mut t) else { return }
+    run.voice_on = on
+    if answering(t.state) {
+        // What stops before the answer was said before a delegation or for an approval.
+        run.sound_at = if on { .Some(run.sound_at ?? now_ms) } else { .None }
+    } else if t.state is .Done {
+        t.awaited = .None
+        t.voicing = on
+    }
+    t.run = .Some(run)
+}
+
+priv fn await_approval(mut t: Trial, mut out: Vec<TrialEffect>) {
+    t.state = .Waiting
+    t.timers += 1
+    let .Some(run) = take_run(mut t) else { return }
+    run.approval = .Some(t.timers)
+    t.run = .Some(run)
+    out.push(.After { ms: APPROVAL_WAIT_MS, id: t.timers })
+}
+
+/// Once the answer is there, its voice plays already, or has a moment to start.
+priv fn answered(mut t: Trial, text: str, now_ms: i64, mut out: Vec<TrialEffect>) {
+    let .Some(run) = t.run else { return }
+    let answer_ms = (run.sound_at ?? now_ms) - run.sent_at
+    let said = run.said.clone()
+    let said_ms = run.said_ms
+    let voice_on = run.voice_on
+    t.voicing = true
+    if !voice_on {
+        t.timers += 1
+        t.awaited = .Some(t.timers)
+        out.push(.After { ms: VOICE_WAIT_MS, id: t.timers })
+    }
+    t.state = .Done { said, said_ms, answer: text.clone(), answer_ms }
+}
+
+priv fn elapsed(mut t: Trial, id: u64, mut out: Vec<TrialEffect>) {
+    if t.awaited is .Some(awaited) && awaited == id {
+        quiet(mut t)
+        return
+    }
+    let .Some(run) = t.run else { return }
+    let .Some(approval) = run.approval else { return }
+    if approval == id && t.state is .Waiting {
+        drop_run(mut t, mut out)
+        fail_trial(mut t, "La réponse est dans Open WebUI.", mut out)
+    }
+}
+
+/// A badge woke: what it replaced is no longer listened to. A result already shown stays.
+priv fn taken_over(mut t: Trial, mut out: Vec<TrialEffect>) {
+    let listening = busy(t.state) || pending(t)
+    stop_mic(mut t, mut out)
+    t.run = .None
+    quiet(mut t)
+    if listening { fail_trial(mut t, "Le badge a pris la main.", mut out) }
+}
+/// What the badge writes for each failure.
+pub fn words(failure: link.Failure) -> str {
+    match failure {
+        .PhoneMissing => "Téléphone introuvable"
+        .NoNetwork => "Pas de réseau"
+        .LinkLost => "Liaison Bluetooth coupée"
+        .VoiceUnavailable => "Service vocal indisponible"
+        .NotUnderstood => "Je n'ai pas compris"
+        .ModelFailed => "Échec"
+        .SessionExpired => "Reconnecte-toi sur le téléphone"
+    }
+}

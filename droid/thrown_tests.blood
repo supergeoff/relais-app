@@ -1,0 +1,23 @@
+namespace droid
+
+test "A-011 an exception in what the engine does is written to the log, and the engine goes on" {
+    provide { Java.StoreFake } {
+        let wake = Wake.new()
+        for method in [
+            "PowerManager$$WakeLock.acquire", "PowerManager$$WakeLock.isHeld", "AlarmManager.setAndAllowWhileIdle", "AlarmManager.cancel",
+            "Context.registerReceiver", "NotificationManager.getCurrentInterruptionFilter", "NotificationManager.notify",
+        ] {
+            StorePhone.throws(method, "java.lang.SecurityException")
+        }
+        let _ = wake.apply([.Hold { lock: .Event, ms: 1000 }, .Release { lock: .Event }, .Alarm { on: true }, .Listen { on: true }, .Alarm { on: false }])
+        provide { Audible.Live } { assert !phone.alerts.Audible.audible() }
+        show_notices([.Post { tag: .None, id: SIGN_IN, title: "T", text: .None, action: "A", open: .Account }])
+        let written: u64 = 0
+        for line in StorePhone.log() {
+            assert !line.contains("exit")
+            if line.contains("java.lang.SecurityException") { written += 1 }
+        }
+        assert written == 7
+        wake.close()
+    }
+}

@@ -1,0 +1,640 @@
+/// The sound of the phone, `Sound` in the original: the voice of the answer, behind the queue of
+/// `call.LineSpeaker`, and the chimes of « Bip », on a task of their own. Lines are opened on the task of the
+/// speaker, which alone may wait there for the routing of a line.
+namespace droid
+
+/// What the sound sends out on its own.
+pub shareable service SoundEvents {
+    /// For the link of the badge. Does not block.
+    fn badge(message: core.ToBadge);
+}
+
+/// The chimes, one for each file of `res/raw`.
+@derive(Copy, Eq, Show)
+pub enum Chime { Open, Sent, Cancelled, Alert }
+
+/// The `id` of the `Devices` callback, and of the `Receiver` of the noisy broadcast.
+pub const DEVICES_WATCHER: i64 = 1
+pub const NOISY_RECEIVER: i64 = 3
+
+priv const USE_SPEECH: i32 = 1
+priv const USE_SONIFICATION: i32 = 4
+priv const OUTPUTS: i32 = 2
+priv const WEARABLE_WRIST_WATCH: i32 = 0x0704
+/// How long a chime may take beyond its own length, and then to leave the device.
+priv const BEEP_WAIT_MS: i64 = 1000
+priv const BEEP_DRAIN_MS: i64 = 100
+/// Zeros after a chime, so that its last samples leave the buffers.
+priv const BEEP_TAIL_MS: i64 = 30
+priv const NO_BAN: i64 = -1
+
+priv struct TrackLine {
+    handle: u64
+    track: Obj
+    /// The device asked for.
+    target: core.Device
+    focus: Obj
+    opened_at: u64
+    listener: Obj = NULL
+    dead: bool = false
+    /// What the track did not take at once.
+    held: Vec<u8> = []
+    /// Bytes of voice written.
+    written: i64 = 0
+    /// Samples of silence written before the voice, while the routing was being confirmed.
+    lead: i64 = 0
+}
+
+priv struct BadgeVoice { handle: u64, line: core.BadgeLine }
+
+priv struct Lines {
+    tracks: Vec<TrackLine> = []
+    badges: Vec<BadgeVoice> = []
+    /// The last line handed over by each output, which a change of route silences.
+    track: Option<u64> = .None
+    badge: Option<u64> = .None
+}
+
+priv struct State {
+    route: core.Route = .Silent
+    devices: Vec<core.Device> = []
+    found: Vec<core.Output> = []
+    /// Whether the badge can be spoken to.
+    badge: bool = false
+    /// A new stream for each line of the badge.
+    stream: u32 = 0
+}
+
+@derive(Copy)
+priv struct Asked { chime: Chime, number: u64, since: i64 }
+
+/// Shared by the main thread, the task of the voice and that of the chimes. Lock order: `state`, then
+/// `lines`; a line never takes `state`, as it is used from inside the speaker.
+pub struct Sound {
+    priv state: std.sync.Mutex<State>
+    priv lines: std.sync.Mutex<Lines>
+    priv chimes: std.sync.Channel<Asked>
+    /// Changes of route: a line opened meanwhile is out of date.
+    priv routes: std.sync.Atomic<u64>
+    /// A device not played on: not tried again until the route changes or the call ends.
+    priv banned: std.sync.Atomic<i64>
+    /// The number of the last chime asked for, which replaces the one still playing.
+    priv asked: std.sync.Atomic<u64>
+    priv closed: std.sync.Atomic<bool>
+    /// The last number given to a line, and to its focus request.
+    priv numbers: std.sync.Atomic<u64>
+    /// The newest focus request that lost the focus.
+    priv interrupted: std.sync.Atomic<u64>
+}
+
+pub fn Sound.new() -> Sound {
+    Sound {
+        state: std.sync.Mutex.new(State {})
+        lines: std.sync.Mutex.new(Lines {})
+        chimes: std.sync.Channel.unbounded()
+        routes: std.sync.Atomic.new(0u64)
+        banned: std.sync.Atomic.new(NO_BAN)
+        asked: std.sync.Atomic.new(0u64)
+        closed: std.sync.Atomic.new(false)
+        numbers: std.sync.Atomic.new(0u64)
+        interrupted: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Gives back one reference to a shared sound.
+pub fn drop_sound(move sound: std.sync.Shared<Sound>) {
+    std.sync.Shared.release_with(move sound) { move s =>
+        let Sound { state, lines, chimes, .. } = move s
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move lines)
+        chimes.close_drain({ move asked => let _ = move asked })
+    }
+}
+
+/// What the original runs in `runCatching`: a failure changes nothing of what follows.
+priv fn ignore(_done: Result<(), Thrown>) {}
+
+// --- The route ---
+//
+// A change of route is not applied where it is found: what reads the outputs returns its steps, and one thread,
+// that of the engine, runs them in their order. `Tell` goes to the conversation, which has stopped its voice on
+// return, and `Use` to [Sound.use].
+
+/// Reads the outputs, then listens to their changes. To be called once.
+pub fn Sound.start(s: Sound) -> Vec<core.Reroute> needs { Audio, core.Prefs } {
+    let first = Audio.random()
+    s.state.with({ mut st => st.stream = first })
+    let steps = s.refresh([], false)
+    Audio.watch(DEVICES_WATCHER, NOISY_RECEIVER)
+    steps
+}
+
+/// Stops listening, silences the voice and ends [drive_beeps].
+pub fn Sound.close(s: Sound) needs { Audio } {
+    s.closed.store(true, .SeqCst)
+    s.chimes.close()
+    Audio.unwatch()
+    let _ = s.routes.fetch_add(1, .SeqCst)
+    s.lines.with({ mut l => kill_track(mut l) })
+}
+
+/// Whether a new conversation is to be silent, by the route of the moment.
+pub fn Sound.silent(s: Sound) -> bool { s.state.with({ st => st.route == .Silent }) }
+
+/// Plays on this route from now on: what played on the former one is silenced.
+pub fn Sound.use(s: Sound, move route: core.Route) needs { Audio } {
+    s.state.with({ mut st =>
+        st.route = route.clone()
+        let _ = s.routes.fetch_add(1, .SeqCst)
+        s.banned.store(NO_BAN, .SeqCst)
+        s.lines.with({ mut l =>
+            kill_track(mut l)
+            kill_badge(mut l)
+        })
+    })
+}
+
+/// To be called when the answer or the chosen device was changed.
+pub fn Sound.changed(s: Sound) -> Vec<core.Reroute> needs { Audio, core.Prefs } { s.refresh([], false) }
+
+/// A device not played on during the call is tried again at the next one.
+pub fn Sound.call_ended(s: Sound) -> Vec<core.Reroute> needs { Audio, core.Prefs } {
+    s.state.with({ _st => s.banned.store(NO_BAN, .SeqCst) })
+    s.refresh([], false)
+}
+
+/// The badge can now be spoken to, or no longer.
+pub fn Sound.badge(s: Sound, available: bool) -> Vec<core.Reroute> needs { Audio, core.Prefs } {
+    s.state.with({ mut st => st.badge = available })
+    s.refresh([], false)
+}
+
+/// The outputs of the last reading.
+pub fn Sound.outputs(s: Sound) -> Vec<core.Output> { s.state.with({ st => st.found.clone() }) }
+
+/// `Devices.onAudioDevicesAdded`.
+pub fn Sound.devices_added(s: Sound) -> Vec<core.Reroute> needs { Audio, core.Prefs } { s.refresh([], false) }
+
+/// `Devices.onAudioDevicesRemoved`, with the ids that [Audio.sinks] read in its array.
+pub fn Sound.devices_removed(s: Sound, removed: Vec<i32>) -> Vec<core.Reroute> needs { Audio, core.Prefs } {
+    s.refresh(removed, false)
+}
+
+/// `Receiver.onReceive`, for the `Receiver` of id [NOISY_RECEIVER].
+pub fn Sound.noisy(s: Sound) -> Vec<core.Reroute> needs { Audio, core.Prefs } { s.refresh([], true) }
+
+priv fn Sound.refresh(s: Sound, removed: Vec<i32>, noisy: bool) -> Vec<core.Reroute> needs { Audio, core.Prefs } {
+    // A callback may have been waiting when the sound was closed.
+    if s.closed.load(.SeqCst) { return [] }
+    s.state.with({ mut st =>
+        st.devices = scan()
+        st.found = core.outputs(st.devices)
+        let gone = core.lost(st.route, removed, noisy)
+        // Warned but still listed: silent until Android has removed it.
+        let next: core.Route = if noisy && gone { .Silent } else {
+            let settings = core.Settings.read()
+            core.route(settings.answer, settings.device, st.found, st.badge)
+        }
+        core.reroute(st.route, next, gone)
+    })
+}
+
+priv fn scan() -> Vec<core.Device> needs { Audio } {
+    let found: Vec<core.Device> = []
+    for d in Audio.devices(OUTPUTS) {
+        let watch = core.is_bluetooth(d.kind) && Audio.device_class(d.address) == .Some(WEARABLE_WRIST_WATCH)
+        found.push(core.Device { id: d.id, kind: d.kind, address: core.shown_address(d.address), name: d.name.clone(), watch })
+    }
+    found
+}
+
+priv fn kind_of(devices: Vec<core.Device>, id: i32) -> i32 {
+    for d in devices { if d.id == id { return d.kind } }
+    // TYPE_UNKNOWN.
+    0
+}
+
+/// The device of `wanted` as Android lists it now.
+priv fn find(wanted: core.Output, kind: i32) -> Option<core.Device> needs { Audio } {
+    let list = Audio.devices(OUTPUTS)
+    for d in list { if d.id == wanted.id { return .Some(d.clone()) } }
+    let asked = core.Device { id: wanted.id, kind, address: wanted.address.clone(), name: wanted.name.clone(), watch: false }
+    for d in list { if core.same_device(d, asked) { return .Some(d.clone()) } }
+    .None
+}
+
+// --- The voice ---
+
+/// `AudioManager.OnAudioFocusChangeListener`: a phone call, or another app, takes the sound, and we do not
+/// talk over it.
+pub fn Sound.focus_changed(s: Sound, id: u64, change: i32) needs { Audio } {
+    // LOSS and LOSS_TRANSIENT: a duck does not stop the voice.
+    if change != -1 && change != -2 { return }
+    if id > s.interrupted.load(.SeqCst) { s.interrupted.store(id, .SeqCst) }
+    s.lines.with({ mut l =>
+        if l.track == .Some(id) { kill_track(mut l) }
+    })
+}
+
+/// `AudioRouting.OnRoutingChangedListener`, for the `Routed` of this id.
+pub fn Sound.routing_changed(s: Sound, id: u64) needs { Audio } {
+    s.lines.with({ mut l =>
+        for t in mut l.tracks {
+            if t.handle == id { check_route(s, mut t) }
+        }
+    })
+}
+
+priv fn kill_track(mut l: Lines) needs { Audio } {
+    let .Some(handle) = l.track else { return }
+    for t in mut l.tracks {
+        if t.handle == handle { kill(mut t) }
+    }
+}
+
+priv fn kill_badge(mut l: Lines) {
+    let .Some(handle) = l.badge else { return }
+    for b in mut l.badges {
+        if b.handle == handle { b.line.kill() }
+    }
+}
+
+/// Silences at once. The speaker closes the line afterwards.
+priv fn kill(mut t: TrackLine) needs { Audio } {
+    t.dead = true
+    ignore(try Audio.track_pause(t.track))
+}
+
+priv fn on_target(track: Obj, target: core.Device) -> Option<bool> needs { Audio } fails { Thrown } {
+    let routed = Audio.track_routed(track)?
+    if routed is .Some(there) { .Some(core.same_device(there, target)) } else { .None }
+}
+
+/// Android may route a track elsewhere than asked: it is then stopped rather than heard aloud.
+priv fn check_route(s: Sound, mut t: TrackLine) needs { Audio } {
+    if t.dead { return }
+    let there: Option<bool> = try { on_target(t.track, t.target)? } catch { Thrown {} => .None }
+    if core.routing(true, there, 0) != .Failed { return }
+    kill(mut t)
+    // At once, before the speaker opens a line again.
+    if s.routes.load(.SeqCst) == t.opened_at { s.banned.store(t.target.id.to_i64(), .SeqCst) }
+}
+
+/// Plays silence until Android has routed the track to `target`. Returns the samples of silence written, or
+/// nothing when it did not in time or `stale` says to give up.
+priv fn confirm(track: Obj, target: core.Device, rate: i32, stale: || -> bool) -> Option<i64> needs { Audio } fails { Thrown } {
+    // A short sound must be played without filling the whole buffer.
+    Audio.track_play(track, rate / 50)?
+    let silence: Vec<u8> = Vec.filled((rate / 100 * 2).to_u64(), 0)
+    let since = Audio.elapsed_ms()
+    let lead: i64 = 0
+    while !stale() {
+        let taken = Audio.track_write(track, silence.view_of())?
+        if taken < 0 { fail Thrown { class: "java.lang.IllegalStateException" } }
+        lead += (taken / 2).to_i64()
+        match core.routing(false, on_target(track, target)?, Audio.elapsed_ms() - since) {
+            .Confirmed => return .Some(lead)
+            .Failed => return .None
+            .Wait => Audio.sleep_ms(10)
+        }
+    }
+    .None
+}
+
+priv fn buffer_bytes(rate: i32) -> i32 needs { Audio } fails { Thrown } {
+    std.num.max(Audio.min_buffer(rate)?, call.OUTPUT_BUFFER.to_i32())
+}
+
+/// What the state says of a new line.
+priv enum Open {
+    Nothing
+    Badge
+    Phone { output: core.Output, kind: i32, routes: u64 }
+}
+
+priv fn wanted(s: Sound, mut st: State, handle: u64) -> Open {
+    // No audio focus for the badge: what plays on the phone goes on.
+    if st.route == .Badge {
+        if !st.badge { return .Nothing }
+        let stream = st.stream
+        st.stream = stream.wrapping_add(1)
+        // Registered before the lock is given back: a change of route then finds it.
+        s.lines.with({ mut l =>
+            l.badges.push(BadgeVoice { handle, line: core.BadgeLine.new(stream, 0) })
+            l.badge = .Some(handle)
+        })
+        return .Badge
+    }
+    // Silent, the only voice that still comes here is the replay asked on the badge.
+    let output: Option<core.Output> = if st.route is .On { output: on } { .Some(on.clone()) } else { phone_of(st.found) }
+    let .Some(found) = output else { return .Nothing }
+    if found.id.to_i64() == s.banned.load(.SeqCst) { return .Nothing }
+    .Phone { output: found.clone(), kind: kind_of(st.devices, found.id), routes: s.routes.load(.SeqCst) }
+}
+
+priv fn phone_of(outputs: Vec<core.Output>) -> Option<core.Output> {
+    for o in outputs { if o.kind == .Phone { return .Some(o.clone()) } }
+    .None
+}
+
+/// Nothing keeps the voice silent: it drains at its pace. Runs on the task of the speaker.
+priv fn Sound.open(s: Sound) -> Option<u64> needs { Audio } {
+    let handle = s.numbers.fetch_add(1, .SeqCst) + 1
+    let open = s.state.with({ mut st => wanted(s, mut st, handle) })
+    match move open {
+        .Nothing => .None
+        .Badge => .Some(handle)
+        .Phone { output, kind, routes } => try { open_track(s, handle, output, kind, routes)? } catch { Thrown {} => .None }
+    }
+}
+
+priv fn stale(s: Sound, handle: u64, routes: u64) -> bool {
+    s.interrupted.load(.SeqCst) == handle || s.routes.load(.SeqCst) != routes
+}
+
+priv fn open_track(s: Sound, handle: u64, output: core.Output, kind: i32, routes: u64) -> Option<u64> needs { Audio } fails { Thrown } {
+    // This request only: asking for a new one takes the focus from our own previous one.
+    let focus = Audio.focus_new(handle.to_i64())?
+    let handed = false
+    let made: Option<Obj> = .None
+    defer {
+        // Whatever was not handed over is given back.
+        if !handed {
+            if made is .Some(track) { drop_track(track, NULL) }
+            Audio.focus_abandon(focus)
+        }
+    }
+    let granted = Audio.focus_request(focus)?
+    if !core.may_open(Audio.mode(), granted) { return .None }
+    let .Some(target) = find(output, kind) else { return .None }
+    let track = Audio.track_new(USE_SPEECH, call.OUTPUT_RATE.to_i32(), buffer_bytes(call.OUTPUT_RATE.to_i32())?)?
+    made = .Some(track)
+    if !Audio.track_prefer(track, target.id)? { return .None }
+    let confirmed = confirm(track, target, call.OUTPUT_RATE.to_i32(), { => stale(s, handle, routes) })?
+    let .Some(lead) = confirmed else {
+        s.state.with({ _st => if !stale(s, handle, routes) { s.banned.store(output.id.to_i64(), .SeqCst) } })
+        return .None
+    }
+    let listener = Audio.track_listen(track, handle.to_i64())?
+    // Looked at under `lines`: a focus lost or a change of route after this finds the line and kills it.
+    s.lines.with({ mut l =>
+        if !stale(s, handle, routes) {
+            l.tracks.push(TrackLine { handle, track, target: target.clone(), focus, opened_at: routes, listener, lead })
+            l.track = .Some(handle)
+            handed = true
+            // A change of routing told since the listener was added found no line.
+            for t in mut l.tracks {
+                if t.handle == handle { check_route(s, mut t) }
+            }
+        }
+    })
+    if !handed {
+        drop_track(track, listener)
+        made = .None
+        return .None
+    }
+    .Some(handle)
+}
+
+priv fn drop_track(track: Obj, listener: Obj) needs { Audio } {
+    // A track that Android already broke is released all the same.
+    ignore(try {
+        if !listener.is_null() { Audio.track_unlisten(track, listener)? }
+        Audio.track_pause(track)?
+        Audio.track_flush(track)?
+    })
+    Audio.track_release(track)
+}
+
+priv fn push(mut t: TrackLine, move bytes: Vec<u8>) needs { Audio } fails { Thrown } {
+    let taken = Audio.track_write(t.track, bytes.view_of())?
+    if taken < 0 { fail Thrown { class: "java.lang.IllegalStateException" } }
+    t.held = bytes.view_of()[taken.to_u64()..].to_vec()
+}
+
+priv fn flush(mut t: TrackLine) needs { Audio } fails { Thrown } {
+    if !t.held.is_empty() {
+        let held = std.mem.take(mut t.held)
+        push(mut t, move held)?
+    }
+}
+
+priv fn track_free(mut t: TrackLine) -> i64 needs { Audio } fails { Thrown } {
+    flush(mut t)?
+    if !t.held.is_empty() { return 0 }
+    let size = std.num.min(call.OUTPUT_BUFFER, Audio.track_frames(t.track)?.to_i64() * 2)
+    // The silence still in the buffer takes room as well.
+    std.num.clamp(size - (t.written + (t.lead - Audio.track_head(t.track)?) * 2), 0, size)
+}
+
+priv fn track_position(mut t: TrackLine) -> i64 needs { Audio } fails { Thrown } {
+    flush(mut t)?
+    core.heard(Audio.track_head(t.track)?, t.lead)
+}
+
+priv enum Ask { Free, Position, Write { pcm: Vec<u8> } }
+
+priv fn ask_badge(mut line: core.BadgeLine, move ask: Ask, now: i64, mut out: Vec<core.ToBadge>) -> i64 fails { call.LineLost } {
+    match move ask {
+        .Free => line.free(now, mut out)?
+        .Position => line.position(now, mut out)?
+        .Write { pcm } => {
+            line.write(pcm.view_of(), now, mut out)
+            0
+        }
+    }
+}
+
+priv fn ask_track(s: Sound, mut t: TrackLine, move ask: Ask) -> i64 needs { Audio } fails { Thrown, call.LineLost } {
+    if t.dead && !(ask is .Write) { fail call.LineLost {} }
+    match move ask {
+        .Free => track_free(mut t)?
+        .Position => track_position(mut t)?
+        .Write { pcm } => {
+            t.written += pcm.len().to_i64()
+            push(mut t, move pcm)?
+            check_route(s, mut t)
+            0
+        }
+    }
+}
+
+/// One operation of the speaker on a line; what it sends to the badge leaves once the lock is given back.
+priv fn Sound.line(s: Sound, handle: u64, move ask: Ask) -> i64 needs { Audio, SoundEvents } fails { call.LineLost } {
+    let out: Vec<core.ToBadge> = []
+    let done: Option<i64> = s.lines.with({ mut l =>
+        for t in mut l.tracks {
+            if t.handle == handle {
+                return try { .Some(ask_track(s, mut t, move ask)?) } catch {
+                    Thrown {} => .None
+                    call.LineLost {} => .None
+                }
+            }
+        }
+        for b in mut l.badges {
+            if b.handle == handle {
+                return try { .Some(ask_badge(mut b.line, move ask, Audio.nanos(), mut out)?) } catch { call.LineLost {} => .None }
+            }
+        }
+        .None
+    })
+    for message in out { SoundEvents.badge(message) }
+    let .Some(n) = done else { fail call.LineLost {} }
+    n
+}
+
+priv fn Sound.close_line(s: Sound, handle: u64) needs { Audio, SoundEvents } {
+    let (track, badge) = s.lines.with({ mut l =>
+        let track: Option<TrackLine> = .None
+        for i in 0..l.tracks.len() {
+            if l.tracks[i].handle == handle {
+                track = (try l.tracks.remove(i)).ok()
+                break
+            }
+        }
+        let badge: Option<BadgeVoice> = .None
+        for i in 0..l.badges.len() {
+            if l.badges[i].handle == handle {
+                badge = (try l.badges.remove(i)).ok()
+                break
+            }
+        }
+        (move track, move badge)
+    })
+    if move track is .Some(t) {
+        drop_track(t.track, t.listener)
+        Audio.focus_abandon(t.focus)
+    }
+    if move badge is .Some(b) {
+        let BadgeVoice { line, .. } = move b
+        let out: Vec<core.ToBadge> = []
+        line.close(Audio.nanos(), mut out)
+        for message in out { SoundEvents.badge(message) }
+    }
+}
+
+priv fn asked(s: Sound, handle: u64, move ask: Ask) -> Option<i64> needs { Audio, SoundEvents } {
+    try { .Some(s.line(handle, move ask)?) } catch { call.LineLost {} => .None }
+}
+
+/// The outputs of the speaker of the app.
+pub layer Outputs.Live(move sound: std.sync.Shared<Sound>): call.Outputs needs { Audio, SoundEvents } {
+    defer drop_sound(move sound)
+
+    fn open() -> Option<u64> { sound.with({ s => s.open() }) }
+    fn free(line: u64) -> i64 fails { call.LineLost } {
+        let .Some(n) = sound.with({ s => asked(s, line, .Free) }) else { fail call.LineLost {} }
+        n
+    }
+    fn position(line: u64) -> i64 fails { call.LineLost } {
+        let .Some(n) = sound.with({ s => asked(s, line, .Position) }) else { fail call.LineLost {} }
+        n
+    }
+    fn write(line: u64, pcm: [u8]) fails { call.LineLost } {
+        if sound.with({ s => asked(s, line, .Write { pcm: pcm.to_vec() }) }).is_none() { fail call.LineLost {} }
+    }
+    fn close(line: u64) { sound.with({ s => s.close_line(line) }) }
+    // A missing output is only found out when one is opened.
+    fn present() -> bool { true }
+    fn nanos() -> i64 { Audio.nanos() }
+}
+
+// --- The chimes ---
+
+/// The chime of `cue`, if the beep is set on the phone. From any thread, returns at once.
+pub fn Sound.chime(s: Sound, cue: Chime) needs { Audio } {
+    let since = Audio.nanos()
+    let number = s.asked.fetch_add(1, .SeqCst) + 1
+    // Refused once closed.
+    let _ = s.chimes.try_send(Asked { chime: cue, number, since })
+}
+
+@derive(Copy)
+priv struct Loaded { chime: Chime, samples: Obj, count: i64 }
+
+priv fn load(chime: Chime, name: str) -> Loaded needs { Audio } {
+    let pcm = core.chime_samples(Audio.raw(name).view_of())
+    let count = pcm.len().to_i64()
+    pcm.append_move(Vec.filled((core.CHIME_RATE * BEEP_TAIL_MS / 1000).to_u64(), 0i16))
+    Loaded { chime, samples: Audio.samples_new(pcm.view_of()), count }
+}
+
+/// Plays the chimes one at a time, away from the queue of the voice, until [Sound.close]; runs in a task.
+pub fn drive_beeps(sound: std.sync.Shared<Sound>) needs { Audio, core.Prefs } {
+    let chimes: Vec<Loaded> = [load(.Open, "open"), load(.Sent, "sent"), load(.Cancelled, "cancelled"), load(.Alert, "alert")]
+    sound.with({ s =>
+        loop {
+            let asked = try { s.chimes.recv()? } catch { std.sync.ChannelClosed {} => break }
+            for loaded in chimes {
+                if loaded.chime == asked.chime {
+                    // A chime that cannot be played is dropped.
+                    ignore(try play(s, loaded, asked))
+                }
+            }
+        }
+    })
+    for loaded in chimes { Audio.samples_release(loaded.samples) }
+}
+
+priv fn replaced(s: Sound, number: u64) -> bool { s.closed.load(.SeqCst) || s.asked.load(.SeqCst) != number }
+
+/// Without audio focus: what plays on the phone goes on. A later chime ends this one, and so does
+/// `core.chime_stops`.
+priv fn play(s: Sound, chime: Loaded, asked: Asked) needs { Audio, core.Prefs } fails { Thrown } {
+    if replaced(s, asked.number) { return }
+    let found: Option<(core.Output, i32)> = s.state.with({ st =>
+        let settings = core.Settings.read()
+        match core.beep_output(settings.beep, settings.device, st.found, Audio.mode()) {
+            .Some(output) => .Some((output.clone(), kind_of(st.devices, output.id)))
+            .None => .None
+        }
+    })
+    let .Some((output, kind)) = found else { return }
+    let .Some(target) = find(output, kind) else { return }
+    let rate = core.CHIME_RATE.to_i32()
+    let track = Audio.track_new(USE_SONIFICATION, rate, buffer_bytes(rate)?)?
+    defer Audio.track_release(track)
+    if !Audio.track_prefer(track, target.id)? { return }
+    let number = asked.number
+    // Nothing is heard unless Android routes the track to the device asked for.
+    let .Some(lead) = confirm(track, target, rate, { => replaced(s, number) })? else { return }
+    let end = lead + chime.count
+    let total = chime.count + core.CHIME_RATE * BEEP_TAIL_MS / 1000
+    let written: i64 = 0
+    let first: Option<i64> = .None
+    let stopped = core.chime_stops(on_target(track, target)?, Audio.mode())
+    let limit = Audio.elapsed_ms() + total * 1000 / core.CHIME_RATE + BEEP_WAIT_MS
+    while !stopped && !replaced(s, number) && Audio.track_head(track)? < end && Audio.elapsed_ms() < limit {
+        // Never blocking: a later chime must be able to end this one.
+        let count = Audio.track_write_samples(track, chime.samples, written.to_i32(), (total - written).to_i32())?
+        if count < 0 { fail Thrown { class: "java.lang.IllegalStateException" } }
+        written += count.to_i64()
+        if first.is_none() && Audio.track_head(track)? > lead {
+            first = .Some(match Audio.track_timestamp(track)? {
+                .Some(stamp) => core.presented_at(lead, stamp.frame, stamp.nanos, core.CHIME_RATE)
+                .None => Audio.nanos()
+            })
+        }
+        Audio.sleep_ms(5)
+        stopped = core.chime_stops(on_target(track, target)?, Audio.mode())
+    }
+    if first is .Some(at) { Audio.log("chime ${cue_name(asked.chime)}: first sample after ${(at - asked.since) / 1000000} ms") }
+    // What the mixer took is still on its way out.
+    if stopped {
+        // Nothing of it is heard anywhere else.
+        Audio.track_pause(track)?
+        Audio.track_flush(track)?
+    } else if !replaced(s, number) {
+        Audio.sleep_ms(BEEP_DRAIN_MS)
+    }
+}
+
+/// As the original writes them.
+priv fn cue_name(cue: Chime) -> str {
+    match cue {
+        .Open => "OPEN"
+        .Sent => "SENT"
+        .Cancelled => "CANCELLED"
+        .Alert => "ALERT"
+    }
+}

@@ -1,0 +1,103 @@
+namespace bench
+
+priv fn node(class: str, text: str, desc: str, more: str, children: str) -> str {
+    "<node index=\"0\" text=\"$text\" class=\"android.widget.$class\" package=\"$APP\" content-desc=\"$desc\" $more bounds=\"[0,100][200,300]\">$children</node>"
+}
+
+priv fn plain(text: str) -> str { node("TextView", text, "", "clickable=\"false\"", "") }
+
+priv fn dumped(parts: Vec<str>) -> str {
+    let nodes = std.text.join(parts, "")
+    "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">$nodes<node text=\"12:00\" package=\"com.android.systemui\" bounds=\"[0,0][10,10]\" /></hierarchy>"
+}
+
+test "the tree of Compose and the tree of `ui` give the same entries" {
+    let on = "checkable=\"true\" checked=\"true\" clickable=\"true\""
+    let off = "checkable=\"true\" checked=\"false\" clickable=\"true\""
+    // Compose: a row of texts, a group that names its radio buttons, a field with its own name.
+    let row = "${plain("Modèle")}${plain("m &amp; n")}"
+    let group = "${node("RadioButton", "", "", on, plain("Aucun"))}${node("RadioButton", "", "", off, plain("Badge"))}"
+    let compose = dumped([
+        plain("Conversation"),
+        node("View", "", "", "clickable=\"true\"", row),
+        node("View", "", "Bip", "clickable=\"false\"", group),
+        node("EditText", "https://10.0.2.2:8443", "", "clickable=\"true\"", plain("Adresse d'Open WebUI")),
+    ])
+    // `ui`: labels on the touchable view itself.
+    let name = node("View", "", "Adresse d'Open WebUI", "clickable=\"false\"", "")
+    let drawn = dumped([
+        plain("Conversation"),
+        node("Button", "", "Modèle m &amp; n", "clickable=\"true\"", "${plain("Modèle")}${plain("m &amp; n")}"),
+        node("RadioButton", "", "Bip, Aucun", on, ""),
+        node("RadioButton", "", "Bip, Badge", off, ""),
+        node("EditText", "https://10.0.2.2:8443", "", "clickable=\"true\"", name),
+    ])
+    let expected = ["Conversation", "[ ] Modèle / m & n", "(x) Bip, Aucun", "( ) Bip, Badge", "champ: https://10.0.2.2:8443"]
+    assert lines_of(screen_of(compose, APP)) == expected
+    assert lines_of(screen_of(drawn, APP)) == expected
+    let screen = screen_of(compose, APP)
+    assert find_element(screen, "Modèle") == .Some(1)
+    assert screen[1].x == 100 && screen[1].y == 200
+}
+
+test "a text drawn twice is seen, and a switch is not its title" {
+    let twice = dumped([node("Button", "", "", "clickable=\"true\"", "${plain("Corriger")}${plain("Corriger")}")])
+    assert lines_of(screen_of(twice, APP)) == ["[ ] Corriger / Corriger"]
+    let page = dumped([plain("Garder la liaison"), node("Switch", "", "Garder la liaison", "checkable=\"true\" checked=\"true\" clickable=\"true\"", "")])
+    let screen = screen_of(page, APP)
+    assert find_element(screen, "Garder la liaison") == .Some(0)
+    assert find_switch(screen, "Garder la liaison") == .Some((1, true))
+}
+
+test "an empty field is the same in both trees" {
+    let compose = dumped([node("EditText", "https://chat.exemple.fr", "", "clickable=\"true\"", plain("Adresse d'Open WebUI"))])
+    let drawn = dumped([node("EditText", "Adresse d'Open WebUI", "", "clickable=\"true\"", "")])
+    assert lines_of(screen_of(compose, APP)) == ["champ vide"]
+    assert lines_of(screen_of(drawn, APP)) == ["champ vide"]
+}
+
+test "a sheet hides the page behind it, and what varies is masked" {
+    let tree = dumped([
+        plain("Conversation"),
+        plain("Appareil de sortie"),
+        node("Button", "Téléphone", "", "clickable=\"true\" enabled=\"false\"", ""),
+        plain("Réponse, en 1,4 s"),
+        plain("Le 12/03 à 08:41"),
+    ])
+    assert lines_of(screen_of(tree, APP)) == ["Appareil de sortie", "[ ] Téléphone (inactif)", "Réponse, en <durée> s", "Le <date> à <heure>"]
+}
+
+test "the alerts of `dumpsys notification` with their texts and actions" {
+    let dump = """
+        Current Notification Manager state:
+          Notification List:
+            NotificationRecord(0x0a1b: pkg=top.supergeoff.relais user=UserHandle{0} id=2 tag=chat-1 importance=4 key=0|top.supergeoff.relais|2|chat-1|10190: Notification(channel=alerts shortcut=null contentView=null))
+              extras={
+                  android.title=String (Courses)
+                  android.text=SpannableString (Autorisation demandée : run)
+              }
+              actions=1 {
+                [0] "Ouvrir la conversation" -> PendingIntent{1f: PendingIntentRecord{2e top.supergeoff.relais startActivity}}
+              }
+            NotificationRecord(0x0c2d: pkg=top.supergeoff.relais user=UserHandle{0} id=1 tag=null importance=2 key=k: Notification(channel=link shortcut=null))
+              extras={
+                  android.title=String (Badge relié)
+              }
+            NotificationRecord(0x0e3f: pkg=com.android.shell user=UserHandle{0} id=9 tag=t: Notification(channel=alerts))
+              extras={
+                  android.title=String (Autre)
+              }
+        """
+    assert alerts_of(dump, APP) == ["alerte 2 chat-1: Courses | Autorisation demandée : run | Ouvrir la conversation"]
+}
+
+test "the preferences are read, their times masked, and written back" {
+    let xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"server\">https://a?b&amp;c</string>\n    <boolean name=\"linkOn\" value=\"true\" />\n    <long name=\"alertsSeen\" value=\"1798027200\" />\n</map>\n"
+    assert pref_lines(prefs_of(xml)) == ["boolean linkOn = true", "long alertsSeen = <temps>", "string server = https://a?b&c"]
+    assert prefs_xml(prefs_of(xml)) == xml
+}
+
+test "a comparison stops at the first gap and gives both texts" {
+    assert first_gap(["== a ==", "x"], ["== a ==", "x"]) == .None
+    assert first_gap(["== a ==", "x", "y"], ["== a ==", "x"]) == .Some("écart, écran « a », ligne 3\n  2.3 : y\n  nouveau : (rien)")
+}

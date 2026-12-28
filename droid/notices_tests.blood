@@ -1,0 +1,112 @@
+namespace droid
+
+priv const CHAT: str = "https://webui.example.test/c/chat-1"
+
+priv fn alerted(told: Option<phone.alerts.Told>) -> Vec<NoticeOrder> {
+    let out: Vec<NoticeOrder> = []
+    let notices = Notices.new(mut out)
+    out.clear()
+    notices.alert(CHAT, told, mut out)
+    out
+}
+
+priv fn post(id: i32, title: str, text: Option<str>) -> NoticeOrder {
+    .Post { tag: .Some("chat-1"), id, title: title.clone(), text: text.clone(), action: "Ouvrir la conversation", open: .Url { url: CHAT.clone() } }
+}
+
+test "A-119 A-120 A-123 an alert without content waits for an approval and opens the chat" {
+    assert alerted(.None) == [post(2, "À valider dans Open WebUI", .None)]
+}
+
+test "A-119 A-121 A-122 A-123 each kind of alert has its id and its words" {
+    assert alerted(.Some(phone.alerts.Told { kind: .Permission, title: "T", text: "x" })) == [post(2, "T", .Some("Autorisation demandée : x"))]
+    assert alerted(.Some(phone.alerts.Told { kind: .Question, title: "T", text: "y" })) == [post(2, "T", .Some("Question : y"))]
+    assert alerted(.Some(phone.alerts.Told { kind: .Message, title: "T", text: "z" })) == [post(4, "T", .Some("z"))]
+    assert alerted(.Some(phone.alerts.Told { kind: .Message, title: "T", text: "" })) == [post(4, "T", .Some("Réponse terminée"))]
+}
+
+test "A-118 A-124 A-125 the channel is made first, an alert leaves, all are cleared" {
+    let out: Vec<NoticeOrder> = []
+    let notices = Notices.new(mut out)
+    assert out == [.Channel]
+    out.clear()
+    notices.gone(CHAT, mut out)
+    notices.clear(false, mut out)
+    notices.clear(true, mut out)
+    assert out == [.Cancel { tag: .Some("chat-1"), id: 2 }, .Cancel { tag: .Some("chat-1"), id: 4 }, .Clear { ids: [2, 4] }, .Clear { ids: [2] }]
+}
+
+test "A-126 A-127 the sign-in notice is posted when the account expires, and leaves with that state" {
+    let out: Vec<NoticeOrder> = []
+    let notices = Notices.new(mut out)
+    let signed: core.Account = .In { name: "C", server: "s" }
+    out.clear()
+    // Expired at the start: a restart does not say it again.
+    notices.account(.Expired, mut out)
+    assert out.is_empty()
+    notices.account(signed, mut out)
+    assert out == [.Cancel { tag: .None, id: 3 }]
+    out.clear()
+    notices.account(.Waiting { url: "u" }, mut out)
+    assert out.is_empty()
+    notices.account(.Expired, mut out)
+    assert out == [.Post { tag: .None, id: 3, title: "Reconnecte-toi à Open WebUI", text: .None, action: "Ouvrir RELAIS", open: .Account }]
+    out.clear()
+    notices.account(.Waiting { url: "u" }, mut out)
+    notices.account(.Expired, mut out)
+    assert out.is_empty()
+    notices.account(.None, mut out)
+    assert out == [.Cancel { tag: .None, id: 3 }]
+}
+
+test "A-118 A-119 A-123 A-128 a post on Android: channel, icon, big text, actions and flags" {
+    provide { Java.StoreFake } {
+        StorePhone.reply("Resources.getIdentifier", .Int { v: 77 })
+        show_notices([.Channel])
+        show_notices([post(2, "T", .Some("words"))])
+        let log = StorePhone.log()
+        assert log.contains("new NotificationChannel alerts,Alertes,3")
+        assert log.contains("new Intent android.intent.action.VIEW,#104")
+        assert log.contains("Uri.parse $CHAT")
+        assert log.contains("Resources.getIdentifier ic_notification,drawable,")
+        assert log.contains("Notification$$Builder.setSmallIcon 77")
+        assert log.contains("Notification$$Builder.setContentTitle T")
+        assert log.contains("Notification$$Builder.setContentText words")
+        assert log.contains("Notification$$BigTextStyle.bigText words")
+        assert log.contains("Notification$$Builder.setAutoCancel true")
+        assert log.contains("Notification$$Builder.setOnlyAlertOnce true")
+        let actions: u64 = 0
+        for line in log {
+            if line.starts_with("new Notification$$Action$$Builder #0,Ouvrir la conversation,") { actions += 1 }
+            if line.starts_with("PendingIntent.getActivity") { assert line.ends_with(",67108864") }
+        }
+        assert actions == 1
+        assert log[log.len() - 1].starts_with("NotificationManager.notify chat-1,2,#")
+    }
+}
+
+test "A-123 A-126 A-128 without text there is no style, and the sign-in opens the account page" {
+    provide { Java.StoreFake } {
+        show_notices([.Post { tag: .None, id: 3, title: "T", text: .None, action: "Ouvrir RELAIS", open: .Account }])
+        let log = StorePhone.log()
+        assert log.contains("Intent.setAction top.supergeoff.relais.ACCOUNT")
+        assert log.contains("Notification$$Builder.setContentText null")
+        assert log.contains("Notification$$Builder.setStyle #0")
+        assert log[log.len() - 1].starts_with("NotificationManager.notify null,3,#")
+    }
+}
+
+test "A-124 A-125 clearing cancels the shown notifications of these ids, whoever posted them" {
+    provide { Java.StoreFake } {
+        let shown = StorePhone.list_of([Obj.from_raw(7)])
+        StorePhone.reply("NotificationManager.getActiveNotifications", .Obj { o: shown })
+        StorePhone.reply("StatusBarNotification.getId", .Int { v: 4 })
+        StorePhone.reply("StatusBarNotification.getTag", .Obj { o: StorePhone.text_of("old") })
+        show_notices([.Clear { ids: [2] }])
+        assert StorePhone.log()[StorePhone.log().len() - 1] == "StatusBarNotification.getId "
+        show_notices([.Clear { ids: [2, 4] }, .Cancel { tag: .Some("c"), id: 2 }])
+        let log = StorePhone.log()
+        assert log.contains("NotificationManager.cancel old,4")
+        assert log[log.len() - 1] == "NotificationManager.cancel c,2"
+    }
+}

@@ -1,0 +1,295 @@
+/// The false Open WebUI of the emulator bench: HTTPS and WebSocket over TLS 1.3, one task per connection. The
+/// chats and the voice are the fakes of the scenarios; the driver runs in the same process.
+namespace bench
+
+/// Why a step of the bench cannot go on.
+pub struct Broken { pub what: str }
+
+/// The version the app was tried with: it shows no warning.
+pub const SITE_VERSION: str = "0.14.3"
+pub const SITE_ACCOUNT: str = "Ann"
+pub const SITE_MODEL: str = "modele-banc"
+/// What the voice understands of the microphone, asks the chat model, and hears back.
+pub const HEARD: str = "Quel temps fera-t-il demain"
+pub const ANSWER: str = "Il fera beau demain."
+
+priv const SESSION_ID: str = "0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90"
+priv const CODE: str = "banc"
+priv const IDLE_MS: u64 = 600000
+priv const WRITE_MS: u64 = 10000
+priv const NAP_MS: u64 = 5
+
+/// A sign-in the app asked for and the browser has not approved yet.
+pub struct SignInAsked {
+    pub redirect: str
+    pub state: str
+    priv challenge: str
+}
+
+pub struct Site {
+    pub fake: FakeWebUi = FakeWebUi {}
+    /// `METHOD path` of each sign-in and of each request with the token of the session, and each connection cut.
+    pub log: Vec<str> = []
+    pub asked: Option<SignInAsked> = .None
+    /// The app closed its session.
+    pub revoked: bool = false
+    /// Connections of the live signals that joined the account.
+    pub joined: u64 = 0
+    /// Frames of the live signals, in order.
+    pub events: Vec<str> = []
+    /// What the voice server is to hear.
+    pub utterance: Option<str> = .None
+    priv renewals: u64 = 0
+}
+
+/// The site before anyone signed in, for the tests of `robo`, which serve it over plain HTTP.
+pub fn Site.new() -> Site { Site {} }
+
+priv fn token_of(s: Site) -> str { "jeton-${s.renewals}" }
+
+priv fn credentials(s: Site, now_s: i64) -> str {
+    "{\"session_id\":\"$SESSION_ID\",\"token\":\"${token_of(s)}\",\"token_type\":\"Bearer\",\"expires_at\":${now_s + 3600},\"refresh_token\":\"renouveau-${s.renewals}\",\"refresh_expires_at\":${now_s + 2592000}}"
+}
+
+priv fn page(text: str) -> str { "<!doctype html><meta charset=\"utf-8\"><p>$text</p>" }
+
+priv fn status(code: u64, body: str) -> Option<Response> { .Some(Response { status: code, body: body.clone() }) }
+
+/// The reply to one request. Nothing closes the connection.
+pub fn Site.handle(mut s: Site, head: Head, body: str, now_s: i64) -> Option<Response> {
+    let method: str = head.method.clone()
+    let target: str = head.target.clone()
+    let bearer: str = head.bearer.clone()
+    let path: str = target.split("?")[0].clone()
+    if method == "GET" && path.starts_with("/auth/sessions/") { return status(200, page("Banc RELAIS")) }
+    if path == "/api/version" { return status(200, "{\"version\":\"$SITE_VERSION\"}") }
+    if path == "/api/v1/auths/sessions/requests" {
+        let sent = parse(body)
+        s.asked = .Some(SignInAsked {
+            redirect: content(get(sent, "redirect_uri")),
+            state: content(get(sent, "state")),
+            challenge: content(get(sent, "code_challenge")),
+        })
+        s.log.push("$method $path")
+        return status(200, "{\"session_id\":\"$SESSION_ID\"}")
+    }
+    if path == "/api/v1/auths/sessions/exchange" { return exchange(mut s, parse(body), now_s) }
+    if path == "/api/v1/auths/sessions/refresh" {
+        if content(get(parse(body), "refresh_token")) != "renouveau-${s.renewals}" || s.revoked { return status(401, "{}") }
+        s.renewals += 1
+        s.log.push("$method $path")
+        return status(200, credentials(s, now_s))
+    }
+    if bearer != token_of(s) || s.revoked { return status(401, "{}") }
+    s.log.push("$method $path")
+    if method == "DELETE" && path == "/api/v1/auths/sessions/$SESSION_ID" {
+        s.revoked = true
+        return status(200, "{}")
+    }
+    if path == "/api/models" { return status(200, "{\"data\":[{\"id\":\"m\"},{\"id\":\"$SITE_MODEL\"}]}") }
+    if path == "/api/v1/auths/" { return status(200, "{\"name\":\"$SITE_ACCOUNT\",\"role\":\"user\"}") }
+    let reply = s.fake.dispatch(method, target, body)?
+    // The chat model answers at once.
+    if path == "/api/chat/completions" && reply.status == 200 { s.fake.finish(content(get(parse(body), "id")), ANSWER) }
+    .Some(move reply)
+}
+
+priv fn exchange(mut s: Site, sent: std.json.Value, now_s: i64) -> Option<Response> {
+    let .Some(asked) = s.asked else { return status(401, "{}") }
+    let digest = std.crypto.sha256(std.bytes.of_str(content(get(sent, "code_verifier"))).view_of())
+    let proved = std.enc.base64_str(digest[..], .UrlNoPad) == asked.challenge
+    if !proved || content(get(sent, "code")) != CODE || content(get(sent, "redirect_uri")) != asked.redirect {
+        return status(401, "{}")
+    }
+    s.asked = .None
+    s.revoked = false
+    s.log.push("POST /api/v1/auths/sessions/exchange")
+    status(200, credentials(s, now_s))
+}
+
+/// What the browser calls back once the request is approved.
+pub fn SignInAsked.callback(a: SignInAsked) -> str { "/callback?state=${a.state}&code=$CODE" }
+
+priv fn chat_event(chat_id: str, message_id: str, active: str) -> str {
+    "42[\"events\",{\"chat_id\":${q(chat_id)},\"message_id\":${q(message_id)},\"data\":{\"type\":\"chat:active\",\"data\":$active}}]"
+}
+
+/// A chat now waits for the permission to run a tool.
+pub fn Site.ask_permission(mut s: Site, chat_id: str, title: str, now_s: i64) {
+    let calls = parse(r#"[{"type":"function_call","call_id":"q","name":"run","status":"requires_approval","arguments":"{}"}]"#)
+    s.fake.block(chat_id, calls, "m-$chat_id", title, now_s)
+    s.events.push(chat_event(chat_id, "m-$chat_id", r#"{"pending_approval":true}"#))
+}
+
+/// The answer of a chat that nobody is reading is over.
+pub fn Site.finish_answer(mut s: Site, chat_id: str, title: str, text: str, now_s: i64) {
+    s.fake.answered(chat_id, Answered {
+        text: text.clone(),
+        updated_at: now_s,
+        asked_at: now_s - 5,
+        last_read_at: 0,
+        message_id: "m-$chat_id",
+        done: true,
+        error: false,
+        title: title.clone(),
+        spoken: false,
+        delegated: false,
+    })
+    s.events.push(chat_event(chat_id, "m-$chat_id", r#"{"active":false}"#))
+}
+
+/// The same chat, once it was read on another screen.
+pub fn Site.read_elsewhere(mut s: Site, chat_id: str, title: str, text: str, now_s: i64) {
+    s.fake.answered(chat_id, Answered {
+        text: text.clone(),
+        updated_at: now_s,
+        asked_at: now_s - 5,
+        last_read_at: now_s + 60,
+        message_id: "m-$chat_id",
+        done: true,
+        error: false,
+        title: title.clone(),
+        spoken: false,
+        delegated: false,
+    })
+    s.events.push("42[\"events\",{\"chat_id\":${q(chat_id)},\"data\":{\"type\":\"chat:list\",\"data\":{\"last_read_at\":${now_s + 60}}}}]")
+}
+
+pub fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
+
+pub fn now_s() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000) }
+
+/// Connections served at once: those kept by the app's client, its two WebSockets and the browser's.
+priv const SERVERS: u64 = 32
+
+/// Serves until its task is cancelled, which also ends the connections. `tls_server` must accept `certs`.
+pub fn serve_site(listener: std.os.Fd, certs: SiteCerts, site: std.sync.Mutex<Site>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..SERVERS { servers.push_linear(fork { accept(listener, certs, site) }) }
+        Vec.drain_with(move servers) { move t => t.join_ok() }
+    }
+}
+
+/// A TLS server cannot be shared between tasks, so each has its own.
+priv fn accept(listener: std.os.Fd, certs: SiteCerts, site: std.sync.Mutex<Site>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    // The caller has already made a server of these certificates.
+    let .Ok(server) = try tls_server(certs) else { return }
+    defer server.close()
+    while !std.tasks.scope_cancelled() {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => connection(move fd, server, site)
+            .Err(_) => if !nap(NAP_MS) { return }
+        }
+    }
+}
+
+/// A connection that the client drops, or that the end of the run cuts, is only noted.
+priv fn connection(move fd: std.os.Fd, server: tls.TlsServer, site: std.sync.Mutex<Site>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let seed: [u8; 32] = [0; 32]
+    match try std.sys.Random.bytes(32) {
+        .Ok(drawn) => for i in 0..32 { seed[i] = drawn[i] }
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    try {
+        let hello = tls.io.Handshake.server_manual(server, move fd, seed)
+        let sock = http.Socket.handshake(move hello, after_ms(WRITE_MS))?
+        defer sock.close_before(after_ms(1000))
+        requests(mut sock, site)?
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | std.io.TooLong { .. } | std.Malformed { .. } =>
+            site.with { mut s => s.log.push("connexion coupée") }
+    }
+}
+
+pub struct Head {
+    pub method: str
+    pub target: str
+    pub bearer: str = ""
+    priv key: str = ""
+    priv length: u64 = 0
+}
+
+/// The head of a request read by another server than this one.
+pub fn Head.of(method: str, target: str, bearer: str) -> Head { Head { method: method.clone(), target: target.clone(), bearer: bearer.clone() } }
+
+/// Waits without keeping a worker of the pool: a blocked read would keep one from the other connections.
+/// False once the task is cancelled.
+pub fn nap(ms: u64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.millis(ms.to_i64()))) is .Ok(_) }
+
+/// The next line, or nothing once the connection is closed or has said nothing for long.
+priv fn next_line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let deadline = after_ms(IDLE_MS)
+    loop {
+        try {
+            return sock.read_line_str(16384u64, after_ms(1))?
+        } catch {
+            std.sys.IoError { path, kind } =>
+                if !(kind is .TimedOut) || std.sys.Clock.now() >= deadline { fail std.sys.IoError { path, kind } }
+            _ => ?
+        }
+        if !nap(NAP_MS) { return .None }
+    }
+}
+
+priv fn head(mut sock: http.Socket) -> Option<Head> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let .Some(first) = next_line(mut sock)? else { return .None }
+    let words = first.split(" ")
+    if words.len() != 3 { return .None }
+    let found = Head { method: words[0].clone(), target: words[1].clone() }
+    loop {
+        let .Some(line) = next_line(mut sock)? else { return .None }
+        if line.is_empty() { break }
+        let colon = try { line.find(":")? } catch { std.NotFound {} => continue }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value: str = line[colon + 1..].trim()
+        if name == "authorization" && value.starts_with("Bearer ") { found.bearer = value[7..].clone() }
+        if name == "sec-websocket-key" { found.key = value.clone() }
+        if name == "content-length" { found.length = try { std.num.parse_u64(value)? } catch { std.Malformed {} | std.Overflow {} => return .None } }
+    }
+    .Some(move found)
+}
+
+/// The requests of one connection, until it is closed or becomes a WebSocket.
+priv fn requests(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    loop {
+        let .Some(h) = head(mut sock)? else { return }
+        if h.target.starts_with("/ws/socket.io/") {
+            upgrade(mut sock, h.key)?
+            serve_live(mut sock, site)?
+            return
+        }
+        if h.target.starts_with("/api/v1/audio/realtime") {
+            upgrade(mut sock, h.key)?
+            serve_voice(mut sock, site)?
+            return
+        }
+        let body = std.bytes.Bytes.new()
+        while body.len() < h.length {
+            if sock.read(mut body, h.length - body.len(), after_ms(IDLE_MS))? == 0 { return }
+        }
+        let text = std.text.from_utf8_lossy(body.view_of())
+        let now = now_s()
+        let found = site.with { mut s => s.handle(h, text, now) }
+        let .Some(reply) = found else { return }
+        let kind = if reply.body.starts_with("<") { "text/html; charset=utf-8" } else { "application/json" }
+        let out = "HTTP/1.1 ${reply.status} OK\r\nContent-Type: $kind\r\nContent-Length: ${reply.body.len()}\r\n\r\n${reply.body}"
+        sock.write_all(std.bytes.of_str(out).view_of(), after_ms(WRITE_MS))?
+    }
+}
+
+priv fn upgrade(mut sock: http.Socket, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error } {
+    let out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
+    sock.write_all(std.bytes.of_str(out).view_of(), after_ms(WRITE_MS))?
+}

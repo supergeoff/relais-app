@@ -1,0 +1,384 @@
+/// What the emulator shows, reduced to what the old app and the new one must have in common. The two draw with
+/// different views (Compose, `ui`), so the tree is flattened to a list of entries, read in order:
+/// - a text that cannot be touched is itself; a touchable element is one entry with all the texts under it, since
+///   `ui` labels a whole line where Compose gives a row of texts;
+/// - a choice of a group is named "Group, Option": Compose puts the group's name on the container, `ui` on each choice;
+/// - `ui` also gives a touchable line the name made of all its texts, which is dropped when it only repeats them;
+/// - a text field is its text, without the name each gives it in its own way. An empty one shows its example
+///   to Compose and its name to `ui`: the example drawn is proved in `screens`;
+/// - with a sheet open, only what starts at its title: the page behind stays in the tree of `ui`;
+/// - times, dates and measured delays are masked. Positions are only used to touch.
+namespace bench
+
+/// One element of an XML document.
+pub struct Tag {
+    pub name: str
+    pub attrs: Map<str, str> = Map.new()
+    /// The text directly inside.
+    pub text: str = ""
+    pub children: Vec<Tag> = []
+}
+
+priv fn unescaped(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let out = ""
+    let parts = raw.split("&")
+    out.push(parts[0])
+    for i in 1..parts.len() {
+        let part = parts[i].clone()
+        let end = try { part.find(";")? } catch { std.NotFound {} => part.len() }
+        if end == part.len() {
+            out.push("&")
+            out.push(part)
+            continue
+        }
+        let name: str = part[0..end].clone()
+        if name == "amp" { out.push("&") }
+        else if name == "lt" { out.push("<") }
+        else if name == "gt" { out.push(">") }
+        else if name == "quot" { out.push("\"") }
+        else if name == "apos" { out.push("'") }
+        else if name.starts_with("#") {
+            let code: Option<u64> = try std.num.parse_u64(name[1..].clone())
+            if code is .Some(c) { std.text.push_scalar(mut out, c.to_u32()) }
+        }
+        out.push(part[end + 1..])
+    }
+    out
+}
+
+/// The position of `what` from `at`, or the end.
+priv fn next_of(text: str, what: str, at: u64) -> u64 {
+    try { text.find_from(what, at)? } catch { std.NotFound {} => text.len() }
+}
+
+priv fn close_tag(mut open: Vec<Tag>) {
+    if open.len() < 2 { return }
+    let .Some(done) = (try open.pop()).ok() else { return }
+    let .Some(parent) = (try open.pop()).ok() else { return }
+    parent.children.push(move done)
+    open.push(move parent)
+}
+
+/// A reading of the XML that Android writes: elements, attributes and texts. The result is a nameless root.
+pub fn parse_xml(text: str) -> Tag {
+    let open: Vec<Tag> = [Tag { name: "" }]
+    let at: u64 = 0
+    while at < text.len() {
+        let start = next_of(text, "<", at)
+        if start > at {
+            let between = unescaped(text[at..start].clone())
+            if !between.trim().is_empty() {
+                let .Some(tag) = (try open.pop()).ok() else { break }
+                tag.text.push(between)
+                open.push(move tag)
+            }
+        }
+        if start >= text.len() { break }
+        // The end of the element, which may not be a `>` inside a value.
+        let end = start + 1
+        let quoted = false
+        while end < text.len() && (quoted || text.byte(end) != '>') {
+            if text.byte(end) == '"' { quoted = !quoted }
+            end += 1
+        }
+        let inside: str = text[start + 1..end].clone()
+        at = end + 1
+        if inside.starts_with("?") || inside.starts_with("!") { continue }
+        if inside.starts_with("/") {
+            close_tag(mut open)
+            continue
+        }
+        let alone = inside.ends_with("/")
+        if alone { inside = inside[0..inside.len() - 1].clone() }
+        open.push(element_of(inside))
+        if alone { close_tag(mut open) }
+    }
+    while open.len() > 1 { close_tag(mut open) }
+    let .Some(root) = (try open.pop()).ok() else { return Tag { name: "" } }
+    root
+}
+
+priv fn element_of(inside: str) -> Tag {
+    let name_end: u64 = 0
+    while name_end < inside.len() && inside.byte(name_end) != ' ' && inside.byte(name_end) != '\n' { name_end += 1 }
+    let tag = Tag { name: inside[0..name_end].clone() }
+    let at = name_end
+    while at < inside.len() {
+        let equals = next_of(inside, "=\"", at)
+        if equals >= inside.len() { break }
+        let close = next_of(inside, "\"", equals + 2)
+        tag.attrs.insert(inside[at..equals].trim(), unescaped(inside[equals + 2..close].clone()))
+        at = close + 1
+    }
+    tag
+}
+
+priv fn attr(t: Tag, name: str) -> str { t.attrs.lookup(name.clone()) ?? "" }
+
+/// A line of a screen, and where to touch it.
+pub struct Element {
+    /// Its texts, masked.
+    pub label: str
+    /// The label with what is seen of its state.
+    pub line: str
+    pub field: bool = false
+    pub x: u64 = 0
+    pub y: u64 = 0
+}
+
+/// The centre of "[x1,y1][x2,y2]".
+priv fn centre(bounds: str) -> (u64, u64) {
+    let numbers: Vec<u64> = []
+    for part in bounds.replace("][", ",").replace("[", "").replace("]", "").split(",") {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        numbers.push(n ?? 0)
+    }
+    if numbers.len() != 4 { return (0, 0) }
+    ((numbers[0] + numbers[2]) / 2, (numbers[1] + numbers[3]) / 2)
+}
+
+priv fn digits_and(word: str, separator: str) -> bool {
+    let parts = word.split(separator)
+    if parts.len() < 2 { return false }
+    for part in parts {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        if n.is_none() { return false }
+    }
+    true
+}
+
+/// Hours, dates and delays in seconds vary from run to run.
+pub fn mask(text: str) -> str {
+    let words = text.replace("\n", " / ").split(" ")
+    let out: Vec<str> = []
+    for i in 0..words.len() {
+        let word = words[i].clone()
+        let seconds = i + 1 < words.len() && words[i + 1].starts_with("s") && digits_and(word, ",")
+        if digits_and(word, ":") { out.push("<heure>") }
+        else if digits_and(word, "/") { out.push("<date>") }
+        else if seconds { out.push("<durée>") }
+        else { out.push(word) }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn is_field(t: Tag) -> bool { attr(t, "class").ends_with("EditText") }
+
+priv fn touchable(t: Tag) -> bool { attr(t, "clickable") == "true" || attr(t, "checkable") == "true" }
+
+priv fn own_text(t: Tag) -> str {
+    let text = attr(t, "text")
+    if text.is_empty() { attr(t, "content-desc") } else { text }
+}
+
+/// The texts of an element and of those under it, up to the next one that can be touched by itself.
+priv fn texts_of(t: Tag, mut into: Vec<str>) {
+    let text = own_text(t)
+    if !text.trim().is_empty() { into.push(mask(text)) }
+    for child in t.children {
+        if !touchable(child) && !is_field(child) { texts_of(child, mut into) }
+    }
+}
+
+/// Without the name of the element itself, the first text, when it only says again the texts under it. A text drawn
+/// twice stays twice.
+priv fn without_name(t: Tag, move texts: Vec<str>) -> Vec<str> {
+    if texts.len() < 2 || !attr(t, "text").is_empty() || attr(t, "content-desc").is_empty() { return texts }
+    let rest = texts[1..].to_vec()
+    if std.text.join(rest, " ") == texts[0] { rest } else { texts }
+}
+
+/// What an empty field shows: the example of Compose, the name of `ui`.
+priv const EMPTY_FIELD: [str; 3] = ["", "https://chat.exemple.fr", "Adresse d'Open WebUI"]
+
+priv fn has_choices(t: Tag) -> bool {
+    for child in t.children {
+        if attr(child, "checkable") == "true" || has_choices(child) { return true }
+    }
+    false
+}
+
+priv fn walk(t: Tag, package: str, group: str, mut out: Vec<Element>) {
+    let ours = attr(t, "package") == package
+    let (x, y) = centre(attr(t, "bounds"))
+    let inner = group.clone()
+    if ours && is_field(t) {
+        let text = mask(attr(t, "text"))
+        out.push(Element { label: text.clone(), line: if EMPTY_FIELD.any({ e => e == text }) { "champ vide" } else { "champ: $text" }, field: true, x, y })
+        return
+    }
+    if ours && touchable(t) {
+        let texts: Vec<str> = []
+        texts_of(t, mut texts)
+        let label = std.text.join(without_name(t, move texts), " / ")
+        if attr(t, "checkable") == "true" && !group.is_empty() && !label.starts_with("$group, ") { label = "$group, $label" }
+        let state = if attr(t, "checkable") != "true" { "[ ]" } else if attr(t, "checked") == "true" { "(x)" } else { "( )" }
+        let off = if attr(t, "enabled") == "false" { " (inactif)" } else { "" }
+        if !label.is_empty() { out.push(Element { label: label.clone(), line: "$state $label$off", x, y }) }
+        // What is touchable inside comes after.
+        for child in t.children { walk_touchable(child, package, inner, mut out) }
+        return
+    }
+    if ours {
+        let desc = attr(t, "content-desc")
+        if attr(t, "text").is_empty() && !desc.is_empty() && has_choices(t) {
+            inner = desc
+        } else {
+            let text = mask(own_text(t))
+            if !text.trim().is_empty() { out.push(Element { label: text.clone(), line: text.clone(), x, y }) }
+        }
+    }
+    for child in t.children { walk(child, package, inner, mut out) }
+}
+
+priv fn walk_touchable(t: Tag, package: str, group: str, mut out: Vec<Element>) {
+    if touchable(t) || is_field(t) {
+        walk(t, package, group, mut out)
+    } else {
+        for child in t.children { walk_touchable(child, package, group, mut out) }
+    }
+}
+
+priv const SHEETS: [str; 2] = ["Modèle des nouvelles conversations", "Appareil de sortie"]
+
+/// The screen of the app in a dump of `uiautomator`. Nothing of other packages is kept.
+pub fn screen_of(dump: str, package: str) -> Vec<Element> {
+    let all: Vec<Element> = []
+    walk(parse_xml(dump), package, "", mut all)
+    let from: u64 = 0
+    for i in 0..all.len() {
+        for title in SHEETS {
+            if all[i].label == title { from = i }
+        }
+    }
+    let kept: Vec<Element> = []
+    for i in from..all.len() {
+        kept.push(Element { label: all[i].label.clone(), line: all[i].line.clone(), field: all[i].field, x: all[i].x, y: all[i].y })
+    }
+    kept
+}
+
+/// The switch named `wanted`, and whether it is on. Its title, which has the same name, is not it.
+pub fn find_switch(screen: Vec<Element>, wanted: str) -> Option<(u64, bool)> {
+    for i in 0..screen.len() {
+        if screen[i].line == "(x) $wanted" { return .Some((i, true)) }
+        if screen[i].line == "( ) $wanted" { return .Some((i, false)) }
+    }
+    .None
+}
+
+/// The element named `wanted`: the whole label, then its first text, then a part of it.
+pub fn find_element(screen: Vec<Element>, wanted: str) -> Option<u64> {
+    for i in 0..screen.len() {
+        if screen[i].label == wanted { return .Some(i) }
+    }
+    for i in 0..screen.len() {
+        if screen[i].label.starts_with("$wanted / ") { return .Some(i) }
+    }
+    for i in 0..screen.len() {
+        if screen[i].label.contains(wanted) { return .Some(i) }
+    }
+    .None
+}
+
+/// The alerts of the app in `dumpsys notification --noredact`: one line each, with their texts and actions.
+pub fn alerts_of(dump: str, package: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let records = dump.split("NotificationRecord(")
+    for i in 1..records.len() {
+        let lines = records[i].split("\n")
+        if !lines[0].contains(" pkg=$package ") || !records[i].contains("channel=alerts") { continue }
+        let title = ""
+        let text = ""
+        let actions: Vec<str> = []
+        for line in lines {
+            let trimmed: str = line.trim()
+            if trimmed.starts_with("android.title=") { title = between(trimmed, "(", ")") }
+            if trimmed.starts_with("android.text=") { text = between(trimmed, "(", ")") }
+            if trimmed.starts_with("[") && trimmed.contains("] \"") { actions.push(between(trimmed, "\"", "\"")) }
+        }
+        let key = "${word_after(lines[0], "id=")} ${word_after(lines[0], "tag=")}"
+        if title.is_empty() || !seen.insert(key.clone()) { continue }
+        out.push("alerte $key: ${mask(title)} | ${mask(text)} | ${std.text.join(actions, ", ")}")
+    }
+    out.sort()
+    out
+}
+
+/// From the first `open` to the last `close`.
+priv fn between(text: str, open: str, close: str) -> str {
+    let from = next_of(text, open, 0) + open.len()
+    let to = text.len()
+    let found = next_of(text, close, from)
+    while found < text.len() {
+        to = found
+        found = next_of(text, close, found + 1)
+    }
+    if from > to { return "" }
+    text[from..to].clone()
+}
+
+priv fn word_after(text: str, key: str) -> str {
+    let from = next_of(text, key, 0) + key.len()
+    if from > text.len() { return "" }
+    text[from..next_of(text, " ", from)].clone()
+}
+
+/// One preference of the app.
+pub struct Pref { pub kind: str, pub name: str, pub value: str }
+
+pub fn prefs_of(xml: str) -> Vec<Pref> {
+    let out: Vec<Pref> = []
+    for root in parse_xml(xml).children {
+        for entry in root.children {
+            let value = if entry.name == "string" { entry.text.clone() } else { attr(entry, "value") }
+            out.push(Pref { kind: entry.name.clone(), name: attr(entry, "name"), value })
+        }
+    }
+    out
+}
+
+/// These times of day are never the same.
+priv const PREF_TIMES: [str; 3] = ["alertsSeen", "lastWake", "errorTime"]
+
+pub fn pref_lines(prefs: Vec<Pref>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefs {
+        let value = p.value.clone()
+        for name in PREF_TIMES {
+            if p.name == name { value = "<temps>" }
+        }
+        out.push("${p.kind} ${p.name} = $value")
+    }
+    out.sort()
+    out
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+pub fn prefs_xml(prefs: Vec<Pref>) -> str {
+    let out = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n"
+    for p in prefs {
+        if p.kind == "string" {
+            out.push("    <string name=\"${escaped(p.name)}\">${escaped(p.value)}</string>\n")
+        } else {
+            out.push("    <${p.kind} name=\"${escaped(p.name)}\" value=\"${escaped(p.value)}\" />\n")
+        }
+    }
+    out.push("</map>\n")
+    out
+}
+
+/// The first difference between a recording and what is seen now, with both texts.
+pub fn first_gap(recorded: Vec<str>, seen: Vec<str>) -> Option<str> {
+    let screen = "début"
+    for i in 0..std.num.max(recorded.len(), seen.len()) {
+        let was: str = if i < recorded.len() { recorded[i].clone() } else { "(rien)" }
+        let now: str = if i < seen.len() { seen[i].clone() } else { "(rien)" }
+        if was != now { return .Some("écart, écran « $screen », ligne ${i + 1}\n  2.3 : $was\n  nouveau : $now") }
+        if was.starts_with("== ") { screen = was.replace("== ", "").replace(" ==", "") }
+    }
+    .None
+}

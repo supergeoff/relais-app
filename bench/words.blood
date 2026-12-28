@@ -1,0 +1,261 @@
+/// The words that both drivers share: reading operations, writing lines, hashing and noise.
+namespace bench
+
+pub fn parse(text: str) -> std.json.Value {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => move v
+        .Err(_) => .Str { value: text.clone() }
+    }
+}
+
+/// Element `i` of a list, `Null` past its end.
+pub fn at(v: std.json.Value, i: u64) -> std.json.Value {
+    if v.at_view(i) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+/// Member `name` of an object, `Null` when there is none.
+pub fn get(v: std.json.Value, name: str) -> std.json.Value {
+    if v.get_view(name) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+pub fn has(v: std.json.Value, name: str) -> bool { v.get_view(name).is_some() }
+
+pub fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// The content of a primitive, as `jsonPrimitive.content` gives it.
+pub fn content(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Null => "null"
+        _ => compact(v)
+    }
+}
+
+pub fn text_of(v: std.json.Value) -> Option<str> {
+    if v is .Null { .None } else { .Some(content(v)) }
+}
+
+pub fn num_of(v: std.json.Value) -> i64 { std.num.parse_i64(content(v)) ?? 0 }
+
+pub fn flag_of(v: std.json.Value) -> bool { content(v) == "true" }
+
+pub fn s(op: std.json.Value, i: u64) -> str { content(at(op, i)) }
+pub fn sn(op: std.json.Value, i: u64) -> Option<str> { text_of(at(op, i)) }
+pub fn n(op: std.json.Value, i: u64) -> i64 { num_of(at(op, i)) }
+pub fn u(op: std.json.Value, i: u64) -> u64 { n(op, i).to_u64() }
+pub fn b(op: std.json.Value, i: u64) -> bool { flag_of(at(op, i)) }
+
+/// A JSON string as kotlinx writes it.
+pub fn q(text: str) -> str {
+    let out: str = "\""
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 34 {
+            out.push("\\\"")
+        } else if code == 92 {
+            out.push("\\\\")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 9 {
+            out.push("\\t")
+        } else if code == 10 {
+            out.push("\\n")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code == 13 {
+            out.push("\\r")
+        } else if code < 32 {
+            out.push("\\u00")
+            push_hex(mut out, code.to_u8())
+        } else {
+            std.text.push_scalar(mut out, code)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn qn(text: Option<str>) -> str {
+    match text {
+        .Some(t) => q(t)
+        .None => "null"
+    }
+}
+
+/// Compact JSON with the keys in their order and the numbers as they were written.
+pub fn compact(v: std.json.Value) -> str {
+    let out: str = ""
+    write_compact(mut out, v)
+    out
+}
+
+fn write_compact(mut out: str, v: std.json.Value) {
+    match v {
+        .Null => out.push("null")
+        .Bool { value } => out.push(if value { "true" } else { "false" })
+        .Number { value } => out.push(value.text)
+        .Str { value } => out.push(q(value))
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_compact(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push(q(keys[i]))
+                out.push(":")
+                write_compact(mut out, values[i])
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn jstr(text: str) -> std.json.Value { .Str { value: text.clone() } }
+pub fn jnum(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn jbool(value: bool) -> std.json.Value { .Bool { value } }
+
+/// The object with this member: replaced where it stands, else added at the end.
+pub fn with(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                out.push(name, value)
+                found = true
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found { out.push(name, value) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn hex_digit(d: u8) -> u32 {
+    if d < 10 { d.to_u32() + 48 } else { d.to_u32() + 87 }
+}
+
+fn push_hex(mut out: str, byte: u8) {
+    std.text.push_scalar(mut out, hex_digit(byte >> 4))
+    std.text.push_scalar(mut out, hex_digit(byte & 15))
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for x in bytes { push_hex(mut out, x) }
+    out
+}
+
+fn nibble(c: u8) -> u8 {
+    if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 }
+}
+
+pub fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        out.push((nibble(text.byte(2 * i)) << 4) | nibble(text.byte(2 * i + 1)))
+    }
+    out
+}
+
+/// FNV-1a 64, printed with the length, as both drivers do.
+pub fn hash(bytes: [u8]) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for x in bytes { h = (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+    let digits: Vec<u8> = []
+    for i in 0u64..8 { digits.push(((h >> (56 - 8 * i)) & 255).to_u8()) }
+    "${bytes.len()}:${hex(digits)}"
+}
+
+/// 16 bit samples as little endian bytes.
+pub fn le_bytes(samples: [i16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in samples {
+        let v: u16 = x.to_u16()
+        out.push((v & 255).to_u8())
+        out.push((v >> 8).to_u8())
+    }
+    out
+}
+
+/// xorshift32, the same generator as in the other driver.
+@derive(Copy)
+pub struct Noise { x: u32 }
+
+pub fn Noise.new(seed: i64) -> Noise { Noise { x: seed.to_u32() } }
+
+pub fn Noise.next(mut g: Noise) -> u32 {
+    let x = g.x
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    g.x = x
+    x
+}
+
+pub fn Noise.bytes(mut g: Noise, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..size { out.push(((g.next() >> 8) & 255).to_u8()) }
+    out
+}
+
+pub fn noise(seed: i64, size: u64) -> Vec<u8> {
+    let g = Noise.new(seed)
+    g.bytes(size)
+}
+
+fn is_hex(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 97 && c <= 102) }
+
+/// Whether a random UUID, version 4, starts at `at`.
+fn uuid_at(line: str, at: u64) -> bool {
+    if at + 36 > line.len() { return false }
+    for i in 0u64..36 {
+        let c = line.byte(at + i)
+        let fits = if i == 8 || i == 13 || i == 18 || i == 23 {
+            c == 45
+        } else if i == 14 {
+            c == 52
+        } else if i == 19 {
+            c == 56 || c == 57 || c == 97 || c == 98
+        } else {
+            is_hex(c)
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+pub fn clean_uuids(line: str) -> str {
+    let out: str = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at + 36 <= line.len() {
+        if uuid_at(line, at) {
+            out.push(line[copied..at])
+            out.push("<uuid>")
+            at += 36
+            copied = at
+        } else {
+            at += 1
+        }
+    }
+    out.push(line[copied..])
+    out
+}

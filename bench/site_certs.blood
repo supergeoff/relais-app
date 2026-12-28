@@ -1,0 +1,85 @@
+/// The authority and the server certificate of the site, made by `openssl` for each run.
+namespace bench
+
+pub struct SiteCerts {
+    pub ca_pem: str
+    /// The server certificate, then the authority.
+    pub chain_pem: str
+    pub key_pem: str
+    /// The name of the authority's file in an Android store.
+    pub ca_hash: str
+}
+
+priv const AUTHORITY_CNF: str = r"[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = Relais bench authority
+[authority]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+"
+
+priv const SERVER_CNF: str = r"[server]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:relais.test,IP:10.0.2.2,IP:127.0.0.1
+"
+
+priv const SERVER_REQ_CNF: str = r"[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = relais.test
+"
+
+/// What `openssl` says on its output.
+priv fn openssl(args: Vec<str>) -> str needs { std.sys.Process } fails { Broken } {
+    let command = std.sys.command("openssl")
+    for a in args { std.sys.arg(mut command, a) }
+    try {
+        std.sys.Process.run(command)?.stdout.clone()
+    } catch {
+        std.sys.IoError { kind, .. } => fail Broken { what: "openssl: $kind" }
+        std.sys.Nonzero { output } => fail Broken { what: "openssl ${args[0]}: ${output.stderr}" }
+    }
+}
+
+/// An EC P-256 key in PKCS#8, which both OpenSSL and LibreSSL write this way.
+priv fn new_key(path: str) needs { std.sys.Process } fails { Broken } {
+    let _ = openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve", "-out", path.clone()])?
+}
+
+pub fn make_certs(dir: str) -> SiteCerts needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/ca.cnf", AUTHORITY_CNF)?
+        std.sys.write_text("$dir/server.cnf", SERVER_CNF)?
+        std.sys.write_text("$dir/request.cnf", SERVER_REQ_CNF)?
+        new_key("$dir/ca.key")?
+        new_key("$dir/server.key")?
+        let _ = openssl(["req", "-x509", "-new", "-sha256", "-days", "30", "-key", "$dir/ca.key", "-config", "$dir/ca.cnf", "-extensions", "authority", "-out", "$dir/ca.pem"])?
+        let _ = openssl(["req", "-new", "-sha256", "-key", "$dir/server.key", "-config", "$dir/request.cnf", "-out", "$dir/server.csr"])?
+        let _ = openssl(["x509", "-req", "-sha256", "-days", "30", "-in", "$dir/server.csr", "-CA", "$dir/ca.pem", "-CAkey", "$dir/ca.key", "-set_serial", "2", "-extfile", "$dir/server.cnf", "-extensions", "server", "-out", "$dir/server.pem"])?
+        let hash = openssl(["x509", "-noout", "-subject_hash_old", "-in", "$dir/ca.pem"])?.trim()
+        let ca_pem = std.sys.Fs.read_text("$dir/ca.pem")?
+        let chain_pem = std.sys.Fs.read_text("$dir/server.pem")?
+        chain_pem.push(ca_pem)
+        SiteCerts { ca_pem, chain_pem, key_pem: std.sys.Fs.read_text("$dir/server.key")?, ca_hash: hash }
+    } catch {
+        std.sys.IoError { path, kind } => fail Broken { what: "$path: $kind" }
+        std.Malformed {} => fail Broken { what: "openssl wrote a file that is not text" }
+        _ => ?
+    }
+}
+
+pub fn tls_server(certs: SiteCerts) -> tls.TlsServer fails { Broken } {
+    try {
+        let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(certs.chain_pem).view_of(), std.bytes.of_str(certs.key_pem).view_of(), ["relais.test"])?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })?
+    } catch {
+        _ => fail Broken { what: "the TLS server refused its certificate" }
+    }
+}

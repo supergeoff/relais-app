@@ -1,0 +1,278 @@
+namespace account
+
+const STATE: str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"
+
+layer FakeSecrets: Secrets {
+    fn bytes(count: u64) -> Vec<u8> {
+        Vec.filled(count, 7u8)
+    }
+}
+
+/// A browser: what comes back, and at what time.
+shareable service Browser {
+    fn visits(line: str);
+    fn arrives_at(wall_ms: i64, line: str);
+    fn answered(at: u64) -> str;
+    fn answers() -> u64;
+    fn closed() -> bool;
+    fn breaks();
+}
+
+struct Visit {
+    wall_ms: Option<i64>
+    line: str
+}
+
+struct Tab {
+    visits: Vec<Visit> = []
+    pages: Vec<str> = []
+    closed: bool = false
+    broken: bool = false
+}
+
+layer Browser.Fake: Callback, Browser needs { Hands } {
+    let tab: std.sync.Shared<std.sync.Mutex<Tab>> = std.sync.Shared.new_mutex<Tab>(Tab {})
+
+    fn open() -> u16 fails { net.Problem } { 4242 }
+
+    fn next() -> Option<str> fails { net.Problem } {
+        if std.sync.Shared.with_mutex(tab, { mut t => t.broken }) { fail net.Problem.Broken {} }
+        let visit = std.sync.Shared.with_mutex(tab, { mut t =>
+            if t.visits.len() == 0 {
+                Option.None
+            } else {
+                t.visits.reverse()
+                let first = try { Option.Some(t.visits.pop()?) } catch { std.NotFound {} => Option.None }
+                t.visits.reverse()
+                first
+            }
+        })
+        let .Some(v) = visit else {
+            // Nobody comes: the time passes.
+            Hands.set(std.i64.MAX)
+            return .None
+        }
+        if v.wall_ms is .Some(at) { Hands.set(at) }
+        Option.Some(v.line.clone())
+    }
+
+    fn answer(status: str, page: str) {
+        std.sync.Shared.with_mutex(tab, { mut t => t.pages.push("$status\n$page") })
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex(tab, { mut t => t.closed = true })
+    }
+
+    fn visits(line: str) {
+        std.sync.Shared.with_mutex(tab, { mut t => t.visits.push(Visit { wall_ms: .None, line: line.clone() }) })
+    }
+
+    fn arrives_at(wall_ms: i64, line: str) {
+        std.sync.Shared.with_mutex(tab, { mut t => t.visits.push(Visit { wall_ms: .Some(wall_ms), line: line.clone() }) })
+    }
+
+    fn answered(at: u64) -> str {
+        std.sync.Shared.with_mutex(tab, { mut t => t.pages[at].clone() })
+    }
+
+    fn answers() -> u64 {
+        std.sync.Shared.with_mutex(tab, { mut t => t.pages.len() })
+    }
+
+    fn closed() -> bool {
+        std.sync.Shared.with_mutex(tab, { mut t => t.closed })
+    }
+
+    fn breaks() {
+        std.sync.Shared.with_mutex(tab, { mut t => t.broken = true })
+    }
+}
+
+layer Patient: Waiting {
+    fn goes_on() -> bool { true }
+}
+
+layer GivenUp: Waiting {
+    fn goes_on() -> bool { false }
+}
+
+const ASKED: str = "{\"session_id\":\"0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90\"}"
+
+fn callback(query: str) -> str {
+    "GET /callback?$query HTTP/1.1"
+}
+
+fn start() -> Attempt needs { net.Http, net.Time, Secrets, Callback, Server } fails { SignInFailed } {
+    Server.answers(200, ASKED)
+    begin("https://host.example/webui/", "Relais du badge", "dans le Terminal")?
+}
+
+test "R-088 R-089 R-090 R-091 the sign-in request carries a PKCE challenge" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeSecrets, Browser.Fake } {
+        let attempt = start()?
+        assert attempt.url == "https://host.example/webui/auth/sessions/$SESSION_ID"
+        let sent = Server.seen(0)
+        assert sent.method == .Post
+        assert sent.url == "$SERVER/api/v1/auths/sessions/requests"
+        assert body_field(sent.body, "name") == .Some("Relais du badge")
+        assert body_field(sent.body, "redirect_uri") == .Some("http://127.0.0.1:4242/callback")
+        assert body_field(sent.body, "state") == .Some(STATE)
+        assert STATE.len() == 43
+        let digest = std.crypto.sha256(std.bytes.of_str(STATE).view_of())
+        assert body_field(sent.body, "code_challenge") == .Some(std.enc.base64_str(digest[..], .UrlNoPad))
+        assert sent.body.starts_with("{\"name\":\"Relais du badge\",\"redirect_uri\":")
+        assert !Browser.closed()
+    }
+}
+
+test "R-090 R-092 a session id that is not a UUID closes the listener" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeSecrets, Browser.Fake } {
+        Server.answers(200, "{\"session_id\":\"../../x\"}")
+        let got = try begin("https://host.example", "x", "ici")
+        assert got is .Err(.Net { problem: .Server { status: 200 } })
+        assert Browser.closed()
+    }
+}
+
+test "R-092 an unreachable server closes the listener" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeSecrets, Browser.Fake } {
+        let got = try begin("https://host.example", "x", "ici")
+        assert got is .Err(.Net { problem: .Unreachable { .. } })
+        assert Browser.closed()
+    }
+}
+
+test "R-096 R-098 R-099 R-100 R-102 R-103 the code is exchanged after strangers are refused" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, Patient } {
+        let attempt = start()?
+        Server.answers(200, renewed("access-1", "refresh-1"))
+        Browser.visits("GET /favicon.ico HTTP/1.1")
+        Browser.visits(callback("code=stolen&state=wrong"))
+        Browser.visits(callback("code=stolen&state"))
+        Browser.visits("POST /callback?code=c&state=$STATE HTTP/1.1")
+        Browser.visits("GET /callback?code=c&state=$STATE")
+        Browser.visits("GET /callback?code=c&state=$STATE  HTTP/1.1")
+        Browser.visits(callback("code=the+co%64e&state=$STATE#x"))
+        let session = attempt.wait()?
+        assert session.access_token == "access-1"
+        assert session.session_id == SESSION_ID
+        assert session.server == SERVER
+        assert Store.load()? == .Some(session.clone())
+        let exchange = Server.seen(1)
+        assert exchange.url == "$SERVER/api/v1/auths/sessions/exchange"
+        assert exchange.bearer == .None
+        assert exchange.body == "{\"session_id\":\"$SESSION_ID\",\"code\":\"the code\",\"code_verifier\":\"$STATE\",\"redirect_uri\":\"http://127.0.0.1:4242/callback\"}"
+        assert Server.count() == 2
+        assert Browser.answers() == 7
+        for at in 0..6u64 {
+            assert Browser.answered(at) == "400 Bad Request\n<!doctype html><meta charset=\"utf-8\"><title>Relais du badge</title><p>Requête refusée.</p>"
+        }
+        assert Browser.answered(6).starts_with("200 OK\n")
+        assert Browser.answered(6).contains("<p>Connexion réussie. Cet onglet peut être fermé. La suite se passe dans le Terminal.</p>")
+        assert Browser.closed()
+    }
+}
+
+test "R-097 R-101 R-103 a callback without code is a refusal" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, Patient } {
+        let attempt = start()?
+        Browser.visits(callback("error=access_denied&state=$STATE"))
+        assert (try attempt.wait()) == .Err(.Refused {})
+        assert Browser.answered(0).starts_with("200 OK\n")
+        assert Browser.answered(0).contains("La connexion a échoué. La suite se passe dans le Terminal.")
+        assert Browser.closed()
+    }
+}
+
+test "R-098 R-101 a rejected exchange is a refusal, another status is a server error" {
+    for status in [401u64, 403, 500] {
+        provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, Patient } {
+            let attempt = start()?
+            Server.answers(status, "secret-body")
+            Browser.visits(callback("code=c&state=$STATE"))
+            let got = try attempt.wait()
+            if status == 500 {
+                assert got == .Err(.Net { problem: .Server { status: 500 } })
+            } else {
+                assert got == .Err(.Refused {})
+            }
+            assert Browser.answered(0).contains("La connexion a échoué.")
+            assert Store.load()? == .None
+        }
+    }
+}
+
+test "R-099 a session that cannot be saved is revoked" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, Patient } {
+        let attempt = start()?
+        Disk.refuses()
+        Server.answers(200, renewed("access-1", "refresh-1"))
+        Server.answers(200, "{}")
+        Browser.visits(callback("code=c&state=$STATE"))
+        assert (try attempt.wait()) == .Err(.NotSaved {})
+        assert Server.seen(2).method == .Delete
+        assert Server.seen(2).bearer == .Some("access-1")
+        assert Browser.answered(0).contains("La connexion a échoué.")
+    }
+}
+
+test "R-093 R-103 the wait goes on before ten minutes and stops at ten" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, Patient } {
+        let attempt = start()?
+        let asked_at = net.Time.now().wall_ms
+        Browser.arrives_at(asked_at + 599_999, callback("state=wrong"))
+        Browser.arrives_at(asked_at + 600_000, callback("state=wrong"))
+        Browser.visits(callback("code=late&state=$STATE"))
+        assert (try attempt.wait()) == .Err(.TimedOut {})
+        assert Browser.answers() == 2
+        assert Browser.closed()
+    }
+}
+
+test "R-093 R-103 a sign-in given up stops and closes" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, GivenUp } {
+        let attempt = start()?
+        assert (try attempt.wait()) == .Err(.Cancelled {})
+        assert Browser.closed()
+    }
+}
+
+test "R-093 R-103 a broken listener ends the wait" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, FakeSecrets, Browser.Fake, Patient } {
+        let attempt = start()?
+        Browser.breaks()
+        assert (try attempt.wait()) == .Err(.Net { problem: .Broken {} })
+        assert Browser.closed()
+    }
+}
+
+test "R-086 R-087 an IPv4-mapped address and a signed port are read as OkHttp does" {
+    assert server_address("https://[::ffff:127.0.0.1]") == .Some("https://127.0.0.1")
+    assert server_address("http://[::ffff:127.0.0.1]:8080") == .Some("http://127.0.0.1:8080")
+    assert server_address("https://c.com:+80") == .Some("https://c.com:80")
+    assert server_address("https://c.com:-80") == .None
+}
+
+test "R-086 only HTTPS or the loopback address is accepted" {
+    for address in ["http://example.com", "http://localhost:3000", "ftp://x", "https://u:p@example.com", "https://example.com?a=1", "https://example.com?", "https://example.com/#", "nothing", "https://", "https://exa mple.com", "https://example.com:0", "https://example.com:99999", "https://a..b", "https://%5B", "https://%5Bé", "https://[::1"] {
+        assert server_address(address) == .None
+    }
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeSecrets, Browser.Fake } {
+        assert (try begin("http://example.com", "x", "ici")) is .Err(.BadAddress)
+        assert Server.count() == 0
+    }
+}
+
+test "R-087 the address is normalized as HttpUrl does it" {
+    assert server_address("  HTTPS://Example.COM:443/  ") == .Some("https://example.com")
+    assert server_address("https://example.com:8443/Open/WebUI///") == .Some("https://example.com:8443/Open/WebUI")
+    assert server_address("https:example.com") == .Some("https://example.com")
+    assert server_address("https:\\\\example.com\\a") == .Some("https://example.com/a")
+    assert server_address("http://127.0.0.1:80/x") == .Some("http://127.0.0.1/x")
+    assert server_address("http://127.0.0.1:3000") == .Some("http://127.0.0.1:3000")
+    assert server_address("https://@example.com:") == .Some("https://example.com")
+    assert server_address("https://example.com/a/./b/../c d/é%2f") == .Some("https://example.com/a/c%20d/%C3%A9%2f")
+    assert server_address("https://[0:0:0:0:0:0:0:1]:9/") == .Some("https://[::1]:9")
+    assert server_address("https://bücher.example") == .Some("https://xn--bcher-kva.example")
+}

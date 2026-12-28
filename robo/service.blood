@@ -1,0 +1,224 @@
+/// The service of the application as Android runs it: its starts, its notification, its stops.
+namespace robo
+
+priv const HOME_ACTION: str = "top.supergeoff.relais.HOME"
+
+/// The title of the permanent notification, or nothing without it.
+priv fn title() -> str needs { droid.Java } fails { droid.Thrown } {
+    let notice = permanent()
+    if notice.is_null() { return "" }
+    let extras = droid.Java.field(notice, "android/app/Notification.extras:Landroid/os/Bundle;")?.as_obj()
+    words(droid.obj(extras, "android/os/Bundle.getCharSequence(Ljava/lang/String;)Ljava/lang/CharSequence;", [.Text { s: "android.title" }])?)? ?? ""
+}
+
+/// The buttons of the permanent notification: their words and what they start.
+priv fn buttons() -> Vec<(str, droid.Obj)> needs { droid.Java } fails { droid.Thrown } {
+    let notice = permanent()
+    if notice.is_null() { return [] }
+    let all = droid.Java.field(notice, "android/app/Notification.actions:[Landroid/app/Notification$$Action;")?.as_obj()
+    let out: Vec<(str, droid.Obj)> = []
+    if all.is_null() { return out }
+    for one in droid.Java.items(all) {
+        let label = droid.Java.field(one, "android/app/Notification$$Action.title:Ljava/lang/CharSequence;")?.as_obj()
+        out.push((words(label)? ?? "", droid.Java.field(one, "android/app/Notification$$Action.actionIntent:Landroid/app/PendingIntent;")?.as_obj()))
+    }
+    out
+}
+
+priv fn shows(expected: str, label: str) -> bool needs { droid.Java } {
+    try {
+        let all = buttons()?
+        title()? == expected && all.len() == 1 && all[0].0 == label
+    } catch { e => droid.died(e) }
+}
+
+/// What `BootReceiver` hears.
+priv fn broadcast(action: str) needs { droid.Java } fails { droid.Thrown } {
+    let receiver = droid.Java.make("top/supergeoff/relais/BootReceiver()", [])?
+    let intent = droid.Java.make("android/content/Intent(Ljava/lang/String;)", [.Text { s: action.clone() }])?
+    droid.unit(receiver, "android/content/BroadcastReceiver.onReceive(Landroid/content/Context;Landroid/content/Intent;)V",
+        [.Obj { o: droid.Java.app() }, .Obj { o: intent }])?
+}
+
+/// A-009 A-093 A-094 A-098 A-103 A-104 A-107 A-108 the start of the phone, and nothing else, starts the wanted service
+@export("Java_top_supergeoff_relais_RoboService_boot")
+pub fn service_boot(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            bluetooth_on()?
+            allow_all()?
+            let p = Phone { engine }
+            let b = Badge.make()?
+            for _ in 0..30 { pump(mut p)? }
+            assert p.made == 0
+            seed_badge()
+            broadcast("android.intent.action.USER_PRESENT")?
+            for _ in 0..30 { pump(mut p)? }
+            assert p.made == 0
+            broadcast("android.intent.action.BOOT_COMPLETED")?
+            reach(mut p, mut b, "notification sans compte") { p, _ => !p.service.is_null() && shows("Aucun compte relié", "Ouvrir RELAIS") }?
+            let channel = droid.obj(system("notification")?, "android/app/NotificationManager.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: "link" }])?
+            // IMPORTANCE_LOW.
+            assert droid.int(channel, "android/app/NotificationChannel.getImportance()I", [])? == 2
+            let name = droid.obj(channel, "android/app/NotificationChannel.getName()Ljava/lang/CharSequence;", [])?
+            assert words(name)? == .Some("Liaison avec le badge")
+            assert droid.int(p.service, "android/app/Service.getForegroundServiceType()I", [])? == 16
+            let notice = permanent()
+            let flags = droid.Java.field(notice, "android/app/Notification.flags:I")?.as_int()
+            assert flags & 8 != 0 && flags & 2 != 0
+            let icon = droid.obj(notice, "android/app/Notification.getSmallIcon()Landroid/graphics/drawable/Icon;", [])?
+            assert droid.int(icon, "android/graphics/drawable/Icon.getResId()I", [])? != 0
+            // The notification and its button open the home page.
+            let touch = droid.Java.field(notice, "android/app/Notification.contentIntent:Landroid/app/PendingIntent;")?.as_obj()
+            for pending in [touch, buttons()?[0].1] {
+                let intent = intent_of(pending, "isActivityIntent")?
+                assert action_of(intent)? == .Some(HOME_ACTION)
+                assert target_of(intent)? == .Some("top.supergeoff.relais.MainActivity")
+            }
+            hush(mut p)?
+            finished("RoboService.boot")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-096 A-097 A-100 A-102 A-105 A-099 A-112 « Arrêter » ends the service, an update starts a new one
+@export("Java_top_supergeoff_relais_RoboService_stopAndBack")
+pub fn service_stop_and_back(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.Clock.Live, std.sys.SystemFs } { try {
+            bluetooth_on()?
+            allow_all()?
+            seed_account("http://127.0.0.1:1")?
+            seed_badge()
+            let engine = relaunch(env)?
+            let p = Phone { engine }
+            let b = Badge.make()?
+            // Bonded: the app then connects to the device of the double, not to a new one.
+            b.pair()?
+            reach(mut p, mut b, "en attente du badge") { _, _ => shows("En attente du badge", "Arrêter") }?
+            // The badge is waited for, without a search.
+            reach(mut p, mut b, "connexion en attente") { _, b => try { b.gatts()? == 1 } catch { e => droid.died(e) } }?
+
+            let stop = buttons()?[0].1
+            let intent = intent_of(stop, "isServiceIntent")?
+            assert action_of(intent)? == .Some("stop") && target_of(intent)? == .Some("top.supergeoff.relais.RelayService")
+            droid.unit(stop, "android/app/PendingIntent.send()V", [])?
+            reach(mut p, mut b, "arrêt") { p, _ => p.service.is_null() && permanent().is_null() }?
+            assert !keeps_link()
+
+            keep_link(true)
+            broadcast("android.intent.action.MY_PACKAGE_REPLACED")?
+            reach(mut p, mut b, "nouvelle instance") { p, _ => p.made == 2 && shows("En attente du badge", "Arrêter") }?
+
+            // Without the permission, the badge alone does not keep the service, and the home page says why.
+            decide("deny", "android.permission.BLUETOOTH_CONNECT")?
+            let controller = screen()?
+            reach(mut p, mut b, "arrêt sans permission") { p, _ => p.service.is_null() && permanent().is_null() }?
+            // As in Kotlin, the home page says why once the service is gone, at the next return to the screen.
+            for name in ["pause", "resume"] {
+                let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.$name()Lorg/robolectric/android/controller/ActivityController;", [])?
+            }
+            reach(mut p, mut b, "problème affiché") { p, _ =>
+                model(p) is .Some(m) && m.status == .Off && m.problem == .Some(core.PERMISSION_TEXT.clone())
+            }?
+            assert p.made == 2
+            hush(mut p)?
+            finished("RoboService.stopAndBack")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-095 A-100 a start that Android refuses
+@export("Java_top_supergeoff_relais_RoboService_refused")
+pub fn service_refused(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            bluetooth_on()?
+            allow_all()?
+            let p = Phone { engine }
+            let b = Badge.make()?
+            let controller = screen()?
+            reach(mut p, mut b, "accueil") { p, _ => model(p) is .Some(_) }?
+            seed_badge()
+            click(p, .TryLink)
+            let intent = droid.NULL
+            for _ in 0..500 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                let _ = droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper()V", [])?
+                intent = droid.obj(application()?, "org/robolectric/shadows/ShadowContextWrapper.getNextStartedService()Landroid/content/Intent;", [])?
+                if !intent.is_null() { break }
+            }
+            assert !intent.is_null() && action_of(intent)? == .Some("test")
+            let service = droid.Java.static_call(
+                "org/robolectric/Robolectric.buildService(Ljava/lang/Class;Landroid/content/Intent;)Lorg/robolectric/android/controller/ServiceController;",
+                [.Obj { o: droid.Java.class("top/supergeoff/relais/RelayService")? }, .Obj { o: intent }])?.as_obj()
+            let _ = droid.obj(service, "org/robolectric/android/controller/ServiceController.create()Lorg/robolectric/android/controller/ServiceController;", [])?
+            let made = droid.obj(service, "org/robolectric/android/controller/ComponentController.get()Ljava/lang/Object;", [])?
+            let seen = shadow(made, "android/app/Service", "ShadowService")?
+            let refusal = droid.Java.make("java/lang/IllegalStateException()", [])?
+            droid.unit(seen, "org/robolectric/shadows/ShadowService.setThrowInStartForeground(Ljava/lang/Exception;)V", [.Obj { o: refusal }])?
+            // START_NOT_STICKY.
+            assert droid.int(made, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I", [.Obj { o: intent }, .Int { v: 0 }, .Int { v: 7 }])? == 2
+            reach(mut p, mut b, "refus affiché") { p, _ =>
+                model(p) is .Some(m) && m.problem == .Some(core.REFUSED_TEXT.clone()) && m.link_test is .Failed { text } && text == core.REFUSED_TEXT
+            }?
+            for _ in 0..30 { pump(mut p)? }
+            assert droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])?
+            // Stopped by the number of that start.
+            assert droid.int(seen, "org/robolectric/shadows/ShadowService.getStopSelfResultId()I", [])? == 7
+            let _ = controller
+            hush(mut p)?
+            finished("RoboService.refused")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+priv fn test_said(p: Phone, expected: str) -> bool { model(p) is .Some(m) && m.link_test is .Failed { text } && text == expected }
+
+/// A-113 A-115 A-116 the refusals of the link test, a cancelled association, a pairing that stays
+@export("Java_top_supergeoff_relais_RoboService_refusals")
+pub fn service_refusals(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
+            bluetooth_on()?
+            allow_all()?
+            let p = Phone { engine }
+            let b = Badge.make()?
+            let controller = screen()?
+            let activity = activity_of(controller)?
+            reach(mut p, mut b, "accueil") { p, _ => model(p) is .Some(_) }?
+            click(p, .TryLink)
+            reach(mut p, mut b, "aucun badge") { p, _ => test_said(p, "Aucun badge associé.") }?
+
+            keep_link(false)
+            click(p, .Associate)
+            reach(mut p, mut b, "demande") { _, _ => try { !asked_now(activity)?.is_empty() } catch { e => droid.died(e) } }?
+            allow(activity, app.ASK_TO_ASSOCIATE, asked_now(activity)?)?
+            reach(mut p, mut b, "recherche") { p, _ => status_is(p, .Searching) && !p.service.is_null() }?
+            assert keeps_link()
+            click(p, .CancelAssociation)
+            reach(mut p, mut b, "annulation") { p, _ => p.service.is_null() }?
+            assert !keeps_link()
+            reach(mut p, mut b, "plus de recherche") { _, _ => try { searches()? == 0 } catch { e => droid.died(e) } }?
+
+            // Android refuses to remove the pairing.
+            keep_link(true)
+            seed_badge()
+            b.pair()?
+            droid.unit(extract(adapter_object()?)?, "org/robolectric/shadows/ShadowBluetoothAdapter.setEnabled(Z)V", [.Bool { v: false }])?
+            click(p, .TryLink)
+            reach(mut p, mut b, "Bluetooth coupé") { p, _ => test_said(p, "Active le Bluetooth.") }?
+            droid.unit(extract(b.device)?, "org/robolectric/shadows/ShadowBluetoothDevice.setCreatedBond(Z)V", [.Bool { v: false }])?
+            bluetooth_on()?
+            click(p, .Forget)
+            reach(mut p, mut b, "appairage gardé") { p, _ => model(p) is .Some(m) && m.problem == .Some(core.UNPAIR_BY_HAND.clone()) }?
+            assert saved_badge() is .None
+            hush(mut p)?
+            finished("RoboService.refusals")?
+        } catch { e => droid.died(e) } }
+    } }
+}

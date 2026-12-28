@@ -1,0 +1,186 @@
+/// The driver of `webui`: each request of the module is a job, in virtual time.
+namespace bench
+
+priv const START: i64 = 1798027200000
+
+pub fn web_case(w: Wires, mut r: Rig, c: Case) {
+    let down = flag_of(get(c.config, "down"))
+    let expires = if has(c.config, "expires") { num_of(get(c.config, "expires")) } else { 4102444800 }
+    r.stamp = true
+    r.renews_away = true
+    // The jobs that wait for the renewal of another one.
+    let behind: Vec<std.json.Value> = []
+    r.hidden = [(ADDRESS, "<server>")]
+    std.sync.Shared.with_mutex(w.env) { mut e =>
+        e.origin = START
+        if has(c.config, "zone") { e.zone = content(get(c.config, "zone")) }
+        e.stored = .Some(account.Stored {
+            server: if down { "http://127.0.0.1:1" } else { ADDRESS },
+            session_id: "s",
+            access_token: "access",
+            expires_at: expires,
+            refresh_token: "refresh",
+        })
+    }
+    for op in c.ops {
+        if r.fake.apply(op) {
+            r.settle(w)
+            continue
+        }
+        let word = s(op, 0)
+        if word == "plan" {
+            r.plan(op)
+        } else if word == "chats" {
+            r.chats = .Some(compact(at(op, 1)))
+        } else if word == "pass" {
+            r.come_back(w)
+            r.pass(w, n(op, 1))
+        } else if r.away.is_some() {
+            behind.push(op.clone())
+        } else {
+            r.start(w, .Web { op: op.clone() }, 0)
+            r.settle(w)
+        }
+    }
+    r.come_back(w)
+    for op in behind { r.start(w, .Web { op: op.clone() }, 0) }
+    r.settle(w)
+}
+
+fn strings(texts: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for t in texts { parts.push(q(t)) }
+    "[${std.text.join(parts, " ")}]"
+}
+
+fn models_line(m: webui.Models) -> str {
+    let discarded: Vec<str> = []
+    for d in m.discarded { discarded.push("${q(d.model)}:${q(d.why)}") }
+    "models ${strings(m.listed)} ${strings(m.usable)} ${qn(m.chosen)} [${std.text.join(discarded, " ")}]"
+}
+
+fn progress_state(s: webui.AnswerState) -> str {
+    match s {
+        .Working => "Working"
+        .Approval => "Approval"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+    }
+}
+
+fn stamped(env: std.sync.Shared<std.sync.Mutex<Env>>, line: str) {
+    std.sync.Shared.with_mutex(env) { mut e => e.put("${e.at} $line") }
+}
+
+/// The follow-up of one answer, looping as the caller of `Follow.poll` does.
+fn follow(env: std.sync.Shared<std.sync.Mutex<Env>>, chat_id: str, message_id: str) needs { webui.Web } fails { net.Problem } {
+    let f = webui.Follow.new(chat_id.clone(), message_id.clone())
+    loop {
+        let polled = (move f).poll()?
+        let webui.Polled { follow: next, progress, again_ms } = move polled
+        if progress is .Some(p) { stamped(env, "progress ${progress_state(p.state)} ${q(p.text)}") }
+        let .Some(ms) = again_ms else { break }
+        net.Pause.sleep(ms)
+        f = move next
+    }
+}
+
+/// A stop, then the wait for the server to show it, until the deadline of the stop. Only a session that is
+/// over is not a plain "no", as in the original.
+fn cancel(chat_id: str) -> bool needs { webui.Web } fails { net.Problem } {
+    try {
+        let .Some(stop) = webui.cancel(chat_id)? else { return false }
+        loop {
+            if stop.settled()? { break true }
+            net.Pause.sleep(500)
+            if net.Time.now().ticks_ms >= stop.deadline_ms { break false }
+        }
+    } catch {
+        net.Problem.SessionExpired => fail net.Problem.SessionExpired
+        net.Problem.Unreachable { .. } => false
+        net.Problem.Server { .. } => false
+        net.Problem.Broken => false
+    }
+}
+
+fn resolve(op: std.json.Value) -> str needs { webui.Web } fails { net.Problem } {
+    let .Some(request) = webui.pending_request(s(op, 1), webui.chat(s(op, 1))?) else { return "! error NullPointerException" }
+    let word = s(op, 2)
+    let reply: webui.Reply = .Approve
+    if word == "reject" {
+        reply = .Reject
+    } else if word != "approve" {
+        let values: Vec<webui.Answered> = []
+        if request.ask is .Questions { list: questions } {
+            for k in 0..questions.len() {
+                let given = at(at(op, 3), k)
+                let answer: webui.Answer = .Other { text: content(given) }
+                if given is .Number { .. } {
+                    let index = num_of(given)
+                    if index < 0 || index.to_u64() >= questions[k].options.len() { return "! error IndexOutOfBoundsException" }
+                    let option = questions[k].options[index.to_u64()].clone()
+                    answer = .Choice { index, option }
+                }
+                values.push(webui.Answered { question: questions[k].id.clone(), answer })
+            }
+        }
+        reply = .Answers { values }
+    }
+    "= ${webui.resolve(request, reply)?}"
+}
+
+fn web_line(env: std.sync.Shared<std.sync.Mutex<Env>>, op: std.json.Value) -> str needs { webui.Web } fails { net.Problem } {
+    let word = s(op, 0)
+    if word == "do_config" { return "= ${compact(webui.config()?)}" }
+    if word == "do_settings" { return "= ${compact(webui.settings()?)}" }
+    if word == "do_models" { return "= ${models_line(webui.models(b(op, 1))?)}" }
+    if word == "do_recent" {
+        let parts: Vec<str> = []
+        for x in webui.recent(n(op, 1))? { parts.push("(${q(x.id)} ${q(x.title)} ${x.updated_at} ${x.last_read_at})") }
+        return "= [${std.text.join(parts, " ")}]"
+    }
+    if word == "do_chat" { return "= ${compact(webui.chat(s(op, 1))?)}" }
+    if word == "do_waiting" { return "= ${strings(webui.waiting()?)}" }
+    if word == "do_resolve" { return resolve(op)? }
+    if word == "do_create" {
+        let added = webui.create(s(op, 1), at(op, 2), s(op, 3))?
+        return "= added ${q(added.chat_id)} ${q(added.message_id)}"
+    }
+    if word == "do_target" {
+        return match webui.call_target(sn(op, 1), s(op, 2))? {
+            .Some(t) => "= target ${q(t.model)} ${qn(t.machine)}"
+            .None => "= null"
+        }
+    }
+    if word == "do_add" { return "= ${q(webui.add_message(s(op, 1), s(op, 2), s(op, 3), at(op, 4), sn(op, 5))?)}" }
+    if word == "do_voice" {
+        webui.save_voice(s(op, 1), s(op, 2), at(op, 3))?
+    } else if word == "do_ask" {
+        return match webui.ask(s(op, 1), s(op, 2))? {
+            .Asked { chat_id, message_id } => "= asked ${q(chat_id)} ${q(message_id)}"
+            .Busy => "= busy"
+            .Unsupported => "= unsupported"
+        }
+    } else if word == "do_cancel" {
+        return "= ${cancel(s(op, 1))?}"
+    } else if word == "do_title" {
+        webui.title(s(op, 1), s(op, 2), s(op, 3))
+    } else {
+        assert word == "do_follow"
+        follow(env, s(op, 1), s(op, 2))?
+    }
+    "= kotlin.Unit"
+}
+
+pub fn web_job(env: std.sync.Shared<std.sync.Mutex<Env>>, op: std.json.Value) needs { webui.Web } {
+    let line = try {
+        web_line(env, op)?
+    } catch {
+        net.Problem.SessionExpired => "! ${problem_line(.SessionExpired)}"
+        net.Problem.Unreachable { unsent } => "! ${problem_line(.Unreachable { unsent })}"
+        net.Problem.Server { status } => "! ${problem_line(.Server { status })}"
+        net.Problem.Broken => "! ${problem_line(.Broken)}"
+    }
+    stamped(env, line)
+}

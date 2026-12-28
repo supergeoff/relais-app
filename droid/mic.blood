@@ -1,0 +1,60 @@
+/// The microphone of the phone, `PhoneMic` in the original. One task opens, reads and closes it.
+namespace droid
+
+priv const MIC_RATE: i32 = 16000
+priv const VOICE_RECOGNITION: i32 = 6
+priv const INPUTS: i32 = 1
+priv const TYPE_BUILTIN_MIC: i32 = 15
+priv const STATE_INITIALIZED: i32 = 1
+priv const RECORDSTATE_RECORDING: i32 = 3
+
+/// Why there is no microphone: without the permission, or Android does not give it.
+@derive(Copy, Eq, Show)
+pub enum MicError { Denied, Unavailable }
+
+/// The microphone failed while it was read.
+@derive(Copy, Eq, Show)
+pub struct MicStopped {}
+
+pub linear struct Mic { priv record: Obj }
+
+pub fn mic_open() -> Mic needs { Audio } fails { MicError } {
+    if !Audio.mic_allowed() { fail MicError.Denied }
+    let record: Obj = try {
+        let least = Audio.record_min_buffer(MIC_RATE)?
+        Audio.record_new(VOICE_RECOGNITION, MIC_RATE, std.num.max(least, core.MIC_CHUNK.to_i32() * 4))?
+    } catch { Thrown {} => fail MicError.Unavailable }
+    let started: bool = try { start_record(record)? } catch { Thrown {} => false }
+    if !started {
+        Audio.record_release(record)
+        fail MicError.Unavailable
+    }
+    Mic { record }
+}
+
+priv fn start_record(record: Obj) -> bool needs { Audio } fails { Thrown } {
+    if Audio.record_state(record)? != STATE_INITIALIZED { return false }
+    // Not that of a headset or of a watch.
+    for d in Audio.devices(INPUTS) {
+        if d.kind == TYPE_BUILTIN_MIC {
+            Audio.record_prefer(record, d.id)?
+            break
+        }
+    }
+    Audio.record_start(record)?
+    Audio.record_recording(record)? == RECORDSTATE_RECORDING
+}
+
+/// Waits for sound, PCM 16 bit mono at 16 kHz, `core.MIC_CHUNK` bytes at most; it may be empty.
+pub fn Mic.read(m: Mic) -> Vec<u8> needs { Audio } fails { MicStopped } {
+    let read: Option<Vec<u8>> = try { Audio.record_read(m.record, core.MIC_CHUNK.to_i32())? } catch { Thrown {} => .None }
+    let .Some(pcm) = move read else { fail MicStopped {} }
+    move pcm
+}
+
+pub fn Mic.close(move m: Mic) needs { Audio } {
+    let Mic { record } = move m
+    // As the original: a record that cannot stop is released all the same.
+    ignore(try Audio.record_stop(record))
+    Audio.record_release(record)
+}

@@ -1,0 +1,6 @@
+/// Builds and checks the application: the Android classes, the APK, the remote build, the last verification.
+Package {
+    name: "tools"
+    entry: "tools.main"
+    deps: []
+}

@@ -1,0 +1,90 @@
+/// The port of `PcmTest` and `DownsamplerTest`.
+namespace call
+
+fn tone(hz: i64, rate: i64, samples: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..samples {
+        let value = (10000.0 * std.f64.sin(2.0 * std.f64.PI * hz.to_f64() * i.to_f64() / rate.to_f64())).to_i16().to_u16()
+        out.push((value & 0xff).to_u8())
+        out.push((value >> 8).to_u8())
+    }
+    out
+}
+
+/// The mean square, without the edges, where the filter fills and empties.
+fn power(pcm: Vec<i16>) -> f64 {
+    let sum = 0.0
+    for i in 200..pcm.len() - 200 { sum += pcm[i].to_f64() * pcm[i].to_f64() }
+    sum / (pcm.len() - 400).to_f64()
+}
+
+test "R-241 the duration is kept and a 1 kHz sine stays intact" {
+    let filter = Resampler.new()
+    let out = filter.convert(tone(1000, 16000, 16000).view_of())
+    assert out.len() / 2 == 24000 || out.len() / 2 == 23999
+    for i in 0..1600 {
+        let value = (out[2 * i].to_u16() | (out[2 * i + 1].to_u16() << 8)).to_i16().to_f64()
+        let gap = value - 10000.0 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * i.to_f64() / 24000.0)
+        assert gap < 250.0 && gap > -250.0
+    }
+}
+
+test "R-241 two blocks join without a step, and the division truncates toward zero" {
+    let input = tone(1000, 16000, 1000)
+    let filter = Resampler.new()
+    let whole = filter.convert(input.view_of())
+    let split = Resampler.new()
+    let joined = split.convert(input.view_of()[0..682])
+    joined.append_move(split.convert(input.view_of()[682..2000]))
+    assert joined == whole
+    // 0 then -10: the sample at two thirds is -6 (-20 / 3), not -7.
+    let fresh = Resampler.new()
+    assert fresh.convert([0u8, 0u8, 0xf6u8, 0xffu8]) == [0u8, 0u8, 0xfau8, 0xffu8]
+}
+
+test "R-242 R-243 a tone of the voice is kept and one above 8 kHz is removed" {
+    let kept: Vec<i64> = [300, 1000, 3000, 5500]
+    for hz in kept {
+        let filter = Downsampler.new()
+        let level = power(filter.convert(tone(hz, 24000, 8000).view_of()))
+        assert level > 6700.0 * 6700.0 && level < 7400.0 * 7400.0
+    }
+    let removed: Vec<i64> = [8500, 9000, 11000]
+    for hz in removed {
+        let filter = Downsampler.new()
+        assert power(filter.convert(tone(hz, 24000, 8000).view_of())) < 10000.0
+    }
+}
+
+test "R-243 three samples give two, whatever the cut in blocks" {
+    let pcm = tone(1000, 24000, 4000)
+    let filter = Downsampler.new()
+    let whole = filter.convert(pcm.view_of())
+    let fresh = Downsampler.new()
+    assert fresh.convert(tone(440, 24000, 24000).view_of()).len() == 16000
+    let cut = Downsampler.new()
+    let parts: Vec<i16> = []
+    let at: u64 = 0
+    let size: u64 = 1
+    while at < pcm.len() {
+        let length = std.num.min(size * 2, pcm.len() - at)
+        parts.append_move(cut.convert(pcm.view_of()[at..at + length]))
+        at += length
+        size = size % 97 + 1
+    }
+    assert parts == whole
+}
+
+test "R-244 the end gives what the filter still holds, then it starts anew" {
+    let down = Downsampler.new()
+    let pcm: Vec<u8> = Vec.filled(960, 0u8)
+    pcm[958] = 0xffu8
+    pcm[959] = 0x3fu8
+    for value in down.convert(pcm.view_of()) { assert value < 600 && value > -600 }
+    let loud = false
+    for value in down.end() {
+        if value > 3000 { loud = true }
+    }
+    assert loud
+    for value in down.convert(Vec.filled(960, 0u8).view_of()) { assert value == 0 }
+}

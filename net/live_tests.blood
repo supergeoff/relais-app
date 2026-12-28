@@ -1,0 +1,198 @@
+namespace net
+
+/// Reads one whole request: its head and the body that `Content-Length` announces.
+fn read_request(client: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    loop () {
+        if std.sys.Net.recv(client, mut got)? == 0 { break std.text.from_utf8_lossy(got.view_of()) }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let parts = text.split("\r\n\r\n")
+        if parts.len() < 2 { continue() }
+        let length: u64 = 0
+        for line in parts[0].split("\r\n") {
+            if line.starts_with("Content-Length: ") {
+                length = try { std.num.parse_u64(line["Content-Length: ".len()..])? } catch {
+                    std.Malformed {} => 0,
+                    std.Overflow {} => 0,
+                }
+            }
+        }
+        if parts[1].len() >= length { break text.clone() }
+        continue()
+    }
+}
+
+/// Answers one connection per reply, then gives the requests. An empty reply drops the connection.
+fn serve(listener: std.os.Fd, replies: [str]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let requests: Vec<str> = []
+    for reply in replies {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        requests.push(read_request(client)?)
+        std.sys.Net.send(client, std.bytes.of_str(reply).view_of())?
+    }
+    requests
+}
+
+fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+/// A port that nothing listens on.
+fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+fn ok(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// Accepts `count` connections and closes each one once its request is read.
+fn drop_all(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..count {
+        let client = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        let _ = read_request(client)?
+    }
+}
+
+/// Whether a connection that nobody accepted is waiting.
+fn another(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    match move try std.sys.Net.accept(listener) {
+        .Ok(client) => {
+            std.sys.Net.close_quiet(move client)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Sends the requests in turn to a server with these replies.
+fn exchange(replies: [str], requests: [Request]) -> (Vec<Result<Reply, Problem>>, Vec<str>)
+    needs { std.sys.Net, std.tasks.Tasks, Http }
+    fails { std.sys.IoError } {
+    let listener = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let results: Vec<Result<Reply, Problem>> = []
+    let seen: Vec<str> = []
+    scope {
+        let server = fork { try serve(listener, replies) }
+        for r in requests {
+            let url = "http://127.0.0.1:$port${r.url}"
+            results.push(try Http.once(Request { method: r.method, url, bearer: r.bearer.clone(), body: r.body.clone() }))
+        }
+        match std.tasks.Task.join_ok(move server) {
+            .Ok(all) => seen = all.clone(),
+            .Err(error) => fail error,
+        }
+    }
+    (results, seen)
+}
+
+test "R-057 R-058 R-059 R-061 one request with its headers, no redirect and no cookie" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+        let moved = "HTTP/1.1 307 Moved\r\nLocation: /other\r\nSet-Cookie: a=b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let requests = [
+            Request { method: .Post, url: "/a", bearer: .Some("t"), body: .Some("{\"k\":1}") },
+            Request { method: .Get, url: "/b" },
+        ]
+        let (results, seen) = exchange([moved, ok("é")], requests)?
+        assert results[0] is .Ok(Reply { status: 307, .. })
+        assert results[1] is .Ok(Reply { status: 200, .. })
+        if results[1] is .Ok(reply) { assert reply.text == "é" }
+        assert seen[0].starts_with("POST /a HTTP/1.1\r\n")
+        assert seen[0].contains("User-Agent: okhttp/5.3.2\r\n")
+        assert seen[0].contains("Authorization: Bearer t\r\n")
+        assert seen[0].contains("Content-Type: application/json; charset=utf-8\r\n")
+        assert seen[0].ends_with("\r\n\r\n{\"k\":1}")
+        assert seen[1].starts_with("GET /b HTTP/1.1\r\n")
+        for absent in ["Cookie:", "Origin:", "Referer:", "Sec-Fetch-"] {
+            assert !seen[0].contains(absent)
+            assert !seen[1].contains(absent)
+        }
+    }
+}
+
+test "R-062 R-063 a POST or DELETE whose reply is lost is not sent again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+        let requests = [Request { method: .Post, url: "/a", body: .Some("{}") }, Request { method: .Delete, url: "/b" }]
+        // A third connection would leave the server waiting.
+        let (results, seen) = exchange(["", ""], requests)?
+        assert seen.len() == 2
+        for result in results {
+            assert result is .Err(.Unreachable { unsent: false })
+        }
+    }
+}
+
+test "R-063 R-064 a refused connection surely sent nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+        let port = free_port()?
+        let got = try Http.once(Request { method: .Get, url: "http://127.0.0.1:$port/secret" })
+        assert got is .Err(.Unreachable { unsent: true })
+        if got is .Err(problem) { assert "$problem" == "Problem.Unreachable { unsent: true }" }
+    }
+}
+
+test "R-063 cleartext leaves only for 127.0.0.1" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+        for url in ["http://example.invalid/", "http://127.0.0.1.example.invalid/", "http://localhost:1/"] {
+            let got = try Http.once(Request { method: .Get, url: url.clone() })
+            assert got is .Err(.Unreachable { unsent: true })
+        }
+    }
+}
+
+test "R-065 a reply of several megabytes is read whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+        let body = std.text.with_capacity(9_000_000)
+        for _ in 0..900_000u64 { body.push("0123456789") }
+        let (results, _) = exchange([ok(body)], [Request { method: .Get, url: "/" }])?
+        assert results[0] is .Ok(_)
+        if results[0] is .Ok(reply) { assert reply.text.len() == 9_000_000 }
+    }
+}
+
+test "R-060 a request has thirty seconds in all" {
+    let wired = wire(Request { method: .Get, url: "https://host.example/" })?
+    assert wired.timeout.connect_ms == 10_000
+    assert wired.timeout.total_ms == 30_000
+    assert wired.timeout.idle_ms == 30_000
+}
+
+test "the desktop layers give the time, identifiers and the zone name" {
+    assert zone_name(":Europe/Paris") == "Europe/Paris"
+    assert zone_name("/usr/share/zoneinfo/America/New_York") == "America/New_York"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let name = local_zone()
+        provide { net.Time.Live(name), net.Ids.Live, net.Pause.Live } {
+            let before = Time.now()
+            Pause.sleep(20)
+            let after = Time.now()
+            assert after.ticks_ms - before.ticks_ms >= 20
+            assert before.wall_ms > 1_700_000_000_000
+            assert Time.zone() == name && !name.is_empty()
+            assert Time.offset_s(before.wall_ms) % 900 == 0
+            let id = Ids.uuid()
+            assert id.len() == 36 && id != Ids.uuid()
+        }
+    }
+}
+
+test "R-059 R-062 a lost GET leaves once through `once`" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        scope {
+            let server = fork { try drop_all(listener, 1) }
+            assert (try Http.once(Request { method: .Get, url: url.clone() })) is .Err(.Unreachable { unsent: false })
+            assert std.tasks.Task.join_ok(move server) is .Ok
+        }
+        assert !another(listener)?
+    }
+}

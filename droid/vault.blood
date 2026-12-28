@@ -1,0 +1,151 @@
+/// The account session in `filesDir/session`, in the format of version 2.3: the IV, then the AES-GCM output.
+namespace droid
+
+priv const CIPHER: str = "javax/crypto/Cipher"
+priv const SPEC: str = "android/security/keystore/KeyGenParameterSpec$$Builder"
+priv const KEY_STORE: str = "java/security/KeyStore"
+priv const IV_BYTES: i32 = 12
+priv const TAG_BITS: i32 = 128
+priv const ALIAS: str = "session"
+
+/// The encryption of the session, a failure of which is never a missing session.
+priv shareable service Cipher {
+    /// Nothing when the bytes were not sealed with this key, or were damaged since.
+    fn open(bytes: [u8]) -> Option<Vec<u8>> fails { account.NotKept };
+    fn seal(bytes: [u8]) -> Vec<u8> fails { account.NotKept };
+}
+
+pub layer Vault.Live: account.Store needs { Java, std.sys.Fs } {
+    fn load() -> Option<account.Stored> fails { account.NotKept } {
+        provide { Cipher.Keystore } { load_session(session_path())? }
+    }
+    fn save(value: account.Stored) fails { account.NotKept } {
+        provide { Cipher.Keystore } { save_session(session_path(), value)? }
+    }
+    fn clear() {
+        // A removal that fails is ignored, as version 2.3 does at sign-out: the app goes on.
+        try { clear_session(session_path())? } catch { std.sys.IoError { .. } => log_error("java.io.IOException") }
+    }
+}
+
+priv fn session_path() -> str needs { Java } {
+    scoped() {
+        try {
+            let dir = obj(Java.app(), "android/content/Context.getFilesDir()Ljava/io/File;", [])?
+            "${Java.text(obj(dir, "java/io/File.getPath()Ljava/lang/String;", [])?)}/session"
+        } catch { e => died(e) }
+    }
+}
+
+priv fn load_session(path: str) -> Option<account.Stored> needs { Cipher, std.sys.Fs } fails { account.NotKept } {
+    let bytes: Vec<u8> = try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => fail account.NotKept {} }
+    if bytes.len() < (IV_BYTES + TAG_BITS / 8).to_u64() { return .None }
+    let .Some(plain) = Cipher.open(bytes)? else { return .None }
+    let .Some(text) = (try std.bytes.to_str(plain)).ok() else { return .None }
+    account.Stored.parse(text)
+}
+
+priv fn save_session(path: str, value: account.Stored) needs { Cipher, std.sys.Fs } fails { account.NotKept } {
+    let json = value.to_json()
+    let sealed = Cipher.seal(json)?
+    try { write_durably(path, sealed)? } catch { std.sys.IoError { .. } => fail account.NotKept {} }
+}
+
+/// The new content is there after a stop, or the old one: never a part of it.
+priv fn write_durably(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory: str = path[0..(path.rfind("/") ?? 0)].clone()
+    std.sys.Fs.make_dir_all(directory)?
+    // A fixed name: what a stop leaves behind is found and removed.
+    let temporary = "${path}.tmp"
+    defer { let _ = try std.sys.Fs.remove(temporary) }
+    let fd = std.sys.Fs.open(temporary, .Truncate)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e.clone() }
+    std.sys.Fs.rename(temporary, path)?
+    // The rename itself lasts only once the directory is on the disk.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory))?
+}
+
+priv fn clear_session(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in [path.clone(), "${path}.tmp"] {
+        if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+    }
+}
+
+/// The key `session` of the Android Keystore, which never gives its bytes.
+priv layer Cipher.Keystore: Cipher needs { Java } {
+    fn open(bytes: [u8]) -> Option<Vec<u8>> fails { account.NotKept } {
+        let done: Result<Option<Vec<u8>>, account.NotKept> = scoped() { try { .Ok(decrypt(bytes)?) } catch { Thrown {} => .Err(account.NotKept {}) } }
+        match move done { .Ok(out) => out, .Err(e) => fail e }
+    }
+    fn seal(bytes: [u8]) -> Vec<u8> fails { account.NotKept } {
+        let done: Result<Vec<u8>, account.NotKept> = scoped() { try { .Ok(encrypt(bytes)?) } catch { Thrown {} => .Err(account.NotKept {}) } }
+        match move done { .Ok(out) => out, .Err(e) => fail e }
+    }
+}
+
+priv fn cipher() -> Obj needs { Java } fails { Thrown } {
+    Java.static_call("$CIPHER.getInstance(Ljava/lang/String;)L$CIPHER;", [.Text { s: "AES/GCM/NoPadding" }])?.as_obj()
+}
+
+priv fn decrypt(bytes: [u8]) -> Option<Vec<u8>> needs { Java } fails { Thrown } {
+    let c = cipher()?
+    let data: Vec<u8> = bytes.to_vec()
+    let spec = Java.make("javax/crypto/spec/GCMParameterSpec(I[BII)", [.Int { v: TAG_BITS }, .Bytes { b: data.clone() }, .Int { v: 0 }, .Int { v: IV_BYTES }])?
+    unit(c, "$CIPHER.init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V", [.Int { v: 2 }, .Obj { o: key()? }, .Obj { o: spec }])?
+    let length = data.len().to_i32() - IV_BYTES
+    try {
+        let out = obj(c, "$CIPHER.doFinal([BII)[B", [.Bytes { b: data }, .Int { v: IV_BYTES }, .Int { v: length }])?
+        .Some(Java.bytes(out))
+    } catch {
+        e => if e.class == "javax.crypto.AEADBadTagException" { .None } else { fail Thrown { class: e.class.clone() } }
+    }
+}
+
+priv fn encrypt(bytes: [u8]) -> Vec<u8> needs { Java } fails { Thrown } {
+    let c = cipher()?
+    // The Keystore refuses an IV chosen by the caller: the cipher draws it.
+    unit(c, "$CIPHER.init(ILjava/security/Key;)V", [.Int { v: 1 }, .Obj { o: key()? }])?
+    let out: Vec<u8> = Java.bytes(obj(c, "$CIPHER.getIV()[B", [])?)
+    let sealed: Vec<u8> = Java.bytes(obj(c, "$CIPHER.doFinal([B)[B", [.Bytes { b: bytes.to_vec() }])?)
+    out.append_move(sealed)
+    out
+}
+
+/// The key of the session, or a new one when there is none or it cannot be read any more.
+priv fn key() -> Obj needs { Java } fails { Thrown } {
+    let store = Java.static_call("$KEY_STORE.getInstance(Ljava/lang/String;)L$KEY_STORE;", [.Text { s: "AndroidKeyStore" }])?.as_obj()
+    unit(store, "$KEY_STORE.load(Ljava/security/KeyStore$$LoadStoreParameter;)V", [.Obj { o: NULL }])?
+    let kept: Obj = try {
+        obj(store, "$KEY_STORE.getKey(Ljava/lang/String;[C)Ljava/security/Key;", [.Text { s: ALIAS.clone() }, .Obj { o: NULL }])?
+    } catch {
+        e => if e.class == "java.security.UnrecoverableKeyException" { NULL } else { fail Thrown { class: e.class.clone() } }
+    }
+    if kept.is_null() { new_key()? } else { kept }
+}
+
+/// AES 256 in GCM without padding, to encrypt and decrypt, without any authentication of the user.
+priv fn new_key() -> Obj needs { Java } fails { Thrown } {
+    let builder = Java.make("$SPEC(Ljava/lang/String;I)", [.Text { s: ALIAS.clone() }, .Int { v: 3 }])?
+    let _ = obj(builder, "$SPEC.setBlockModes([Ljava/lang/String;)L$SPEC;", [.Obj { o: strings("GCM")? }])?
+    let _ = obj(builder, "$SPEC.setEncryptionPaddings([Ljava/lang/String;)L$SPEC;", [.Obj { o: strings("NoPadding")? }])?
+    let _ = obj(builder, "$SPEC.setKeySize(I)L$SPEC;", [.Int { v: 256 }])?
+    let spec = obj(builder, "$SPEC.build()Landroid/security/keystore/KeyGenParameterSpec;", [])?
+    let generator = Java.static_call("javax/crypto/KeyGenerator.getInstance(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;", [.Text { s: "AES" }, .Text { s: "AndroidKeyStore" }])?.as_obj()
+    unit(generator, "javax/crypto/KeyGenerator.init(Ljava/security/spec/AlgorithmParameterSpec;)V", [.Obj { o: spec }])?
+    obj(generator, "javax/crypto/KeyGenerator.generateKey()Ljavax/crypto/SecretKey;", [])?
+}
+
+/// A `String[]` of one.
+priv fn strings(value: str) -> Obj needs { Java } fails { Thrown } {
+    let item = Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: value.clone() }])?
+    Java.new_array("java/lang/String", [item])?
+}

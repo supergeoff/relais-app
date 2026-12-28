@@ -1,0 +1,49 @@
+/// The offsets of the few time zones that the scenarios name, with their summer time since 2007.
+namespace bench
+
+/// Days from 1970-01-01 to this date.
+fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = (month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn year_of(days: i64) -> i64 {
+    let year: i64 = 1970 + days / 365
+    while days_of(year, 1, 1) > days { year -= 1 }
+    year
+}
+
+/// The day of the first Sunday on or after this one.
+fn sunday_from(days: i64) -> i64 { days + (7 - (days + 4) % 7) % 7 }
+
+fn utc_s(days: i64, hour: i64) -> i64 { days * 86400 + hour * 3600 }
+
+/// The offset from UTC in seconds. An unknown zone traps: a scenario that names one needs its rule here.
+pub fn zone_offset_s(zone: str, wall_ms: i64) -> i64 {
+    let at = wall_ms / 1000
+    let year = year_of(at / 86400)
+    if zone == "UTC" || zone == "Z" {
+        0
+    } else if zone == "Asia/Kolkata" {
+        19800
+    } else if zone == "Europe/Paris" {
+        let from = utc_s(sunday_from(days_of(year, 3, 25)), 1)
+        let to = utc_s(sunday_from(days_of(year, 10, 25)), 1)
+        if at >= from && at < to { 7200 } else { 3600 }
+    } else if zone == "America/New_York" {
+        let from = utc_s(sunday_from(days_of(year, 3, 8)), 7)
+        let to = utc_s(sunday_from(days_of(year, 11, 1)), 6)
+        if at >= from && at < to { -14400 } else { -18000 }
+    } else {
+        assert zone == "Pacific/Auckland"
+        // Summer ends in April and starts again in September, at 2:00 and 3:00 local time of a Sunday.
+        let from = utc_s(sunday_from(days_of(year, 4, 1)), -10)
+        let to = utc_s(sunday_from(days_of(year, 9, 24)), -10)
+        if at >= from && at < to { 43200 } else { 46800 }
+    }
+}

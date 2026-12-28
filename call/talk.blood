@@ -1,0 +1,1626 @@
+/// Ties a [Call] to one conversation of Open WebUI at a time: it writes what is said, gives the delegated
+/// requests to the chat model and plays the voice. It is the class `Conversation` of the original, as a state
+/// machine: it owns the call, and all its waits are jobs or timers.
+///
+/// Order. An action changes the state at once. What the original queued for the coroutine of the caller goes
+/// out in `out`. A job is one or several requests in sequence, run by a task; its result comes back as an
+/// event. The writes run one after the other, in their order; the delegations too.
+namespace call.talk
+
+/// What the badge is told about one take.
+@derive(Eq)
+pub enum TurnEvent {
+    /// The conversation exists, or its title changed.
+    Current { id: str, title: str }
+    /// The voice of this take starts or stops being heard.
+    Spoken { on: bool }
+    Working
+    Approval
+    /// Nothing more comes for this take: a newer one took its place, or the conversation closed.
+    Replaced
+    Answer { text: str }
+    Failed { failure: link.Failure }
+}
+
+/// The model of a new conversation: the one that was chosen, else the default one of the server.
+pub shareable service ModelChoice {
+    fn model() -> str fails { net.Problem };
+}
+
+/// Requests made by a task. Each case holds all that [run] needs.
+pub enum Job {
+    /// Writes the question of a take, in a new conversation when there is none.
+    Ask { chat_id: Option<str>, text: str, voice: std.json.Value }
+    /// Reads a chat again.
+    Read { chat_id: str }
+    /// Titles a new chat.
+    Title { chat_id: str, model: str, text: str }
+    /// Writes what the voice said.
+    Reply { chat_id: str, text: str, voice: std.json.Value, parent_id: str }
+    /// Merges into the voice of a message.
+    Save { chat_id: str, message_id: str, voice: std.json.Value }
+    /// The message of a work, before it is stopped.
+    Message { chat_id: str, message_id: str }
+    /// Stops the answers of a chat, within 15 s.
+    Stop { chat_id: str }
+    /// Asks the chat model to answer a question.
+    Submit { chat_id: str, message_id: str }
+    /// One reading of an answer followed.
+    Poll { follow: webui.Follow }
+}
+
+/// The question as written.
+pub enum Question {
+    Created { added: webui.Added, model: str }
+    Added { added: webui.Added }
+    /// The chat answers with several models: nothing was written.
+    Several
+}
+
+/// What [run] gives back.
+pub enum Done {
+    Asked { result: Result<Question, net.Problem> }
+    Read { chat: Option<std.json.Value> }
+    Titled
+    Replied { result: Result<str, net.Problem> }
+    Saved
+    Message { message: Option<std.json.Value> }
+    Stopped { result: Result<bool, net.Problem> }
+    Submitted { result: Result<webui.AskResult, net.Problem> }
+    Polled { result: Result<webui.Polled, net.Problem> }
+}
+
+pub enum Event {
+    Call { event: call.Event }
+    Job { id: u64, done: Done }
+    /// The speaker has played its queue to the end.
+    SpeakerIdle
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Asks [open_auth] for this chat, then opens the voice link. It answers with `call.Event.Ready` or `.Refused`.
+    Open { link: u64, chat_id: Option<str> }
+    Send { link: u64, command: call.Command }
+    Close { link: u64 }
+    /// Answers `call.Take` for the ticket of [Talk.end_take].
+    Taken { ticket: u64, take: call.Take }
+    /// Runs [run] in a task. The result comes back with the same number.
+    Job { id: u64, job: Job }
+    /// The result of this job no longer matters.
+    Forget { id: u64 }
+    After { ms: i64, id: u64 }
+    Turn { turn: u64, event: TurnEvent }
+    /// Nothing more comes for this turn.
+    TurnOver { turn: u64 }
+    /// Each event of the call, once the sound knows it and before the conversation handles it.
+    Heard { event: call.CallEvent }
+    /// The delegated work of a chat waits for an approval, whether or not anyone listens.
+    Approval { chat_id: str }
+    /// The end of [Talk.close].
+    Closed
+}
+
+priv const KEPT_TURNS: u64 = 20
+/// How long [Talk.close] waits for what is being written.
+priv const CLOSING_MS: i64 = 5000
+/// How long a stop may take, its requests included.
+priv const STOP_MS: i64 = 15000
+/// The timers of the conversation are numbered above those of the call.
+priv const OWN: u64 = 1u64 << 62
+
+priv const BACKEND_FAILED: str = "The backend request did not complete successfully."
+
+struct Thread {
+    id: Option<str>
+    title: Option<str> = .None
+}
+
+/// The reading of the answer of a delegated turn: a job under way, a wait, or neither while the chat is read.
+struct Follower {
+    serial: u64
+    job: u64 = 0
+    timer: u64 = 0
+    approval: bool = false
+    follow: Option<webui.Follow> = .None
+    /// An end that is told once the chat was read again.
+    progress: Option<webui.Progress> = .None
+}
+
+struct Turn {
+    n: u64
+    number: u64
+    text: str
+    item_id: str
+    thread: u64
+    /// Among the turns kept.
+    listed: bool = true
+    /// Nothing more goes out.
+    closed: bool = false
+    /// Set once the writing of the question is over, to nothing if it could not be written.
+    written: Option<Option<webui.Added>> = .None
+    asked: bool = false
+    muted: bool = false
+    ended: bool = false
+    titling: bool = false
+    awaiting_voice: bool = false
+    /// The delegation, once the voice made one.
+    call_id: Option<str> = .None
+    /// The message of the chat model.
+    message_id: Option<str> = .None
+    follower: Option<Follower> = .None
+    /// The calls lost before this delegation: once one more is, its result can no longer be said.
+    calls: u64 = 0
+    /// The replies of the voice still to be written.
+    writing: u64 = 0
+    /// What the voice said about the delegated work, until its message exists.
+    speech: Vec<u64> = []
+}
+
+struct Said { item_id: str, text: str }
+
+/// One response of the voice.
+struct Voice {
+    n: u64
+    id: str
+    turn: Option<u64>
+    delegated_work: bool
+    follow_up: bool
+    /// Still a response of the call under way.
+    live: bool = true
+    texts: Vec<Said> = []
+    delegated: bool = false
+    done: bool = false
+    silenced: bool = false
+    interrupted: bool = false
+    /// The samples heard when its sound started, while it is being heard.
+    base: Option<i64> = .None
+    samples: i64 = 0
+    /// Its sound was played, cut or ignored.
+    finished: bool = false
+    /// The chat and the message.
+    written_to: Option<(str, str)> = .None
+}
+
+/// What follows the writing of a reply.
+enum Then {
+    Nothing
+    Direct { completed: bool, text: str }
+    /// A reply cut by the loss of the call.
+    Reported { lost: link.Failure, text: str }
+}
+
+/// What follows a reading of a chat, or a place in the queue of writes.
+@derive(Copy)
+enum Next {
+    Nothing
+    Asked { turn: u64 }
+    Titled { turn: u64 }
+    Follower { turn: u64, serial: u64 }
+    Delegation
+    FirstFlush
+    LastFlush
+}
+
+enum Write {
+    Ask { turn: u64 }
+    Reply { turn: u64, voice: u64, chat_id: str, text: str, meta: std.json.Value, cut: bool, then: Then }
+    Save { chat_id: str, message_id: str, meta: std.json.Value }
+    Read { thread: u64, tell: Option<u64>, next: Next }
+    Marker { next: Next }
+}
+
+struct Flying { job: u64, write: Write }
+
+@derive(Copy)
+struct Titling { job: u64, turn: u64 }
+
+@derive(Copy, Eq)
+enum Stage { Waiting, Reading, Freshening, Stopping, Flushing, Submitting }
+
+struct Delegation {
+    turn: u64
+    previous: Option<u64>
+    stage: Stage = .Waiting
+    job: u64 = 0
+    /// The end of the time given to a stop.
+    timer: u64 = 0
+    /// The answer of a previous work that was already complete.
+    text: str = ""
+}
+
+enum Pending {
+    Heard { event: call.CallEvent }
+    Idle
+}
+
+pub struct Talk {
+    pub call: call.Call
+    /// The speaker that the conversation sees.
+    pub sound: call.Sound
+    priv threads: Vec<Thread>
+    priv thread: u64
+    priv turns: Vec<Turn>
+    priv voices: Vec<Voice>
+    priv playing: Option<u64>
+    priv cut: Option<u64>
+    priv lost_calls: u64
+    priv working: Option<u64>
+    priv voice_model: str
+    priv call_uuid: str
+    /// What the call told and is still to be handled, in order.
+    priv pending: std.VecDeque<Pending>
+    priv writes: std.VecDeque<Write>
+    priv flying: Option<Flying>
+    priv titles: Vec<Titling>
+    priv delegations: Vec<Delegation>
+    priv closing: bool
+    priv over: bool
+    priv close_timer: u64
+    priv last: u64
+}
+
+pub fn Talk.new(chat_id: Option<str>, mut out: Vec<Effect>) -> Talk needs { call.Speaker } {
+    let writes = std.VecDeque.new<Write>()
+    writes.push_back(.Read { thread: 0, tell: .None, next: .Nothing })
+    let t = Talk {
+        call: call.Call.new(),
+        sound: call.Sound.new(),
+        threads: [Thread { id: chat_id.clone() }],
+        thread: 0,
+        turns: [],
+        voices: [],
+        playing: .None,
+        cut: .None,
+        lost_calls: 0,
+        working: .None,
+        voice_model: "",
+        call_uuid: "",
+        pending: std.VecDeque.new(),
+        writes,
+        flying: .None,
+        titles: [],
+        delegations: [],
+        closing: false,
+        over: false,
+        close_timer: 0,
+        last: 0,
+    }
+    t.pump(mut out)
+    t
+}
+
+pub fn Talk.step(mut t: Talk, move event: Event, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    match move event {
+        .Call { event: heard } => {
+            let effects: Vec<call.Effect> = []
+            t.call.step(move heard, now, mut effects)
+            t.relay(move effects, mut out)
+        }
+        .Job { id, done } => t.finished_job(id, move done, now, mut out)
+        .SpeakerIdle => t.pending.push_back(.Idle)
+        .Timer { id } => t.on_timer(id, now, mut out)
+    }
+    t.drain(now, mut out)
+}
+
+/// The conversation under way, once it exists.
+pub fn Talk.chat_id(t: Talk) -> Option<str> { t.threads[t.thread].id.clone() }
+
+/// Leaves for another conversation, or a new one. The call closes; works go on.
+pub fn Talk.select(mut t: Talk, chat_id: Option<str>, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    if t.closing { return }
+    t.stop_voices(true, now, mut out)
+    t.close_link(now, mut out)
+    // The loss of the call is still about the conversation left.
+    t.handle_pending(now, mut out)
+    t.threads.push(Thread { id: chat_id.clone() })
+    t.thread = t.threads.len() - 1
+    t.call.context = []
+    t.writes.push_back(.Read { thread: t.thread, tell: .None, next: .Nothing })
+    t.drain(now, mut out)
+}
+
+/// Follows a take that was understood, under a number chosen by the caller.
+pub fn Talk.take(mut t: Talk, turn: u64, text: str, last_item_id: str, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    if t.closing {
+        out.push(.Turn { turn, event: .Failed { failure: .VoiceUnavailable } })
+        out.push(.TurnOver { turn })
+        return
+    }
+    // A take without any response under way is given up: its question stays in the chat.
+    for i in 0..t.turns.len() {
+        if !t.turns[i].listed || !t.turns[i].asked || t.turns[i].call_id is .Some(_) || t.turns[i].writing != 0 { continue }
+        let n = t.turns[i].n
+        if !t.responding(n) { t.end(n, .Some(.Replaced), mut out) }
+    }
+    t.cut = .None
+    let n = t.number()
+    t.turns.push(Turn { n, number: turn, text: text.clone(), item_id: last_item_id.clone(), thread: t.thread })
+    t.trim()
+    t.writes.push_back(.Ask { turn: n })
+    t.drain(now, mut out)
+}
+
+/// The sound stops. Nothing is cancelled: the answer is still written and shown.
+pub fn Talk.mute(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    if t.over { return }
+    let voice = t.playing
+    if voice is .None { voice = t.cut }
+    if voice is .None {
+        for v in t.voices {
+            if v.live && !v.done { voice = .Some(v.n) }
+        }
+    }
+    let id: Option<str> = .None
+    let played: i64 = 0
+    if voice is .Some(n) {
+        let i = t.voice_at(n)
+        id = .Some(t.voices[i].id.clone())
+        if t.voices[i].base is .Some(base) { played = t.sound.played_samples() - base }
+    }
+    t.call.mute(id, played, now)
+    if t.playing is .Some(n) {
+        t.cut = .Some(n)
+    } else {
+        // Even once all is heard by the count: an output behind it must end its voice too.
+        t.sound.stop()
+    }
+    t.stop_voices(false, now, mut out)
+    t.drain(now, mut out)
+}
+
+/// A new take starts: the voice of the earlier ones is cancelled. Their delegated work goes on.
+pub fn Talk.interrupt(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    if t.over { return }
+    t.stop_voices(true, now, mut out)
+    t.drain(now, mut out)
+}
+
+/// Cancels the voice, then keeps what was said, within 5 s. `Effect.Closed` tells the end.
+pub fn Talk.close(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    if t.over { out.push(.Closed) }
+    if t.closing { return }
+    t.closing = true
+    t.stop_voices(true, now, mut out)
+    t.close_link(now, mut out)
+    t.handle_pending(now, mut out)
+    t.writes.push_back(.Marker { next: .FirstFlush })
+    t.drain(now, mut out)
+    if !t.over {
+        t.close_timer = OWN + t.number()
+        out.push(.After { ms: CLOSING_MS, id: t.close_timer })
+    }
+}
+
+/// The methods of [call.Call] for the phone: their effects become those of the conversation.
+pub fn Talk.start_take(mut t: Talk, now: net.Now, mut out: Vec<Effect>) -> i64 needs { call.Speaker, net.Ids } {
+    let effects: Vec<call.Effect> = []
+    let before = t.call.start_take(now, mut effects)
+    t.relay(move effects, mut out)
+    t.drain(now, mut out)
+    before
+}
+
+pub fn Talk.audio(mut t: Talk, pcm16k: [u8], now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    let effects: Vec<call.Effect> = []
+    t.call.audio(pcm16k, now, mut effects)
+    t.relay(move effects, mut out)
+    t.drain(now, mut out)
+}
+
+pub fn Talk.end_take(mut t: Talk, now: net.Now, mut out: Vec<Effect>) -> u64 needs { call.Speaker, net.Ids } {
+    let effects: Vec<call.Effect> = []
+    let ticket = t.call.end_take(now, mut effects)
+    t.relay(move effects, mut out)
+    t.drain(now, mut out)
+    ticket
+}
+
+pub fn Talk.discard(mut t: Talk, now: net.Now, mut out: Vec<Effect>) -> bool needs { call.Speaker, net.Ids } {
+    let effects: Vec<call.Effect> = []
+    let closed = t.call.discard(now, mut effects)
+    t.relay(move effects, mut out)
+    t.drain(now, mut out)
+    closed
+}
+
+pub fn Talk.close_call(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    t.close_link(now, mut out)
+    t.drain(now, mut out)
+}
+
+/// What a lost call means for the badge: only a loss of the network is told as such.
+pub fn call_failure(cause: Option<call.Cause>) -> link.Failure {
+    let .Some(known) = cause else { return .VoiceUnavailable }
+    match known {
+        .SeveralModels => .ModelFailed
+        .Net { problem } => match problem {
+            .SessionExpired => .SessionExpired
+            .Unreachable { .. } => .NoNetwork
+            .Server { .. } | .Broken => .VoiceUnavailable
+        }
+        .Bridge { loss, .. } => if loss == .Network { .NoNetwork } else { .VoiceUnavailable }
+        .Broken => .VoiceUnavailable
+    }
+}
+
+fn failure_of(problem: net.Problem) -> link.Failure {
+    match problem {
+        .SessionExpired => .SessionExpired
+        .Unreachable { .. } => .NoNetwork
+        .Server { .. } | .Broken => .ModelFailed
+    }
+}
+
+/// Runs in a task.
+pub fn run(job: Job) -> Done needs { webui.Web, ModelChoice } {
+    match job {
+        .Ask { chat_id, text, voice } => .Asked { result: try question(chat_id, text, voice) }
+        .Read { chat_id } => .Read { chat: (try webui.chat(chat_id)).ok() }
+        .Title { chat_id, model, text } => {
+            webui.title(chat_id, model, text)
+            .Titled
+        }
+        .Reply { chat_id, text, voice, parent_id } =>
+            .Replied { result: try webui.add_message(chat_id, "assistant", text, voice, .Some(parent_id.clone())) }
+        .Save { chat_id, message_id, voice } => {
+            // A refresh or a voice that cannot be saved changes nothing for the badge.
+            match try webui.save_voice(chat_id, message_id, voice) {
+                .Ok(_) | .Err(_) => ()
+            }
+            .Saved
+        }
+        .Message { chat_id, message_id } => .Message { message: last_message(chat_id, message_id) }
+        .Stop { chat_id } => .Stopped { result: try stopped(chat_id) }
+        .Submit { chat_id, message_id } => .Submitted { result: try webui.ask(chat_id, message_id) }
+        .Poll { follow } => .Polled { result: try follow.clone().poll() }
+    }
+}
+
+fn question(chat_id: Option<str>, text: str, voice: std.json.Value) -> Question needs { webui.Web, ModelChoice } fails { net.Problem } {
+    let .Some(id) = chat_id else {
+        let model = ModelChoice.model()?
+        let added = webui.create(text, voice, model)?
+        return .Created { added, model }
+    }
+    if webui.has_several_models(webui.chat(id)?) { return .Several }
+    let message_id = webui.add_message(id, "user", text, voice, .None)?
+    .Added { added: webui.Added { chat_id: id.clone(), message_id } }
+}
+
+/// The end of the thread of a message, nothing when the chat cannot be read.
+fn last_message(chat_id: str, message_id: str) -> Option<std.json.Value> needs { webui.Web } {
+    match try webui.chat(chat_id) {
+        .Ok(chat) => {
+            let thread = webui.branch(chat, .Some(message_id.clone()))
+            if thread.is_empty() { .None } else { .Some(thread[thread.len() - 1].clone()) }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// True once the server shows the answers of the chat stopped.
+fn stopped(chat_id: str) -> bool needs { webui.Web } fails { net.Problem } {
+    let .Some(stop) = webui.cancel(chat_id)? else { return false }
+    loop {
+        match try stop.settled() {
+            .Ok(settled) => if settled { return true }
+            .Err(problem) => match problem {
+                .Server { .. } | .Unreachable { .. } => return false
+                .SessionExpired | .Broken => fail problem
+            }
+        }
+        if net.Time.now().ticks_ms >= stop.deadline_ms { return false }
+        net.Pause.sleep(std.num.min(500, stop.deadline_ms - net.Time.now().ticks_ms))
+        if net.Time.now().ticks_ms >= stop.deadline_ms { return false }
+    }
+}
+
+pub struct Opening { pub auth: call.Auth, pub access_ends_s: Option<i64> }
+
+/// What a call is opened with. Runs in a task.
+pub fn open_auth(chat_id: Option<str>) -> Opening needs { webui.Web, ModelChoice } fails { call.Cause } {
+    let opening: Option<Opening> = try {
+        opening_of(chat_id)?
+    } catch {
+        problem => fail call.Cause.Net { problem },
+    }
+    let .Some(found) = move opening else { fail call.Cause.SeveralModels }
+    found
+}
+
+/// Nothing for a chat that answers with several models.
+fn opening_of(chat_id: Option<str>) -> Option<Opening> needs { webui.Web, ModelChoice } fails { net.Problem } {
+    let token = account.Session.token(300)?
+    let access_ends_s = account.Session.ends_at()
+    let .Some(target) = webui.call_target(chat_id.clone(), ModelChoice.model()?)? else { return .None }
+    .Some(Opening {
+        auth: call.Auth {
+            server: account.Session.server()?,
+            token,
+            model_id: target.model.clone(),
+            chat_id: chat_id.clone(),
+            machine_id: target.machine.clone(),
+        },
+        access_ends_s,
+    })
+}
+
+fn Talk.number(mut t: Talk) -> u64 {
+    t.last += 1
+    t.last
+}
+
+fn Talk.launch(mut t: Talk, move job: Job, mut out: Vec<Effect>) -> u64 {
+    let id = t.number()
+    out.push(.Job { id, job })
+    id
+}
+
+fn Talk.turn_at(t: Talk, n: u64) -> u64 {
+    for i in 0..t.turns.len() {
+        if t.turns[i].n == n { return i }
+    }
+    // A turn is only dropped once nothing refers to it.
+    assert false
+    0
+}
+
+fn Talk.voice_at(t: Talk, n: u64) -> u64 {
+    for i in 0..t.voices.len() {
+        if t.voices[i].n == n { return i }
+    }
+    assert false
+    0
+}
+
+/// The response of this id in the call under way.
+fn Talk.live_voice(t: Talk, id: str) -> Option<u64> {
+    for i in 0..t.voices.len() {
+        if t.voices[i].live && t.voices[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a response of this turn is under way.
+fn Talk.responding(t: Talk, turn: u64) -> bool {
+    for voice in t.voices {
+        if voice.live && voice.turn == .Some(turn) && !voice.done { return true }
+    }
+    false
+}
+
+/// The last turn kept that heard this item.
+fn Talk.of_item(t: Talk, item_id: Option<str>) -> Option<u64> {
+    let .Some(item) = item_id else { return .None }
+    let found: Option<u64> = .None
+    for turn in t.turns {
+        if turn.listed && turn.item_id == item { found = .Some(turn.n) }
+    }
+    found
+}
+
+/// Keeps 20 turns, then forgets the turns and responses that nothing refers to.
+fn Talk.trim(mut t: Talk) {
+    let count: u64 = 0
+    for turn in t.turns {
+        if turn.listed { count += 1 }
+    }
+    for turn in mut t.turns {
+        if count <= KEPT_TURNS { break }
+        if !turn.listed { continue }
+        if !turn.ended { break }
+        turn.listed = false
+        count -= 1
+    }
+    let voices: Vec<Voice> = std.mem.take(mut t.voices)
+    voices.reverse()
+    while (try voices.pop()).ok() is .Some(voice) {
+        if voice.live || t.refers_to_voice(voice.n) { t.voices.push(move voice) }
+    }
+    let turns: Vec<Turn> = std.mem.take(mut t.turns)
+    turns.reverse()
+    while (try turns.pop()).ok() is .Some(turn) {
+        if turn.listed || !turn.closed || t.refers_to_turn(turn.n) { t.turns.push(move turn) }
+    }
+}
+
+fn Talk.refers_to_voice(t: Talk, n: u64) -> bool {
+    if t.playing == .Some(n) || t.cut == .Some(n) { return true }
+    for turn in t.turns {
+        if turn.speech.contains(n) { return true }
+    }
+    for i in 0..t.writes.len() {
+        if t.writes.get(i) is .Some(write) && write is .Reply { voice, .. } && voice == n { return true }
+    }
+    if t.flying is .Some(flying) && flying.write is .Reply { voice, .. } && voice == n { return true }
+    false
+}
+
+fn Talk.refers_to_turn(t: Talk, n: u64) -> bool {
+    if t.working == .Some(n) { return true }
+    for voice in t.voices {
+        if voice.turn == .Some(n) { return true }
+    }
+    for delegation in t.delegations {
+        if delegation.turn == n || delegation.previous == .Some(n) { return true }
+    }
+    false
+}
+
+/// The effects of the call become those of the conversation; what it tells waits for the end of the action.
+fn Talk.relay(mut t: Talk, move effects: Vec<call.Effect>, mut out: Vec<Effect>) {
+    effects.reverse()
+    while (try effects.pop()).ok() is .Some(effect) {
+        match effect {
+            .Open { link } => out.push(.Open { link, chat_id: t.chat_id() })
+            .Send { link, command } => out.push(.Send { link, command: command.clone() })
+            .Close { link } => out.push(.Close { link })
+            .After { ms, id } => out.push(.After { ms, id })
+            .Tell { event } => t.pending.push_back(.Heard { event: event.clone() })
+            .Taken { ticket, take } => out.push(.Taken { ticket, take: take.clone() })
+        }
+    }
+}
+
+fn Talk.close_link(mut t: Talk, now: net.Now, mut out: Vec<Effect>) {
+    let effects: Vec<call.Effect> = []
+    t.call.close(now, mut effects)
+    t.relay(move effects, mut out)
+}
+
+fn Talk.playback_idle(mut t: Talk, id: str, now: net.Now, mut out: Vec<Effect>) {
+    let effects: Vec<call.Effect> = []
+    t.call.playback_idle(id, now, mut effects)
+    t.relay(move effects, mut out)
+}
+
+fn Talk.result(mut t: Talk, call_id: str, status: str, answer: str, speak: bool, now: net.Now, mut out: Vec<Effect>) {
+    let effects: Vec<call.Effect> = []
+    t.call.result(call_id, status, answer, speak, now, mut effects)
+    t.relay(move effects, mut out)
+}
+
+fn Talk.handle_pending(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    loop {
+        // What was counted as heard at once is told as an end of the queue.
+        while t.sound.idles > 0 {
+            t.sound.idles -= 1
+            t.pending.push_back(.Idle)
+        }
+        let taken: Option<Pending> = t.pending.pop_front()
+        let .Some(next) = move taken else { break }
+        if t.over { continue }
+        match move next {
+            .Heard { event } => {
+                let _ = t.sound.heard(event)
+                out.push(.Heard { event: event.clone() })
+                t.receive(event, now, mut out)
+            }
+            .Idle => {
+                if t.playing is .Some(n) && t.voices[t.voice_at(n)].done { t.finish_playback(n, now, mut out) }
+            }
+        }
+    }
+}
+
+/// Goes on with all that waits: what the call told, the writes, then the delegations.
+fn Talk.drain(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    loop {
+        t.handle_pending(now, mut out)
+        t.pump(mut out)
+        t.delegate(mut out)
+        if t.pending.is_empty() && t.sound.idles == 0 { break }
+    }
+}
+
+/// Starts the next write, once the one before is over.
+fn Talk.pump(mut t: Talk, mut out: Vec<Effect>) {
+    while !t.over && t.flying is .None {
+        let next: Option<Write> = t.writes.pop_front()
+        let .Some(write) = move next else { break }
+        t.start(move write, mut out)
+    }
+}
+
+fn Talk.start(mut t: Talk, move write: Write, mut out: Vec<Effect>) {
+    match move write {
+        .Ask { turn } => {
+            let i = t.turn_at(turn)
+            // The call that heard the take is gone, by a cut or for another conversation: nothing to write.
+            if !t.call.knows(t.turns[i].item_id) {
+                t.fail_turn(turn, .VoiceUnavailable, mut out)
+                t.turns[i].written = .Some(.None)
+                return
+            }
+            let voice = object(
+                ["call_id", "input_item_id", "model"],
+                [string(t.call_uuid), string(t.turns[i].item_id), string(t.voice_model)],
+            )
+            let chat_id = t.threads[t.turns[i].thread].id.clone()
+            let job = t.launch(.Ask { chat_id, text: t.turns[i].text.clone(), voice }, mut out)
+            t.flying = .Some(Flying { job, write: .Ask { turn } })
+        }
+        .Reply { turn, voice, text, meta, cut, then, .. } => {
+            // The question is written by now: its chat and message are only known here.
+            let i = t.turn_at(turn)
+            let added: Option<webui.Added> = match t.turns[i].written {
+                .Some(written) => written.clone()
+                .None => .None
+            }
+            let .Some(question) = added else {
+                t.turns[i].writing -= 1
+                t.settle(turn, mut out)
+                return
+            }
+            let job = t.launch(
+                .Reply { chat_id: question.chat_id.clone(), text: text.clone(), voice: meta.clone(), parent_id: question.message_id.clone() },
+                mut out,
+            )
+            t.flying = .Some(Flying {
+                job,
+                write: .Reply { turn, voice, chat_id: question.chat_id.clone(), text, meta, cut, then },
+            })
+        }
+        .Save { chat_id, message_id, meta } => {
+            let job = t.launch(.Save { chat_id, message_id, voice: meta }, mut out)
+            // Saved or not, nothing follows.
+            t.flying = .Some(Flying { job, write: .Marker { next: .Nothing } })
+        }
+        .Read { thread, tell, next } => {
+            let .Some(chat_id) = t.threads[thread].id.clone() else {
+                t.after(next, mut out)
+                return
+            }
+            let job = t.launch(.Read { chat_id }, mut out)
+            t.flying = .Some(Flying { job, write: .Read { thread, tell, next } })
+        }
+        .Marker { next } => t.after(next, mut out)
+    }
+}
+
+/// What waits for a place in the queue of writes. The call is asked nothing here.
+fn Talk.after(mut t: Talk, next: Next, mut out: Vec<Effect>) {
+    match next {
+        .Nothing => {}
+        // Never without a chat: the question was just written in it.
+        .Asked { .. } => {}
+        .Titled { turn } => {
+            let i = t.turn_at(turn)
+            t.turns[i].titling = false
+            t.settle(turn, mut out)
+        }
+        // Never without a chat either.
+        .Follower { .. } => {}
+        .Delegation => {
+            if !t.delegations.is_empty() && t.delegations[0].stage == .Flushing {
+                t.submit(mut out)
+            }
+        }
+        .FirstFlush => t.writes.push_back(.Marker { next: .LastFlush })
+        .LastFlush => t.shut(mut out)
+    }
+}
+
+/// The end of [Talk.close]: what is still under way is given up.
+fn Talk.shut(mut t: Talk, mut out: Vec<Effect>) {
+    for i in 0..t.turns.len() {
+        if t.turns[i].listed { t.end(t.turns[i].n, .Some(.Replaced), mut out) }
+    }
+    for turn in mut t.turns {
+        if !turn.closed {
+            turn.closed = true
+            out.push(.TurnOver { turn: turn.number })
+        }
+        if turn.follower is .Some(follower) && follower.job != 0 { out.push(.Forget { id: follower.job }) }
+        turn.follower = .None
+    }
+    if t.flying is .Some(flying) { out.push(.Forget { id: flying.job }) }
+    for title in t.titles { out.push(.Forget { id: title.job }) }
+    for delegation in t.delegations {
+        if delegation.job != 0 { out.push(.Forget { id: delegation.job }) }
+    }
+    t.flying = .None
+    t.writes.clear()
+    t.titles.clear()
+    t.delegations.clear()
+    t.over = true
+    out.push(.Closed)
+}
+
+fn Talk.on_timer(mut t: Talk, id: u64, now: net.Now, mut out: Vec<Effect>) {
+    if id < OWN {
+        let effects: Vec<call.Effect> = []
+        t.call.step(.Timer { id }, now, mut effects)
+        t.relay(move effects, mut out)
+        return
+    }
+    if t.over { return }
+    if id == t.close_timer {
+        t.shut(mut out)
+        return
+    }
+    // A stop that hangs counts as not confirmed; its late result is ignored.
+    if !t.delegations.is_empty() && t.delegations[0].stage == .Stopping && t.delegations[0].timer == id {
+        t.delegation_job(.Stopped { result: .Ok(false) }, now, mut out)
+        return
+    }
+    for i in 0..t.turns.len() {
+        if t.turns[i].follower is .Some(follower) && follower.timer == id {
+            let n = t.turns[i].n
+            t.poll(n, mut out)
+            return
+        }
+    }
+}
+
+fn Talk.finished_job(mut t: Talk, id: u64, move done: Done, now: net.Now, mut out: Vec<Effect>) {
+    if t.over { return }
+    if t.flying is .Some(flying) && flying.job == id {
+        let taken: Option<Flying> = std.mem.replace(mut t.flying, .None)
+        if move taken is .Some(flown) {
+            let Flying { job: _, write } = move flown
+            t.written(move write, move done, now, mut out)
+        }
+        return
+    }
+    for i in 0..t.titles.len() {
+        if t.titles[i].job != id { continue }
+        let turn = t.titles[i].turn
+        t.titles.retain({ title => title.job != id })
+        let thread = t.turns[t.turn_at(turn)].thread
+        t.writes.push_back(.Read { thread, tell: .Some(turn), next: .Titled { turn } })
+        return
+    }
+    if !t.delegations.is_empty() && t.delegations[0].job == id {
+        t.delegations[0].job = 0
+        t.delegation_job(move done, now, mut out)
+        return
+    }
+    for i in 0..t.turns.len() {
+        if t.turns[i].follower is .Some(follower) && follower.job == id {
+            if move done is .Polled { result } { t.polled(t.turns[i].n, move result, now, mut out) }
+            return
+        }
+    }
+}
+
+/// The result of the write that was under way.
+fn Talk.written(mut t: Talk, move write: Write, move done: Done, now: net.Now, mut out: Vec<Effect>) {
+    match move write {
+        .Ask { turn } => {
+            if move done is .Asked { result } { t.question_written(turn, move result, mut out) }
+        }
+        .Reply { turn, voice, chat_id, cut, then, .. } => {
+            let .Replied { result } = move done else { return }
+            let i = t.turn_at(turn)
+            match move result {
+                .Ok(id) => {
+                    let v = t.voice_at(voice)
+                    t.voices[v].written_to = .Some((chat_id.clone(), id.clone()))
+                    // It may have been cut while being written.
+                    if t.voices[v].interrupted && !cut { t.rewrite(voice) }
+                    t.turns[i].writing -= 1
+                    t.replied(turn, then, .None, mut out)
+                    t.settle(turn, mut out)
+                    // The reading goes before what is queued.
+                    t.writes.push_front(.Read { thread: t.turns[i].thread, tell: .None, next: .Nothing })
+                }
+                .Err(problem) => {
+                    t.turns[i].writing -= 1
+                    t.replied(turn, then, .Some(problem), mut out)
+                    t.settle(turn, mut out)
+                }
+            }
+        }
+        .Read { thread, tell, next } => {
+            if move done is .Read { chat } && chat is .Some(value) { t.read_back(thread, tell, value, mut out) }
+            match next {
+                .Asked { turn } => t.ask_voice(turn, now, mut out)
+                .Follower { turn, serial } => t.freshened(turn, serial, now, mut out)
+                .Delegation => t.previous_freshened(now, mut out)
+                _ => t.after(next, mut out)
+            }
+        }
+        .Save { .. } | .Marker { .. } => {}
+    }
+}
+
+fn Talk.question_written(mut t: Talk, turn: u64, move result: Result<Question, net.Problem>, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    let added: webui.Added = match move result {
+        .Err(problem) => {
+            t.fail_turn(turn, failure_of(problem), mut out)
+            t.turns[i].written = .Some(.None)
+            return
+        }
+        .Ok(question) => match question {
+            .Several => {
+                t.fail_turn(turn, .ModelFailed, mut out)
+                t.turns[i].written = .Some(.None)
+                return
+            }
+            .Added { added } => added.clone()
+            .Created { added, model } => {
+                let thread = t.turns[i].thread
+                t.threads[thread].id = .Some(added.chat_id.clone())
+                t.threads[thread].title = .Some(webui.NEW_TITLE.clone())
+                t.turns[i].titling = true
+                t.emit(turn, .Current { id: added.chat_id.clone(), title: webui.NEW_TITLE.clone() }, mut out)
+                // In the background: the answer never waits for it.
+                let job = t.launch(.Title { chat_id: added.chat_id.clone(), model: model.clone(), text: t.turns[i].text.clone() }, mut out)
+                t.titles.push(Titling { job, turn })
+                added.clone()
+            }
+        }
+    }
+    let thread = t.turns[i].thread
+    t.turns[i].written = .Some(.Some(move added))
+    // The reading goes before what is queued.
+    t.writes.push_front(.Read { thread, tell: .None, next: .Asked { turn } })
+}
+
+/// The question is in the chat: the voice is asked, unless a newer take asks instead, as it hears this one too.
+fn Talk.ask_voice(mut t: Talk, turn: u64, now: net.Now, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    t.turns[i].asked = true
+    let newest: Option<u64> = .None
+    for other in t.turns {
+        if other.listed { newest = .Some(other.n) }
+    }
+    if newest != .Some(turn) {
+        t.end(turn, .Some(.Replaced), mut out)
+        return
+    }
+    let effects: Vec<call.Effect> = []
+    let accepted = t.call.respond(t.turns[i].item_id, now, mut effects)
+    t.relay(move effects, mut out)
+    if !accepted { t.fail_turn(turn, .VoiceUnavailable, mut out) }
+}
+
+/// What a chat read again changes: what the voice knows of it, and its title.
+fn Talk.read_back(mut t: Talk, thread: u64, tell: Option<u64>, chat: std.json.Value, mut out: Vec<Effect>) {
+    if thread == t.thread { t.call.context = webui.voice_context(webui.branch(chat, .None)) }
+    let .Some(title) = account.string(chat, "title") else { return }
+    if t.threads[thread].title == .Some(title.clone()) { return }
+    let known = t.threads[thread].title is .Some(_)
+    t.threads[thread].title = .Some(title.clone())
+    let turn = tell
+    if turn is .None {
+        for other in t.turns {
+            if other.listed && other.thread == thread { turn = .Some(other.n) }
+        }
+    }
+    if known && turn is .Some(n) {
+        let .Some(id) = t.threads[thread].id.clone() else { return }
+        t.emit(n, .Current { id, title }, mut out)
+    }
+}
+
+/// What follows the writing of a reply; `problem` when it failed.
+fn Talk.replied(mut t: Talk, turn: u64, then: Then, problem: Option<net.Problem>, mut out: Vec<Effect>) {
+    match then {
+        .Nothing => {}
+        .Direct { completed, text } => {
+            if problem is .Some(cause) {
+                t.fail_turn(turn, failure_of(cause), mut out)
+            } else if completed {
+                t.end(turn, .Some(.Answer { text: text.clone() }), mut out)
+            } else {
+                t.fail_turn(turn, .VoiceUnavailable, mut out)
+            }
+        }
+        // The badge still shows what was said, unless the conversation closes.
+        .Reported { lost, text } => {
+            if problem is .Some(cause) {
+                t.fail_turn(turn, failure_of(cause), mut out)
+            } else if t.closing {
+                t.end(turn, .Some(.Answer { text: text.clone() }), mut out)
+            } else {
+                t.fail_turn(turn, lost, mut out)
+            }
+        }
+    }
+}
+
+fn Talk.stop_voices(mut t: Talk, cancel: bool, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker } {
+    let heard = t.playing
+    if heard is .None { heard = t.cut }
+    for turn in mut t.turns {
+        if !turn.listed { continue }
+        turn.muted = true
+        turn.awaiting_voice = false
+    }
+    t.silence(now, mut out)
+    if cancel {
+        if heard is .Some(n) { t.mark_interrupted(n) }
+        let effects: Vec<call.Effect> = []
+        t.call.interrupt(now, mut effects)
+        t.relay(move effects, mut out)
+    }
+    t.settle_all(mut out)
+}
+
+fn Talk.silence(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker } {
+    if t.playing is .Some(n) {
+        t.sound.stop()
+        t.stop_hearing(n, mut out)
+    }
+    for i in 0..t.voices.len() {
+        if !t.voices[i].live { continue }
+        t.voices[i].silenced = true
+        if t.voices[i].done { t.finish_playback(t.voices[i].n, now, mut out) }
+    }
+}
+
+fn Talk.stop_hearing(mut t: Talk, voice: u64, mut out: Vec<Effect>) {
+    let i = t.voice_at(voice)
+    if t.playing == .Some(voice) { t.playing = .None }
+    if t.voices[i].base is .Some(_) {
+        t.voices[i].base = .None
+        if t.voices[i].turn is .Some(turn) { t.emit(turn, .Spoken { on: false }, mut out) }
+    }
+}
+
+fn Talk.finish_playback(mut t: Talk, voice: u64, now: net.Now, mut out: Vec<Effect>) {
+    let i = t.voice_at(voice)
+    if t.voices[i].finished { return }
+    t.voices[i].finished = true
+    t.playback_idle(t.voices[i].id, now, mut out)
+    t.stop_hearing(voice, mut out)
+    if t.voices[i].turn is .Some(turn) { t.settle(turn, mut out) }
+}
+
+fn Talk.emit(t: Talk, turn: u64, move event: TurnEvent, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    if !t.turns[i].closed { out.push(.Turn { turn: t.turns[i].number, event }) }
+}
+
+fn Talk.end(mut t: Talk, turn: u64, move last: Option<TurnEvent>, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    if t.turns[i].ended { return }
+    t.turns[i].ended = true
+    if move last is .Some(event) { t.emit(turn, move event, mut out) }
+    t.settle(turn, mut out)
+}
+
+fn Talk.fail_turn(mut t: Talk, turn: u64, failure: link.Failure, mut out: Vec<Effect>) {
+    t.end(turn, .Some(.Failed { failure }), mut out)
+}
+
+/// The turn is over once nothing more can come.
+fn Talk.settle(mut t: Talk, turn: u64, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    if t.turns[i].closed || !t.turns[i].ended || t.turns[i].titling || t.turns[i].awaiting_voice || t.turns[i].writing != 0 { return }
+    for voice in t.voices {
+        if voice.live && voice.turn == .Some(turn) && !voice.finished { return }
+    }
+    t.turns[i].closed = true
+    out.push(.TurnOver { turn: t.turns[i].number })
+}
+
+fn Talk.settle_all(mut t: Talk, mut out: Vec<Effect>) {
+    for i in 0..t.turns.len() {
+        if t.turns[i].listed { t.settle(t.turns[i].n, mut out) }
+    }
+}
+
+fn Talk.receive(mut t: Talk, event: call.CallEvent, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {
+    match event {
+        .Opened { model, .. } => {
+            t.voice_model = model.clone()
+            t.call_uuid = net.Ids.uuid()
+            t.writes.push_back(.Read { thread: t.thread, tell: .None, next: .Nothing })
+        }
+        .ResponseStarted { response_id, item_id, call_id, requested } =>
+            t.started(response_id, item_id, call_id, requested)
+        .Audio { response_id, pcm, .. } => {
+            if t.live_voice(response_id) is .Some(i) { t.play(i, pcm.clone(), mut out) }
+        }
+        .Said { response_id, item_id, text } => {
+            if t.live_voice(response_id) is .Some(i) { say(mut t.voices[i], item_id, text) }
+        }
+        .Interrupted { response_id } => {
+            if t.live_voice(response_id) is .Some(i) {
+                let n = t.voices[i].n
+                t.voices[i].silenced = true
+                if t.playing == .Some(n) {
+                    t.sound.stop()
+                    t.stop_hearing(n, mut out)
+                }
+                t.mark_interrupted(n)
+            }
+        }
+        .FunctionRequested { response_id, call_id, item_id, .. } =>
+            t.requested(response_id, call_id, item_id, now, mut out)
+        .ResponseDone { response_id, status, continues } => {
+            if t.live_voice(response_id) is .Some(i) { t.response_over(t.voices[i].n, status, continues, now, mut out) }
+        }
+        .Closed { cause } => t.call_closed(cause, now, mut out)
+        .Received { .. } | .SegmentStarted { .. } | .Warning => {}
+    }
+}
+
+fn say(mut voice: Voice, item_id: str, text: str) {
+    for said in mut voice.texts {
+        if said.item_id == item_id {
+            said.text = text.clone()
+            return
+        }
+    }
+    voice.texts.push(Said { item_id: item_id.clone(), text: text.clone() })
+}
+
+fn joined(voice: Voice) -> str {
+    let texts: Vec<str> = []
+    for said in voice.texts { texts.push(said.text.clone()) }
+    std.text.join(texts, "\n")
+}
+
+fn Talk.started(mut t: Talk, response_id: str, item_id: Option<str>, call_id: Option<str>, requested: bool) {
+    let by_call: Option<u64> = .None
+    if call_id is .Some(id) {
+        for turn in t.turns {
+            if turn.listed && turn.call_id == .Some(id.clone()) { by_call = .Some(turn.n) }
+        }
+    }
+    let by_item = t.of_item(item_id)
+    let turn = by_call
+    if turn is .None { turn = by_item }
+    // Without anything to answer, it is the announcement of the work under way.
+    if turn is .None && requested { turn = t.working }
+    let about_work = by_call is .Some(_) || (by_item is .None && turn is .Some(_))
+    if by_call is .Some(n) { t.turns[t.turn_at(n)].awaiting_voice = false }
+    let voice = Voice {
+        n: t.number(),
+        id: response_id.clone(),
+        turn,
+        delegated_work: about_work,
+        follow_up: by_call is .Some(_),
+    }
+    // A response of the same id takes the place of the earlier one.
+    if t.live_voice(response_id) is .Some(i) {
+        let earlier = std.mem.replace(mut t.voices[i], move voice)
+        earlier.live = false
+        t.voices.push(move earlier)
+    } else {
+        t.voices.push(move voice)
+    }
+}
+
+fn Talk.play(mut t: Talk, at: u64, move pcm: Vec<u8>, mut out: Vec<Effect>) needs { call.Speaker } {
+    if t.voices[at].silenced { return }
+    if t.voices[at].turn is .Some(turn) && t.turns[t.turn_at(turn)].muted { return }
+    if t.voices[at].base is .None {
+        if t.playing is .Some(before) { t.stop_hearing(before, mut out) }
+        t.voices[at].base = .Some(t.sound.played_samples())
+        t.voices[at].samples = 0
+        t.voices[at].finished = false
+        t.playing = .Some(t.voices[at].n)
+        if t.voices[at].turn is .Some(turn) { t.emit(turn, .Spoken { on: true }, mut out) }
+    }
+    t.voices[at].samples += (pcm.len() / 2).to_i64()
+    t.sound.play(move pcm)
+}
+
+fn Talk.response_over(mut t: Talk, voice: u64, status: str, continues: bool, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker } {
+    let i = t.voice_at(voice)
+    t.voices[i].done = true
+    let heard = match t.voices[i].base {
+        .Some(base) => t.sound.played_samples() - base >= t.voices[i].samples
+        .None => true
+    }
+    if heard { t.finish_playback(voice, now, mut out) }
+    t.writes.push_back(.Read { thread: t.thread, tell: .None, next: .Nothing })
+    let .Some(turn) = t.voices[i].turn else { return }
+    if t.voices[i].delegated_work || t.voices[i].delegated {
+        t.keep(turn, voice)
+    } else if !continues {
+        t.reply(turn, voice, status, mut out)
+    }
+    t.settle(turn, mut out)
+}
+
+/// What the voice said about a delegated work.
+fn Talk.keep(mut t: Talk, turn: u64, voice: u64) {
+    let i = t.turn_at(turn)
+    let v = t.voice_at(voice)
+    // Nothing was submitted: what the voice explains becomes a message of its own, as in the page.
+    if t.voices[v].follow_up && t.turns[i].message_id is .None {
+        if !t.voices[v].texts.is_empty() { t.write_reply(turn, voice, .Nothing) }
+    } else {
+        t.turns[i].speech.push(voice)
+        t.save_speech(turn)
+    }
+}
+
+/// The voice answered by itself: what it said becomes the message of the assistant.
+fn Talk.reply(mut t: Talk, turn: u64, voice: u64, status: str, mut out: Vec<Effect>) {
+    let v = t.voice_at(voice)
+    let text = joined(t.voices[v])
+    if call.trimmed(text).is_empty() {
+        if t.voices[v].interrupted {
+            t.end(turn, .Some(.Replaced), mut out)
+        } else {
+            t.fail_turn(turn, .VoiceUnavailable, mut out)
+        }
+        return
+    }
+    // Decided now: nothing more will be said about this take.
+    let completed = status == "completed" || t.voices[v].interrupted || t.voices[v].silenced
+    t.write_reply(turn, voice, .Direct { completed, text })
+}
+
+/// The voice part of a message, for what a response said.
+fn Talk.speech_of(t: Talk, voice: u64, interrupted: bool, call_id: Option<str>) -> std.json.Value {
+    let v = t.voice_at(voice)
+    let item: std.json.Value = .Null
+    if t.voices[v].turn is .Some(turn) { item = string(t.turns[t.turn_at(turn)].item_id) }
+    let speech = std.buf.new<std.json.Value>()
+    for said in t.voices[v].texts {
+        std.buf.push(mut speech, object(
+            ["item_id", "transcript", "response_id", "model", "interrupted"],
+            [string(said.item_id), string(said.text), string(t.voices[v].id), string(t.voice_model), .Bool { value: interrupted }],
+        ))
+    }
+    let keys: Vec<str> = ["call_id", "input_item_id", "model"]
+    let values: Vec<std.json.Value> = [string(t.call_uuid), move item, string(t.voice_model)]
+    if call_id is .Some(id) {
+        keys.push("function_call_id")
+        values.push(string(id))
+    }
+    keys.push("speech")
+    values.push(.List { items: speech })
+    object(move keys, move values)
+}
+
+fn Talk.call_of(t: Talk, voice: u64) -> Option<str> {
+    let .Some(turn) = t.voices[t.voice_at(voice)].turn else { return .None }
+    t.turns[t.turn_at(turn)].call_id.clone()
+}
+
+fn Talk.write_reply(mut t: Talk, turn: u64, voice: u64, move then: Then) {
+    let v = t.voice_at(voice)
+    let i = t.turn_at(turn)
+    let cut = t.voices[v].interrupted
+    let meta = t.speech_of(voice, cut, t.turns[i].call_id.clone())
+    t.turns[i].writing += 1
+    t.writes.push_back(.Reply { turn, voice, chat_id: "", text: joined(t.voices[v]), meta, cut, then })
+}
+
+fn Talk.mark_interrupted(mut t: Talk, voice: u64) {
+    let v = t.voice_at(voice)
+    if t.voices[v].interrupted { return }
+    t.voices[v].interrupted = true
+    t.rewrite(voice)
+}
+
+fn Talk.rewrite(mut t: Talk, voice: u64) {
+    let v = t.voice_at(voice)
+    let .Some(written) = t.voices[v].written_to else { return }
+    let meta = t.speech_of(voice, true, t.call_of(voice))
+    t.writes.push_back(.Save { chat_id: written.0.clone(), message_id: written.1.clone(), meta })
+}
+
+/// Adds what was said about the work to the message of the chat model.
+fn Talk.save_speech(mut t: Talk, turn: u64) {
+    let i = t.turn_at(turn)
+    let .Some(chat_id) = t.threads[t.turns[i].thread].id.clone() else { return }
+    let .Some(message_id) = t.turns[i].message_id.clone() else { return }
+    let speech: Vec<u64> = std.mem.take(mut t.turns[i].speech)
+    for voice in speech {
+        let v = t.voice_at(voice)
+        if t.voices[v].texts.is_empty() { continue }
+        t.voices[v].written_to = .Some((chat_id.clone(), message_id.clone()))
+        let meta = t.speech_of(voice, t.voices[v].interrupted, t.turns[i].call_id.clone())
+        t.writes.push_back(.Save { chat_id: chat_id.clone(), message_id: message_id.clone(), meta })
+    }
+}
+
+fn Talk.requested(mut t: Talk, response_id: str, call_id: str, item_id: Option<str>, now: net.Now, mut out: Vec<Effect>) {
+    if t.live_voice(response_id) is .Some(i) { t.voices[i].delegated = true }
+    let .Some(turn) = t.of_item(item_id) else {
+        t.result(call_id, "failed", "This request matches no spoken input.", false, now, mut out)
+        return
+    }
+    let i = t.turn_at(turn)
+    if t.turns[i].call_id is .Some(_) {
+        t.result(call_id, "cancelled", "This input has already been delegated.", false, now, mut out)
+        return
+    }
+    t.turns[i].call_id = .Some(call_id.clone())
+    t.turns[i].calls = t.lost_calls
+    let previous: Option<u64> = .None
+    if t.working is .Some(n) {
+        let w = t.turn_at(n)
+        if t.turns[w].thread == t.turns[i].thread && !t.turns[w].ended { previous = .Some(n) }
+    }
+    t.working = .Some(turn)
+    t.delegations.push(Delegation { turn, previous })
+}
+
+/// The delegation under way is over.
+fn Talk.drop_delegation(mut t: Talk) {
+    let turn = t.delegations[0].turn
+    t.delegations.retain({ d => d.turn != turn })
+}
+
+/// Stops the work that the next request replaces, once its question is written.
+fn Talk.delegate(mut t: Talk, mut out: Vec<Effect>) {
+    while !t.over && !t.delegations.is_empty() && t.delegations[0].stage == .Waiting {
+        let turn = t.turn_at(t.delegations[0].turn)
+        let chat_id: str = match t.turns[turn].written {
+            .None => return
+            .Some(written) => match written {
+                .Some(added) => added.chat_id.clone()
+                .None => {
+                    t.drop_delegation()
+                    continue
+                }
+            }
+        }
+        let message_id: Option<str> = .None
+        if t.delegations[0].previous is .Some(n) {
+            let p = t.turn_at(n)
+            if !t.turns[p].ended && t.turns[p].follower is .Some(follower) {
+                if follower.job != 0 { out.push(.Forget { id: follower.job }) }
+                t.turns[p].follower = .None
+                message_id = t.turns[p].message_id.clone()
+            }
+        }
+        if message_id is .Some(id) {
+            t.delegations[0].stage = .Reading
+            t.delegations[0].job = t.launch(.Message { chat_id, message_id: id.clone() }, mut out)
+        } else {
+            t.flush_first(mut out)
+        }
+    }
+}
+
+/// The request must find the earlier spoken replies in the chat.
+fn Talk.flush_first(mut t: Talk, mut out: Vec<Effect>) {
+    t.delegations[0].stage = .Flushing
+    t.writes.push_back(.Marker { next: .Delegation })
+    t.pump(mut out)
+}
+
+/// The question of the delegation under way, which its turn holds.
+fn Talk.question_of(t: Talk) -> Option<webui.Added> {
+    match t.turns[t.turn_at(t.delegations[0].turn)].written {
+        .Some(written) => written.clone()
+        .None => .None
+    }
+}
+
+fn Talk.submit(mut t: Talk, mut out: Vec<Effect>) {
+    let .Some(added) = t.question_of() else { return }
+    t.emit(t.delegations[0].turn, .Working, mut out)
+    t.delegations[0].stage = .Submitting
+    t.delegations[0].job = t.launch(.Submit { chat_id: added.chat_id.clone(), message_id: added.message_id.clone() }, mut out)
+}
+
+fn Talk.previous_freshened(mut t: Talk, now: net.Now, mut out: Vec<Effect>) {
+    if t.delegations.is_empty() || t.delegations[0].stage != .Freshening { return }
+    if t.delegations[0].previous is .Some(n) {
+        let text = t.delegations[0].text.clone()
+        t.finish(n, "completed", text, .Answer { text: text.clone() }, now, mut out)
+    }
+    t.flush_first(mut out)
+}
+
+fn Talk.delegation_job(mut t: Talk, move done: Done, now: net.Now, mut out: Vec<Effect>) {
+    let turn = t.delegations[0].turn
+    match move done {
+        .Message { message } => {
+            let .Some(previous) = t.delegations[0].previous else { return }
+            if message is .Some(_) && webui.answer_state(message) == .Completed {
+                t.delegations[0].text = webui.visible_text(message)
+                t.delegations[0].stage = .Freshening
+                let thread = t.turns[t.turn_at(previous)].thread
+                t.writes.push_back(.Read { thread, tell: .None, next: .Delegation })
+            } else {
+                let .Some(added) = t.question_of() else { return }
+                t.delegations[0].stage = .Stopping
+                t.delegations[0].job = t.launch(.Stop { chat_id: added.chat_id.clone() }, mut out)
+                t.delegations[0].timer = OWN + t.number()
+                out.push(.After { ms: STOP_MS, id: t.delegations[0].timer })
+            }
+        }
+        .Stopped { result } => {
+            let .Some(previous) = t.delegations[0].previous else { return }
+            match move result {
+                .Ok(stopped) => {
+                    let p = t.turn_at(previous)
+                    let .Some(added) = t.question_of() else { return }
+                    let .Some(message_id) = t.turns[p].message_id.clone() else { return }
+                    if stopped {
+                        if t.turns[p].call_id is .Some(call_id) {
+                            t.result(call_id, "cancelled", "Superseded by a new request.", false, now, mut out)
+                        }
+                        let meta = object(["superseded"], [.Bool { value: true }])
+                        t.writes.push_back(.Save { chat_id: added.chat_id.clone(), message_id, meta })
+                        t.end(previous, .Some(.Replaced), mut out)
+                        t.flush_first(mut out)
+                    } else {
+                        t.follow(previous, added.chat_id.clone(), message_id, mut out)
+                        t.working = .Some(previous)
+                        t.give(turn, "failed", "The previous request could not be stopped. Nothing was submitted.", .ModelFailed, now, mut out)
+                    }
+                }
+                .Err(problem) => t.give(turn, "failed", BACKEND_FAILED, failure_of(problem), now, mut out)
+            }
+        }
+        .Submitted { result } => match move result {
+            .Ok(answer) => match answer {
+                .Busy => t.give(turn, "deferred", "Another answer is in progress in this chat. Nothing was submitted.", .ModelFailed, now, mut out)
+                .Unsupported => t.give(turn, "failed", "This chat answers with several models. Nothing was submitted.", .ModelFailed, now, mut out)
+                .Asked { chat_id, message_id } => {
+                    t.turns[t.turn_at(turn)].message_id = .Some(message_id.clone())
+                    t.save_speech(turn)
+                    t.follow(turn, chat_id.clone(), message_id.clone(), mut out)
+                    t.drop_delegation()
+                }
+            }
+            .Err(problem) => t.give(turn, "failed", BACKEND_FAILED, failure_of(problem), now, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Ends the delegation under way without an answer, and lets the voice say so.
+fn Talk.give(mut t: Talk, turn: u64, status: str, told: str, failure: link.Failure, now: net.Now, mut out: Vec<Effect>) {
+    t.drop_delegation()
+    t.finish(turn, status, told, .Failed { failure }, now, mut out)
+}
+
+fn Talk.finish(mut t: Talk, turn: u64, status: str, told: str, move last: TurnEvent, now: net.Now, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    if t.turns[i].ended { return }
+    if t.working == .Some(turn) { t.working = .None }
+    let speak = !t.turns[i].muted && t.turns[i].calls == t.lost_calls
+    t.turns[i].awaiting_voice = speak
+    if t.turns[i].call_id is .Some(call_id) { t.result(call_id, status, told, speak, now, mut out) }
+    t.end(turn, .Some(move last), mut out)
+}
+
+fn Talk.follow(mut t: Talk, turn: u64, move chat_id: str, move message_id: str, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    let serial = t.number()
+    let job = t.launch(.Poll { follow: webui.Follow.new(move chat_id, move message_id) }, mut out)
+    t.turns[i].follower = .Some(Follower { serial, job })
+}
+
+fn Talk.poll(mut t: Talk, turn: u64, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    let taken: Option<Follower> = std.mem.replace(mut t.turns[i].follower, .None)
+    let .Some(follower) = move taken else { return }
+    follower.timer = 0
+    let kept: Option<webui.Follow> = std.mem.replace(mut follower.follow, .None)
+    if move kept is .Some(follow) { follower.job = t.launch(.Poll { follow: move follow }, mut out) }
+    t.turns[i].follower = .Some(move follower)
+}
+
+/// The wait before the next reading of a follower.
+fn Talk.sleep(mut t: Talk, turn: u64, ms: i64, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    let timer = OWN + t.number()
+    let taken: Option<Follower> = std.mem.replace(mut t.turns[i].follower, .None)
+    let .Some(follower) = move taken else { return }
+    follower.timer = timer
+    t.turns[i].follower = .Some(move follower)
+    out.push(.After { ms, id: timer })
+}
+
+fn Talk.polled(mut t: Talk, turn: u64, move result: Result<webui.Polled, net.Problem>, now: net.Now, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    let taken: Option<Follower> = std.mem.replace(mut t.turns[i].follower, .None)
+    let .Some(follower) = move taken else { return }
+    follower.job = 0
+    let polled: webui.Polled = match move result {
+        .Ok(value) => value
+        .Err(problem) => {
+            t.finish(turn, "failed", BACKEND_FAILED, .Failed { failure: failure_of(problem) }, now, mut out)
+            return
+        }
+    }
+    let webui.Polled { follow, progress, again_ms } = move polled
+    let serial = follower.serial
+    // Nothing follows an answer that is over.
+    if again_ms is .Some(_) { follower.follow = .Some(move follow) }
+    follower.progress = move progress
+    let over = again_ms is .None
+    t.turns[i].follower = .Some(move follower)
+    if over {
+        // The voice knows the outcome before it is asked to say it.
+        t.writes.push_back(.Read { thread: t.turns[i].thread, tell: .None, next: .Follower { turn, serial } })
+        return
+    }
+    t.progressed(turn, now, mut out)
+    if again_ms is .Some(ms) { t.sleep(turn, ms, mut out) }
+}
+
+/// The chat was read after the end of an answer, unless its follower was given up meanwhile.
+fn Talk.freshened(mut t: Talk, turn: u64, serial: u64, now: net.Now, mut out: Vec<Effect>) {
+    // The turn of a follower given up may be forgotten by now.
+    for i in 0..t.turns.len() {
+        if t.turns[i].n != turn { continue }
+        if t.turns[i].follower is .Some(follower) && follower.serial == serial {
+            t.progressed(turn, now, mut out)
+            t.turns[i].follower = .None
+        }
+        return
+    }
+}
+
+fn Talk.progressed(mut t: Talk, turn: u64, now: net.Now, mut out: Vec<Effect>) {
+    let i = t.turn_at(turn)
+    let taken: Option<Follower> = std.mem.replace(mut t.turns[i].follower, .None)
+    let .Some(follower) = move taken else { return }
+    let progress: Option<webui.Progress> = std.mem.replace(mut follower.progress, .None)
+    let approval = follower.approval
+    let waiting = approval
+    if progress is .Some(seen) { waiting = seen.state == .Approval }
+    follower.approval = waiting
+    t.turns[i].follower = .Some(move follower)
+    let .Some(seen) = progress else { return }
+    if approval && seen.state == .Working { t.emit(turn, .Working, mut out) }
+    if waiting && !approval {
+        t.emit(turn, .Approval, mut out)
+        if t.threads[t.turns[i].thread].id is .Some(id) { out.push(.Approval { chat_id: id.clone() }) }
+        if !t.turns[i].muted {
+            let effects: Vec<call.Effect> = []
+            t.call.announce("approval", now, mut effects)
+            t.relay(move effects, mut out)
+        }
+    }
+    match seen.state {
+        .Completed => t.finish(turn, "completed", seen.text, .Answer { text: seen.text.clone() }, now, mut out)
+        .Failed => t.finish(turn, "failed", BACKEND_FAILED, .Failed { failure: .ModelFailed }, now, mut out)
+        .Cancelled => t.finish(turn, "cancelled", BACKEND_FAILED, .Failed { failure: .ModelFailed }, now, mut out)
+        .Working | .Approval => {}
+    }
+}
+
+/// The call is gone with its responses. The delegated works go on, without voice.
+fn Talk.call_closed(mut t: Talk, cause: Option<call.Cause>, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker } {
+    let open: Vec<u64> = []
+    for voice in t.voices {
+        if voice.live && !voice.done { open.push(voice.n) }
+    }
+    t.silence(now, mut out)
+    t.lost_calls += 1
+    for turn in mut t.turns {
+        if turn.listed { turn.awaiting_voice = false }
+    }
+    for voice in mut t.voices { voice.live = false }
+    for voice in open {
+        let v = t.voice_at(voice)
+        let .Some(turn) = t.voices[v].turn else { continue }
+        t.voices[v].interrupted = true
+        if t.voices[v].delegated_work || t.voices[v].delegated {
+            t.keep(turn, voice)
+        } else if !t.voices[v].texts.is_empty() {
+            t.write_reply(turn, voice, .Reported { lost: call_failure(cause), text: joined(t.voices[v]) })
+        }
+    }
+    let failure = call_failure(cause)
+    for i in 0..t.turns.len() {
+        if t.turns[i].listed && t.turns[i].asked && t.turns[i].call_id is .None && t.turns[i].writing == 0 {
+            t.fail_turn(t.turns[i].n, failure, mut out)
+        }
+    }
+    t.settle_all(mut out)
+}
+
+fn string(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+/// A JSON object with these members, in this order.
+fn object(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for i in 0..keys.len() {
+        std.buf.push(mut o.keys, keys[i].clone())
+        std.buf.push(mut o.values, values[i].clone())
+    }
+    (move o).finish()
+}

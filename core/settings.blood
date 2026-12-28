@@ -1,0 +1,234 @@
+/// What the app keeps besides the session. The keys and the types of the file `relais` are those of version 2.3.
+namespace core
+
+/// The preferences of Android. A key with a value of another type reads as absent.
+pub shareable service Prefs {
+    fn text(key: str) -> Option<str>;
+    fn int(key: str) -> Option<i32>;
+    fn long(key: str) -> Option<i64>;
+    fn flag(key: str) -> Option<bool>;
+    /// Writes and removes these together, as one `edit().apply()`.
+    fn write(changes: Vec<Change>);
+}
+
+pub enum Change {
+    Text { key: str, value: str }
+    Int { key: str, value: i32 }
+    Long { key: str, value: i64 }
+    Flag { key: str, value: bool }
+    Remove { key: str }
+}
+
+/// Where the answer is read aloud. `.Badge` behaves as `.Silent` while the badge cannot be spoken to.
+@derive(Copy, Eq, Show)
+pub enum Answer { Silent, Badge, Phone }
+
+/// Where the chimes are heard: microphone open, take sent, take cancelled.
+@derive(Copy, Eq, Show)
+pub enum Beep { None, Badge, Phone }
+
+/// The audio device picked for what the phone plays. Without one, it is the phone.
+@derive(Eq)
+pub struct Chosen { pub address: str, pub name: str }
+
+/// When an error happened, and what is said of it.
+@derive(Eq)
+pub struct Said { pub at_ms: i64, pub text: str }
+
+/// The settings, read all at once. A value that is not understood reads as the default.
+@derive(Eq)
+pub struct Settings {
+    pub model: Option<str> = .None
+    pub answer: Answer = .Silent
+    pub device: Option<Chosen> = .None
+    pub idle_seconds: i64 = 20
+    pub beep: Beep = .Badge
+    pub server: Option<str> = .None
+    pub account: Option<str> = .None
+    /// The version of the server that last answered a call to the end.
+    pub called_version: Option<str> = .None
+    /// When finished answers were last looked at, in seconds by the server's clock.
+    pub alerts_seen: Option<i64> = .None
+    /// Bluetooth address of the associated badge.
+    pub badge: Option<str> = .None
+    /// The version of a badge that does not speak ours, remembered while it sleeps.
+    pub badge_version: Option<i64> = .None
+    pub badge_without_voice: bool = false
+    pub needs_repair: bool = false
+    pub link_on: bool = true
+    /// Percent.
+    pub battery: Option<i64> = .None
+    pub last_wake: Option<i64> = .None
+    pub last_error: Option<Said> = .None
+}
+
+/// Seconds without a word before a call ends.
+pub const IDLE_CHOICES: [i64; 4] = [10, 20, 40, 60]
+
+pub fn Settings.read() -> Settings needs { Prefs } {
+    Settings {
+        model: Prefs.text("model")
+        answer: stored_answer()
+        device: stored_device()
+        idle_seconds: stored_idle()
+        beep: stored_beep()
+        server: Prefs.text("server")
+        account: Prefs.text("account")
+        called_version: Prefs.text("calledVersion")
+        alerts_seen: Prefs.long("alertsSeen")
+        badge: Prefs.text("badge")
+        badge_version: stored_badge_version()
+        badge_without_voice: Prefs.flag("badgeWithoutVoice") ?? false
+        needs_repair: Prefs.flag("needsRepair") ?? false
+        link_on: Prefs.flag("linkOn") ?? true
+        battery: stored_battery()
+        last_wake: Prefs.long("lastWake")
+        last_error: stored_error()
+    }
+}
+
+/// Until it is chosen, the "mode" of the earlier versions tells: only the loud one was on the phone.
+priv fn stored_answer() -> Answer needs { Prefs } {
+    let .Some(stored) = Prefs.text("answer") else {
+        return if (Prefs.text("mode") ?? "") == "LOUD" { .Phone } else { .Silent }
+    }
+    if stored == "BADGE" { .Badge } else if stored == "PHONE" { .Phone } else { .Silent }
+}
+
+/// Until it is chosen, the switch "beep" of the earlier versions tells, on by default.
+priv fn stored_beep() -> Beep needs { Prefs } {
+    let .Some(stored) = Prefs.text("beepOn") else {
+        return if Prefs.flag("beep") ?? true { .Badge } else { .None }
+    }
+    if stored == "NONE" { .None } else if stored == "PHONE" { .Phone } else { .Badge }
+}
+
+priv fn stored_device() -> Option<Chosen> needs { Prefs } {
+    let .Some(address) = Prefs.text("deviceAddress") else { return .None }
+    let .Some(name) = Prefs.text("deviceName") else { return .None }
+    .Some(Chosen { address: shown_address(address), name })
+}
+
+priv fn stored_idle() -> i64 needs { Prefs } {
+    let stored = (Prefs.int("idleSeconds") ?? 20).to_i64()
+    for choice in IDLE_CHOICES {
+        if choice == stored { return stored }
+    }
+    20
+}
+
+priv fn stored_badge_version() -> Option<i64> needs { Prefs } {
+    let .Some(version) = Prefs.int("badgeVersion") else { return .None }
+    if version >= 0 { .Some(version.to_i64()) } else { .None }
+}
+
+priv fn stored_battery() -> Option<i64> needs { Prefs } {
+    let .Some(percent) = Prefs.int("battery") else { return .None }
+    if percent >= 0 && percent <= 100 { .Some(percent.to_i64()) } else { .None }
+}
+
+priv fn stored_error() -> Option<Said> needs { Prefs } {
+    let .Some(text) = Prefs.text("errorText") else { return .None }
+    .Some(Said { at_ms: Prefs.long("errorTime") ?? 0, text })
+}
+
+/// One setting to change. Each case writes the keys of version 2.3.
+pub enum Set {
+    Model { model: Option<str> }
+    Answer { answer: Answer }
+    Device { device: Option<Chosen> }
+    IdleSeconds { seconds: i64 }
+    Beep { beep: Beep }
+    Server { server: Option<str> }
+    Account { account: Option<str> }
+    CalledVersion { version: Option<str> }
+    AlertsSeen { at_s: Option<i64> }
+    Badge { address: Option<str> }
+    BadgeVersion { version: Option<i64> }
+    BadgeWithoutVoice { without: bool }
+    NeedsRepair { needed: bool }
+    LinkOn { on: bool }
+    Battery { percent: Option<i64> }
+    LastWake { at_ms: Option<i64> }
+    LastError { error: Option<Said> }
+}
+
+pub fn set(change: Set) needs { Prefs } {
+    Prefs.write(changes_of(change))
+}
+
+priv fn changes_of(change: Set) -> Vec<Change> {
+    match change {
+        .Model { model } => [text_change("model", model)]
+        .Answer { answer } => {
+            let name = match answer { .Silent => "SILENT", .Badge => "BADGE", .Phone => "PHONE" }
+            [.Text { key: "answer", value: name }]
+        }
+        .Device { device } => match device {
+            .Some(chosen) => [
+                .Text { key: "deviceAddress", value: chosen.address.clone() }
+                .Text { key: "deviceName", value: chosen.name.clone() }
+            ]
+            .None => [.Remove { key: "deviceAddress" }, .Remove { key: "deviceName" }]
+        }
+        .IdleSeconds { seconds } => [.Int { key: "idleSeconds", value: seconds.to_i32() }]
+        .Beep { beep } => {
+            let name = match beep { .None => "NONE", .Badge => "BADGE", .Phone => "PHONE" }
+            [.Text { key: "beepOn", value: name }]
+        }
+        .Server { server } => [text_change("server", server)]
+        .Account { account } => [text_change("account", account)]
+        .CalledVersion { version } => [text_change("calledVersion", version)]
+        .AlertsSeen { at_s } => [long_change("alertsSeen", at_s)]
+        .Badge { address } => [text_change("badge", address)]
+        .BadgeVersion { version } => [int_change("badgeVersion", version)]
+        .BadgeWithoutVoice { without } => [.Flag { key: "badgeWithoutVoice", value: without }]
+        .NeedsRepair { needed } => [.Flag { key: "needsRepair", value: needed }]
+        .LinkOn { on } => [.Flag { key: "linkOn", value: on }]
+        .Battery { percent } => [int_change("battery", percent)]
+        .LastWake { at_ms } => [long_change("lastWake", at_ms)]
+        .LastError { error } => match error {
+            .Some(said) => [
+                .Text { key: "errorText", value: said.text.clone() }
+                .Long { key: "errorTime", value: said.at_ms }
+            ]
+            .None => [.Remove { key: "errorText" }, .Remove { key: "errorTime" }]
+        }
+    }
+}
+
+priv fn text_change(key: str, value: Option<str>) -> Change {
+    match value {
+        .Some(text) => .Text { key: key.clone(), value: text.clone() }
+        .None => .Remove { key: key.clone() }
+    }
+}
+
+priv fn int_change(key: str, value: Option<i64>) -> Change {
+    match value {
+        .Some(number) => .Int { key: key.clone(), value: number.to_i32() }
+        .None => .Remove { key: key.clone() }
+    }
+}
+
+priv fn long_change(key: str, value: Option<i64>) -> Change {
+    match value {
+        .Some(number) => .Long { key: key.clone(), value: number }
+        .None => .Remove { key: key.clone() }
+    }
+}
+/// Whether Android was already asked for this permission: it then tells whether it still asks.
+pub fn asked(permission: str) -> bool needs { Prefs } {
+    Prefs.flag("asked:$permission") ?? false
+}
+pub fn mark_asked(permissions: Vec<str>) needs { Prefs } {
+    let changes: Vec<Change> = []
+    for permission in permissions {
+        changes.push(.Flag { key: "asked:$permission", value: true })
+    }
+    Prefs.write(changes)
+}
+/// Android hides an address as `XX:XX:XX:XX:EE:FF` without the permission: the name then decides.
+pub fn shown_address(address: str) -> str {
+    if address.starts_with("XX:") { "" } else { address.clone() }
+}

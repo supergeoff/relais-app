@@ -1,4 +1,5 @@
-.gradle/
-build/
-local.properties
-.kotlin/
+/build/
+/.blood/
+/host/vendor/
+/robo/exports.blood
+/robo/callbacks.blood

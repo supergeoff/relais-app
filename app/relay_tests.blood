@@ -1,0 +1,1198 @@
+/// The relay on its own thread: events are given by hand, and what it asks is read back. The names are those of
+/// `EngineTest.kt`; what the phone does is injected as its effects where the engine alone is concerned.
+namespace app
+
+const SERVER: str = "https://chat.example.test"
+
+/// The device: what is kept, and what was done to it.
+struct Device {
+    stored: Option<account.Stored> = .None
+    unreadable: bool = false
+    full: bool = false
+    prefs: Map<str, core.Change> = Map.new()
+    stops: u64 = 0
+    audible: bool = true
+}
+
+fn drop_device(move device: std.sync.Shared<std.sync.Mutex<Device>>) { std.sync.Shared.release_mutex(move device) }
+
+layer app.Kept(move device: std.sync.Shared<std.sync.Mutex<Device>>): account.Store {
+    defer drop_device(move device)
+    fn load() -> Option<account.Stored> fails { account.NotKept } {
+        if std.sync.Shared.with_mutex(device, { mut d => d.unreadable }) { fail account.NotKept {} }
+        std.sync.Shared.with_mutex(device, { mut d => d.stored.clone() })
+    }
+    fn save(value: account.Stored) fails { account.NotKept } {
+        if std.sync.Shared.with_mutex(device, { mut d => d.full }) { fail account.NotKept {} }
+        std.sync.Shared.with_mutex(device, { mut d => d.stored = .Some(value.clone()) })
+    }
+    fn clear() { std.sync.Shared.with_mutex(device, { mut d => d.stored = .None }) }
+}
+
+fn pref(d: Device, key: str) -> Option<core.Change> { d.prefs.lookup(key) }
+
+layer KeptPrefs(move device: std.sync.Shared<std.sync.Mutex<Device>>): core.Prefs {
+    defer drop_device(move device)
+    fn text(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(device, { mut d =>
+            if pref(d, key) is .Some(.Text { value, .. }) { .Some(value.clone()) } else { .None }
+        })
+    }
+    fn int(key: str) -> Option<i32> {
+        std.sync.Shared.with_mutex(device, { mut d =>
+            if pref(d, key) is .Some(.Int { value, .. }) { .Some(value) } else { .None }
+        })
+    }
+    fn long(key: str) -> Option<i64> {
+        std.sync.Shared.with_mutex(device, { mut d =>
+            if pref(d, key) is .Some(.Long { value, .. }) { .Some(value) } else { .None }
+        })
+    }
+    fn flag(key: str) -> Option<bool> {
+        std.sync.Shared.with_mutex(device, { mut d =>
+            if pref(d, key) is .Some(.Flag { value, .. }) { .Some(value) } else { .None }
+        })
+    }
+    fn write(changes: Vec<core.Change>) {
+        std.sync.Shared.with_mutex(device, { mut d =>
+            for change in changes {
+                match change {
+                    .Remove { key } => { let _ = d.prefs.remove(key) }
+                    .Text { key, .. } | .Int { key, .. } | .Long { key, .. } | .Flag { key, .. } =>
+                        d.prefs.insert(key.clone(), change.clone())
+                }
+            }
+        })
+    }
+}
+
+layer app.Mouth(move device: std.sync.Shared<std.sync.Mutex<Device>>): call.Speaker {
+    defer drop_device(move device)
+    fn play(pcm24k: Vec<u8>) {}
+    fn stop() { std.sync.Shared.with_mutex(device, { mut d => d.stops += 1 }) }
+    fn played_samples() -> i64 { 0 }
+    fn available() -> bool { true }
+}
+
+layer app.Ears(move device: std.sync.Shared<std.sync.Mutex<Device>>): phone.alerts.Audible {
+    defer drop_device(move device)
+    fn audible() -> bool { std.sync.Shared.with_mutex(device, { mut d => d.audible }) }
+}
+
+/// A signed-in account named Ann.
+fn signed_account(server: str, expires_at: i64) needs { account.Store, core.Prefs } {
+    try {
+        account.Store.save(account.Stored {
+            server: server.clone(), session_id: "old-session", access_token: "access", expires_at,
+            refresh_token: "refresh",
+        })?
+    } catch {
+        account.NotKept {} => assert false,
+    }
+    core.set(.Account { account: .Some("Ann") })
+    core.set(.Server { server: .Some(server.clone()) })
+}
+
+fn new_guard() -> std.sync.Shared<std.sync.Mutex<Guard>> { std.sync.Shared.new_mutex<Guard>(Guard {}) }
+
+fn relay(mut out: Vec<RelayEffect>) -> Relay needs { RelayAround } {
+    Relay.new(new_guard(), "Téléphone", false, net.Time.now(), mut out)
+}
+
+fn step(mut r: Relay, move event: RelayEvent, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    r.step(move event, net.Time.now(), mut out)
+}
+
+fn told(mut r: Relay, generation: u64, move effect: phone.Effect, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    translate(mut r, generation, [move effect], mut out)
+}
+
+fn closed_call(cause: Option<call.Cause>) -> phone.Effect { .Heard { event: .Closed { cause } } }
+
+fn opened_call() -> phone.Effect { .Heard { event: .Opened { model: "m", voice: "v" } } }
+
+fn linked(on: bool) -> phone.Effect { .Badge { message: .Link { on } } }
+
+fn an_answer() -> phone.Effect { .Badge { message: .Answer { turn: 1, text: "Because.", cut: false } } }
+
+/// What the badge of `at` got, one word for each message.
+fn sent(out: Vec<RelayEffect>, at: u64) -> str {
+    let words = ""
+    for effect in out {
+        if effect is .Badge { at: to, message } {
+            if to != at { continue }
+            words.push(match message {
+                .Link { on } => if on { "link-on " } else { "link-off " }
+                .Answer { .. } => "answer "
+                _ => "other "
+            })
+        }
+    }
+    words
+}
+
+/// The notices of chats, as `alert url`, `approval url`, `gone url` and `cleared`.
+fn notices(out: Vec<RelayEffect>) -> str {
+    let words = ""
+    for effect in out {
+        if effect is .Notice { notice } {
+            match notice {
+                .Alert { url, told } => words.push(if told.is_some() { "alert $url " } else { "approval $url " })
+                .Gone { url } => words.push("gone $url ")
+                .Cleared => words.push("cleared ")
+            }
+        }
+    }
+    words
+}
+
+fn count_ended(out: Vec<RelayEffect>) -> u64 {
+    let n: u64 = 0
+    for effect in out {
+        if effect is .CallEnded { n += 1 }
+    }
+    n
+}
+
+fn asks_version(out: Vec<RelayEffect>) -> bool {
+    for effect in out {
+        if effect is .Work { work: .Version, .. } { return true }
+    }
+    false
+}
+
+fn machine_device() -> std.sync.Shared<std.sync.Mutex<Device>> { std.sync.Shared.new_mutex<Device>(Device {}) }
+
+test "A-064 A-065 starts from what is kept, without network" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        let out: Vec<RelayEffect> = []
+        let nobody = relay(mut out)
+        assert nobody.account == .None
+        Relay.drop(move nobody)
+
+        signed_account(SERVER, 0)
+        let found = relay(mut out)
+        assert found.account == .In { name: "Ann", server: SERVER }
+        Relay.drop(move found)
+
+        std.sync.Shared.with_mutex(device, { mut d => d.unreadable = true })
+        let locked = relay(mut out)
+        assert locked.account == .In { name: "Ann", server: SERVER }
+        Relay.drop(move locked)
+
+        std.sync.Shared.with_mutex(device, { mut d =>
+            d.unreadable = false
+            d.stored = .None
+        })
+        let lost = relay(mut out)
+        assert lost.account == .Expired
+        Relay.drop(move lost)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-092 a store that cannot be read does not stop the relay" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        std.sync.Shared.with_mutex(device, { mut d => d.unreadable = true })
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        step(mut r, .SignOut, mut out)
+        assert r.account == .None
+        step(mut r, .Watch { on: true }, mut out)
+        assert !r.live
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-087 A-088 the call tells an approval only while the signals are not joined, anApprovalOpensItsConversation" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        out.clear()
+        told(mut r, 0, .Approval { chat_id: "chat1" }, mut out)
+        assert notices(out) == "approval $SERVER/c/chat1 "
+        step(mut r, .Watch { on: true }, mut out)
+        step(mut r, .Heard { run: 1, signal: .Joined }, mut out)
+        assert r.joined
+        out.clear()
+        told(mut r, 0, .Approval { chat_id: "chat1" }, mut out)
+        assert notices(out) == ""
+        step(mut r, .Heard { run: 1, signal: .Lost }, mut out)
+        told(mut r, 0, .Approval { chat_id: "chat1" }, mut out)
+        assert notices(out) == "approval $SERVER/c/chat1 "
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-087 A-088 an approval is notified when the badge is away or chose another conversation" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        r.receive(at, .NewConversation, net.Time.now(), mut out)
+        r.leave(at, net.Time.now(), mut out)
+        out.clear()
+        told(mut r, 0, .Approval { chat_id: "chat1" }, mut out)
+        assert notices(out) == "approval $SERVER/c/chat1 "
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-087 a request notifies at once then goes" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        out.clear()
+        told(mut r, 0, .Notify { chat_id: "waits", told: .Some(phone.alerts.Told { kind: .Permission, title: "t", text: "x" }) }, mut out)
+        told(mut r, 0, .Notify { chat_id: "waits", told: .None }, mut out)
+        assert notices(out) == "alert $SERVER/c/waits gone $SERVER/c/waits "
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 a call is told while it is open, and the end of each call once, aCallIsToldWhileItIsOpen" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        assert !r.calling
+        out.clear()
+        told(mut r, 0, opened_call(), mut out)
+        assert r.calling
+        // A call that ends, one that fails, then one open when the account signs out.
+        told(mut r, 0, closed_call(.None), mut out)
+        assert !r.calling && count_ended(out) == 1
+        told(mut r, 0, closed_call(.Some(.Broken)), mut out)
+        assert count_ended(out) == 2
+        told(mut r, 0, opened_call(), mut out)
+        step(mut r, .SignOut, mut out)
+        assert !r.calling
+        told(mut r, 0, closed_call(.None), mut out)
+        assert count_ended(out) == 3
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-081 a call that finds the session expired expires the account once, anExpiredSessionTellsTheBadge" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        out.clear()
+        told(mut r, 0, closed_call(.Some(.Net { problem: .SessionExpired })), mut out)
+        assert r.account == .Expired
+        out.clear()
+        step(mut r, .Expired { generation: 0 }, mut out)
+        assert out.is_empty()
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-089 a newer badge replaces the older one, and a trial is refused while the badge is there" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let older = r.take("s1", net.Time.now(), mut out)
+        assert r.borrow("trial", net.Time.now(), mut out) == .None
+        out.clear()
+        let newer = r.take("s2", net.Time.now(), mut out)
+        let replaced = false
+        for effect in out {
+            if effect is .Replaced { at } { replaced = at == older }
+        }
+        assert replaced
+        // What comes through the older link is ignored.
+        out.clear()
+        r.receive(older, .NewConversation, net.Time.now(), mut out)
+        r.leave(older, net.Time.now(), mut out)
+        told(mut r, 0, linked(true), mut out)
+        told(mut r, 0, an_answer(), mut out)
+        assert sent(out, older) == "" && sent(out, newer) == "link-on answer "
+        r.leave(newer, net.Time.now(), mut out)
+        assert r.borrow("trial", net.Time.now(), mut out).is_some()
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-090 the badge cannot change the output, theBadgeCannotChangeTheOutput" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        out.clear()
+        r.receive(at, .Output { ear: true, speaker: true }, net.Time.now(), mut out)
+        assert out.is_empty()
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-089 only the takes of the badge are told" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        out.clear()
+        let .Some(borrowed) = r.borrow("trial", net.Time.now(), mut out) else { return assert false }
+        r.receive(borrowed, .Start { turn: 1 }, net.Time.now(), mut out)
+        r.receive(borrowed, .Send { turn: 1 }, net.Time.now(), mut out)
+        r.leave(borrowed, net.Time.now(), mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        r.receive(at, .Start { turn: 1 }, net.Time.now(), mut out)
+        r.receive(at, .Start { turn: 1 }, net.Time.now(), mut out)
+        r.receive(at, .Discard { turn: 1 }, net.Time.now(), mut out)
+        let cues = ""
+        for effect in out {
+            if effect is .Cue { cue } { cues.push("$cue ") }
+        }
+        assert cues == "Cue.Open Cue.Cancelled "
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 A-091 a change of account tells the badge, and nothing before the link of the new phone, aBadgeThatWaitsForAnAnswerIsToldThatTheAccountChanged" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        assert sent(out, at).starts_with("link-on ")
+        // As `build` leaves a badge, before the `link` of the new phone.
+        r.served = .Some(Served { at, session: "s1", trial: false })
+        out.clear()
+        told(mut r, 0, an_answer(), mut out)
+        assert sent(out, at) == ""
+        told(mut r, 0, linked(true), mut out)
+        told(mut r, 0, an_answer(), mut out)
+        step(mut r, .SignOut, mut out)
+        // Queued for the badge by the new phone before its `link`.
+        told(mut r, 1, an_answer(), mut out)
+        told(mut r, 1, linked(true), mut out)
+        assert sent(out, at).starts_with("link-on answer link-off ")
+        assert sent(out, at).ends_with("link-on ")
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 aReplayDoesNotOutliveTheAccount" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let before = std.sync.Shared.with_mutex(device, { mut d => d.stops })
+        step(mut r, .SignOut, mut out)
+        assert std.sync.Shared.with_mutex(device, { mut d => d.stops }) > before
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 an alert or a take during a change of account reaches nothing of the new one" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        told(mut r, 0, linked(true), mut out)
+        step(mut r, .Watch { on: true }, mut out)
+        step(mut r, .SignOut, mut out)
+        // Another account takes its place while the call of the first one closes.
+        signed_account("https://other.example.test", 0)
+        told(mut r, 1, linked(true), mut out)
+        out.clear()
+        told(mut r, 0, an_answer(), mut out)
+        told(mut r, 0, linked(true), mut out)
+        told(mut r, 0, .Notify { chat_id: "old", told: .Some(phone.alerts.Told { kind: .Message, title: "t", text: "x" }) }, mut out)
+        told(mut r, 0, .Approval { chat_id: "old" }, mut out)
+        told(mut r, 0, opened_call(), mut out)
+        step(mut r, .Signal { run: 1, signal: .Joined }, mut out)
+        step(mut r, .Heard { run: 1, signal: .Joined }, mut out)
+        step(mut r, .Version { generation: 0, version: "9.9.9" }, mut out)
+        assert sent(out, at) == "" && notices(out) == "" && !asks_version(out)
+        assert !r.calling && !r.joined && r.version == .None
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 the call of an earlier account has 6 s to close, then its tasks end" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        ask_turn(mut r, at, 1, mut out)
+        let asked = out.clone()
+        understood(mut r, asked, 1, mut out)
+        out.clear()
+        step(mut r, .SignOut, mut out)
+        for effect in out {
+            assert !(effect is .End { .. })
+        }
+        let wait: Option<(u64, i64, u64)> = .None
+        for effect in out {
+            if effect is .After { generation, ms, id } {
+                if generation == 0 && id == CLOSING_ID { wait = .Some((generation, ms, id)) }
+            }
+        }
+        let .Some((generation, ms, id)) = wait else { return assert false }
+        assert ms == 6000
+        out.clear()
+        step(mut r, .Timer { generation, id }, mut out)
+        let ended = false
+        for effect in out {
+            if effect is .End { generation: over } { ended = over == 0 }
+        }
+        assert ended
+        let stopped = false
+        for effect in out {
+            if effect is .Work { generation: of, work: .End } { stopped = of == 0 }
+        }
+        assert stopped
+        out.clear()
+        step(mut r, .Call { generation: 0, event: .Timer { id: 1 } }, mut out)
+        assert out.is_empty()
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-086 the version is asked after each answer, and kept, theVersionThatAnswersACallIsKept" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        out.clear()
+        told(mut r, 0, linked(true), mut out)
+        assert !asks_version(out)
+        told(mut r, 0, an_answer(), mut out)
+        assert asks_version(out)
+        step(mut r, .Version { generation: 0, version: "0.15.0" }, mut out)
+        assert r.version == .Some("0.15.0") && r.called_version == .Some("0.15.0")
+        assert core.Prefs.text("calledVersion") == .Some("0.15.0")
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-078 the last look is neither read nor written while the account is not confirmed" {
+    let device = machine_device()
+    provide { KeptPrefs(device.share()) } {
+        core.set(.AlertsSeen { at_s: .Some(123) })
+        provide { app.Looks(false, false) } {
+            assert phone.alerts.Seen.get() == .None
+            phone.alerts.Seen.set(456)
+        }
+        assert core.Prefs.long("alertsSeen") == .Some(123)
+        provide { app.Looks(true, true) } {
+            assert phone.alerts.Seen.get() == .Some(123)
+            phone.alerts.Seen.set(456)
+        }
+        assert core.Prefs.long("alertsSeen") == .Some(456)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-078 anotherAccountIsDatedAgainOnceItsNameIsKnown, the signals are followed again" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 0)
+        let out: Vec<RelayEffect> = []
+        let guard = new_guard()
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        step(mut r, .Watch { on: true }, mut out)
+        let _ = r.take("s1", net.Time.now(), mut out)
+        core.set(.AlertsSeen { at_s: .Some(123) })
+        std.sync.Shared.with_mutex(guard, { mut g => g.generation = 1 })
+        step(mut r, .SignedIn { attempt: 0, generation: 1, session: account.Stored {
+            server: SERVER, session_id: "new", access_token: "a", expires_at: 0, refresh_token: "r" }, previous: .None }, mut out)
+        assert r.unconfirmed
+        step(mut r, .Signal { run: followed(out), signal: .Joined }, mut out)
+        for effect in out {
+            assert !(effect is .Work { work: .Job { job: .Alerts { job: .CatchUp { .. } }, .. }, .. })
+        }
+        assert core.Prefs.long("alertsSeen") == .Some(123)
+        out.clear()
+        step(mut r, .Named { generation: 1, name: "Bob", server: SERVER }, mut out)
+        assert !r.unconfirmed
+        let again = false
+        for effect in out {
+            if effect is .Work { generation: 1, work: .Follow { .. } } { again = true }
+        }
+        assert again
+        step(mut r, .Signal { run: followed(out), signal: .Joined }, mut out)
+        assert (core.Prefs.long("alertsSeen") ?? 0) > 123
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-067 A-069 A-070 A-071 A-072 A-073 A-074 A-075 each failure of a sign-in is said, and cleared at once by the next one" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let cases: Vec<(account.SignInFailed, str)> = [
+            (.BadAddress, "Adresse refusée : elle doit commencer par https://"),
+            (.Refused, "La connexion a été refusée. Recommence."),
+            (.TimedOut, "Aucune approbation reçue en 10 minutes. Recommence."),
+            (.NotSaved, "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."),
+            (.Net { problem: .Unreachable { unsent: true } }, "Le serveur ne répond pas. Réessaie plus tard."),
+            (.Net { problem: .Server { status: 502 } }, "Le serveur a répondu de façon inattendue (HTTP 502)."),
+            (.Net { problem: .Broken }, "Erreur inattendue (IOException)."),
+        ]
+        let attempt: u64 = 0
+        for case in cases {
+            let (failure, text) = case
+            step(mut r, .SignIn { address: SERVER }, mut out)
+            assert r.sign_in_error == .None
+            attempt += 1
+            // An earlier sign-in says nothing.
+            step(mut r, .SignInRefused { attempt: attempt - 1, failure }, mut out)
+            assert r.sign_in_error == .None
+            step(mut r, .SignInRefused { attempt, failure }, mut out)
+            assert r.sign_in_error == .Some(text.clone())
+        }
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-068 A-072 a sign-in cancelled when its session is saved keeps nothing" {
+    let device = machine_device()
+    provide { app.Kept(device.share()) } {
+        let guard = new_guard()
+        let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+        let tell = events.sink()
+        let value = account.Stored { server: SERVER, session_id: "s", access_token: "a", expires_at: 0, refresh_token: "r" }
+        std.sync.Shared.with_mutex(guard, { mut g => g.attempt = 2 })
+        assert !std.sync.Shared.with_mutex(guard, { mut g => keep_new(mut g, 1, value, tell) })
+        assert std.sync.Shared.with_mutex(guard, { mut g => g.generation }) == 0
+        assert events.try_recv() is .Err(_)
+        assert std.sync.Shared.with_mutex(guard, { mut g => keep_new(mut g, 2, value, tell) })
+        assert std.sync.Shared.with_mutex(guard, { mut g => g.generation }) == 1
+        assert events.try_recv() is .Ok(.SignedIn { .. })
+        std.sync.Sink.release(move tell)
+        std.sync.Channel.release(move events)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 the session of an earlier account is neither read, written nor cleared" {
+    let device = machine_device()
+    provide { app.Kept(device.share()) } {
+        let guard = new_guard()
+        let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+        let value = account.Stored { server: SERVER, session_id: "s", access_token: "a", expires_at: 0, refresh_token: "r" }
+        // The channel closes with its last sink.
+        let held = events.sink()
+        try { account.Store.save(value)? } catch { account.NotKept {} => assert false, }
+        std.sync.Shared.with_mutex(guard, { mut g => g.generation = 1 })
+        provide { app.Guarded(guard.share(), 0, events.sink()) } {
+            assert (try account.Store.load()) == .Ok(.None)
+            assert (try account.Store.save(account.Stored { session_id: "late", ..value.clone() })) is .Ok(_)
+            account.Store.clear()
+        }
+        assert std.sync.Shared.with_mutex(device, { mut d => d.stored.clone() }) == .Some(value.clone())
+        assert events.try_recv() is .Err(_)
+        provide { app.Guarded(guard.share(), 1, events.sink()) } {
+            account.Store.clear()
+        }
+        assert events.try_recv() is .Ok(.Expired { generation: 1 })
+        std.sync.Sink.release(move held)
+        std.sync.Channel.release(move events)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+/// One spoken turn of the badge.
+fn ask_turn(mut r: Relay, at: u64, turn: u32, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    r.receive(at, .Start { turn }, net.Time.now(), mut out)
+    r.audio(at, turn, Vec.filled(6400, 1), net.Time.now(), mut out)
+    r.receive(at, .Send { turn }, net.Time.now(), mut out)
+}
+
+/// The generation and link of the last call asked to the worker.
+fn open_of(out: Vec<RelayEffect>) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for effect in out {
+        if effect is .Work { generation, work: .Open { at, .. } } { found = .Some((generation, at)) }
+    }
+    found
+}
+
+fn ready(mut r: Relay, call: (u64, u64), mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let (generation, link) = call
+    step(mut r, .Call { generation, event: .Ready { link, ready: call.Ready { model: "m", voice: "v" } } }, mut out)
+}
+
+fn parsed(text: str) -> std.json.Value {
+    let value = try std.json.decode<std.json.Value>(text)
+    match value {
+        .Ok(found) => found.clone()
+        .Err(_) => .Null
+    }
+}
+
+/// An event of the server on this call.
+fn from_server(mut r: Relay, call: (u64, u64), text: str, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let (generation, link) = call
+    step(mut r, .Call { generation, event: .Message { link, event: parsed(text) } }, mut out)
+}
+
+/// Lets time pass, with the timers that `from` asked and those they ask.
+fn wait(mut r: Relay, from: Vec<RelayEffect>, ms: i64, mut out: Vec<RelayEffect>) needs { RelayAround, std.sys.Clock } {
+    let end = net.Time.now().ticks_ms + ms
+    let timers: Vec<(i64, u64, u64)> = []
+    let seen = from.clone()
+    loop {
+        let now = net.Time.now().ticks_ms
+        for effect in seen {
+            if effect is .After { generation, ms: after, id } {
+                if id != CLOSING_ID { timers.push((now + after, generation, id)) }
+            }
+        }
+        if now >= end { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let due: Vec<(u64, u64)> = []
+        let later: Vec<(i64, u64, u64)> = []
+        for (at, generation, id) in timers {
+            if at <= net.Time.now().ticks_ms { due.push((generation, id)) } else { later.push((at, generation, id)) }
+        }
+        timers = move later
+        let asked: Vec<RelayEffect> = []
+        for (generation, id) in due { step(mut r, .Timer { generation, id }, mut asked) }
+        for effect in asked { out.push(effect.clone()) }
+        seen = move asked
+    }
+}
+
+/// The turn is heard and understood: its question is then to be written.
+fn understood(mut r: Relay, from: Vec<RelayEffect>, turn: u32, mut out: Vec<RelayEffect>) needs { RelayAround, std.sys.Clock } {
+    let call = open_of(from) ?? (0u64, 0u64)
+    assert call != (0u64, 0u64)
+    let asked: Vec<RelayEffect> = []
+    ready(mut r, call, mut asked)
+    from_server(mut r, call, "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"i$turn\"}", mut asked)
+    from_server(mut r, call, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"i$turn\"}", mut asked)
+    from_server(mut r, call, "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"i$turn\",\"transcript\":\"Why?\"}", mut asked)
+    for effect in asked { out.push(effect.clone()) }
+    wait(mut r, asked, 3000, mut out)
+}
+
+/// Answers the writes and readings asked in `out` from `read` on.
+fn serve_jobs_of(mut r: Relay, start: u64, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let read = start
+    while read < out.len() {
+        let found: Option<(u64, u64, call.talk.Done)> = .None
+        if out[read] is .Work { generation, work: .Job { id, job: .Talk { job } } } {
+            let done: Option<call.talk.Done> = match job {
+                .Ask { .. } => .Some(.Asked { result: .Ok(.Created { added: webui.Added { chat_id: "c", message_id: "m" }, model: "m" }) })
+                .Title { .. } => .Some(.Titled)
+                .Read { .. } => .Some(.Read { chat: .None })
+                .Reply { .. } => .Some(.Replied { result: .Ok("reply") })
+                .Save { .. } => .Some(.Saved)
+                .Submit { .. } => .Some(.Submitted { result: .Ok(.Busy) })
+                _ => .None
+            }
+            if move done is .Some(known) { found = .Some((generation, id, move known)) }
+        }
+        read += 1
+        if move found is .Some((generation, id, done)) {
+            step(mut r, .Done { generation, id, done: .Talk { done: move done } }, mut out)
+        }
+    }
+}
+
+/// The voice starts to say the answer of this turn.
+fn voice(mut r: Relay, call: (u64, u64), turn: u32, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let sound = std.enc.base64_str(Vec.filled(4800, 0u8).view_of(), .Standard)
+    from_server(mut r, call, "{\"type\":\"response.created\",\"response\":{\"id\":\"r$turn\",\"metadata\":{\"input_item_id\":\"i$turn\"}}}", mut out)
+    from_server(mut r, call, "{\"type\":\"response.output_audio.delta\",\"response_id\":\"r$turn\",\"item_id\":\"v$turn\",\"content_index\":0,\"delta\":\"$sound\"}", mut out)
+    from_server(mut r, call, "{\"type\":\"response.output_audio_transcript.done\",\"response_id\":\"r$turn\",\"item_id\":\"v$turn\",\"transcript\":\"Because.\"}", mut out)
+}
+
+/// A whole turn of the badge, up to its written answer. Gives its call.
+fn exchange(mut r: Relay, at: u64, turn: u32, mut out: Vec<RelayEffect>) -> (u64, u64) needs { RelayAround, std.sys.Clock } {
+    let asked: Vec<RelayEffect> = []
+    ask_turn(mut r, at, turn, mut asked)
+    let call = open_of(asked) ?? (0u64, 0u64)
+    let from = out.len()
+    for effect in asked { out.push(effect.clone()) }
+    understood(mut r, asked, turn, mut out)
+    serve_jobs_of(mut r, from, mut out)
+    voice(mut r, call, turn, mut out)
+    from_server(mut r, call, "{\"type\":\"response.done\",\"response\":{\"id\":\"r$turn\",\"status\":\"completed\"}}", mut out)
+    serve_jobs_of(mut r, from, mut out)
+    call
+}
+
+fn answered(out: Vec<RelayEffect>, turn: u32) -> bool {
+    for effect in out {
+        if effect is .Badge { message: .Answer { turn: told, .. }, .. } {
+            if told == turn { return true }
+        }
+    }
+    false
+}
+
+/// Signed in as the sign-in task does it: saved, one generation later.
+fn signed_again(mut r: Relay, guard: std.sync.Shared<std.sync.Mutex<Guard>>, mut out: Vec<RelayEffect>)
+    needs { RelayAround } {
+    let generation = std.sync.Shared.with_mutex(guard, { mut g =>
+        g.generation += 1
+        g.generation
+    })
+    let session = account.Stored {
+        server: SERVER, session_id: "new", access_token: "a", expires_at: 4102444800, refresh_token: "r",
+    }
+    try { account.Store.save(session)? } catch { account.NotKept {} => assert false }
+    step(mut r, .SignedIn { attempt: 0, generation, session, previous: .None }, mut out)
+}
+
+test "theEndOfACallIsReportedAfterTheVoiceIsSilenced A-083" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        out.clear()
+        ask_turn(mut r, at, 1, mut out)
+        let call = open_of(out) ?? (0u64, 0u64)
+        let from = out.len()
+        let asked = out.clone()
+        understood(mut r, asked, 1, mut out)
+        serve_jobs_of(mut r, 0, mut out)
+        voice(mut r, call, 1, mut out)
+        assert from > 0 && speaking(out, 1)
+        let before = std.sync.Shared.with_mutex(device, { mut d => d.stops })
+        out.clear()
+        let (generation, link) = call
+        step(mut r, .Call { generation, event: .Lost { link, cause: .Broken } }, mut out)
+        // The voice is stopped within the step, the end is an effect done after it.
+        assert std.sync.Shared.with_mutex(device, { mut d => d.stops }) > before
+        assert count_ended(out) == 1
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+fn speaking(out: Vec<RelayEffect>, turn: u32) -> bool {
+    for effect in out {
+        if effect is .Badge { message: .Speaking { turn: told, on }, .. } {
+            if told == turn && on { return true }
+        }
+    }
+    false
+}
+
+test "signingOutForgetsTheConversations A-083" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        let asked = refresh_of(out) ?? (0u64, 0u64)
+        let chats: Vec<webui.ChatSummary> = [webui.ChatSummary { id: "chat1", title: "T", updated_at: 4000000000, last_read_at: 0 }]
+        out.clear()
+        let (generation, id) = asked
+        step(mut r, .Done { generation, id, done: .Refresh { chats: .Some(move chats), chat: .None } }, mut out)
+        assert listed(out, at) == .Some(1)
+        out.clear()
+        step(mut r, .SignOut, mut out)
+        signed_again(mut r, guard, mut out)
+        // The new account reads nothing: its list is empty until its server answers.
+        let (generation, id) = refresh_of(out) ?? (0u64, 0u64)
+        assert generation == 2
+        step(mut r, .Done { generation, id, done: .Refresh { chats: .None, chat: .None } }, mut out)
+        let lists: u64 = 0
+        for effect in out {
+            if effect is .Badge { message: .Conversations { items }, .. } {
+                assert items.is_empty()
+                lists += 1
+            }
+        }
+        assert lists > 0
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+/// The generation and number of the last reading of the lists.
+fn refresh_of(out: Vec<RelayEffect>) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for effect in out {
+        if effect is .Work { generation, work: .Job { id, job: .Refresh { .. } } } { found = .Some((generation, id)) }
+    }
+    found
+}
+
+/// How many conversations the badge was last given.
+fn listed(out: Vec<RelayEffect>, at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for effect in out {
+        if effect is .Badge { at: to, message: .Conversations { items } } {
+            if to == at { found = .Some(items.len()) }
+        }
+    }
+    found
+}
+
+test "aSignInWithACallOpenEndsItAndServesTheNewAccount A-083" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        let _ = exchange(mut r, at, 1, mut out)
+        assert answered(out, 1) && count_ended(out) == 0
+        signed_again(mut r, guard, mut out)
+        assert count_ended(out) == 1
+        let (generation, _) = exchange(mut r, at, 2, mut out)
+        assert generation == 1 && answered(out, 2)
+        let links = ""
+        for effect in out {
+            if effect is .Badge { message: .Link { on }, .. } { links.push(if on { "on " } else { "off " }) }
+        }
+        assert links == "on off on "
+        assert count_ended(out) == 1
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+/// The run of the last following asked in `out`.
+fn followed(out: Vec<RelayEffect>) -> u64 {
+    let found: u64 = 0
+    for effect in out {
+        if effect is .Work { work: .Follow { run }, .. } { found = run }
+    }
+    found
+}
+
+test "A-083 the expiry told by an earlier generation leaves the new account signed in" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        signed_again(mut r, guard, mut out)
+        step(mut r, .Expired { generation: 0 }, mut out)
+        assert r.account is .In { .. }
+        step(mut r, .Expired { generation: 1 }, mut out)
+        assert r.account == .Expired
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-068 A-080 a sign-in saved before a sign-out, and told after it, signs nobody in" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        step(mut r, .Watch { on: true }, mut out)
+        // Saved as generation 1, then signed out: generation 2.
+        std.sync.Shared.with_mutex(guard, { mut g => g.generation = 1 })
+        step(mut r, .SignOut, mut out)
+        out.clear()
+        let session = account.Stored { server: SERVER, session_id: "new", access_token: "a", expires_at: 0, refresh_token: "r" }
+        step(mut r, .SignedIn { attempt: 1, generation: 1, session, previous: .None }, mut out)
+        assert r.account == .None && !r.live
+        for effect in out {
+            assert !(effect is .Start { .. } || effect is .Work { .. })
+        }
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-076 A-077 a sign-in clears the notices and keeps its server" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        out.clear()
+        std.sync.Shared.with_mutex(guard, { mut g => g.generation = 1 })
+        let session = account.Stored {
+            server: "https://other.example.test", session_id: "new", access_token: "a", expires_at: 0, refresh_token: "r",
+        }
+        step(mut r, .SignedIn { attempt: 0, generation: 1, session, previous: .None }, mut out)
+        let cleared = false
+        for effect in out {
+            if effect is .Notice { notice: .Cleared } { cleared = true }
+        }
+        assert cleared
+        assert core.Prefs.text("server") == .Some("https://other.example.test")
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-068 A-079 what an earlier attempt tells is ignored" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        step(mut r, .SignIn { address: SERVER }, mut out)
+        step(mut r, .SignIn { address: SERVER }, mut out)
+        step(mut r, .SignInWaiting { attempt: 1, url: "old" }, mut out)
+        assert r.account is .In { .. }
+        step(mut r, .SignInWaiting { attempt: 2, url: "new" }, mut out)
+        assert r.account == .Waiting { url: "new" }
+        step(mut r, .Fetched { generation: 0, release: .Some(1), version: .None, expired: false }, mut out)
+        assert r.account == .Waiting { url: "new" }
+        step(mut r, .Fetched { generation: 0, release: .Some(2), version: .None, expired: false }, mut out)
+        assert r.account is .In { .. }
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-081 an expiry found while the models are read, answered with their question" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        out.clear()
+        step(mut r, .AskModels { ask: 7 }, mut out)
+        assert out.len() == 1 && out[0] is .Work { work: .Models { ask: 7 }, .. }
+        out.clear()
+        step(mut r, .Models { generation: 0, ask: 7, models: .Err(.SessionExpired) }, mut out)
+        assert r.account == .Expired
+        let answered = false
+        for effect in out {
+            if effect is .Models { ask, .. } { answered = ask == 7 }
+        }
+        assert answered
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-081 A-085 a following that ended is started again by the next take, a running one is checked" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        step(mut r, .Watch { on: true }, mut out)
+        let run = followed(out)
+        out.clear()
+        let _ = r.take("s1", net.Time.now(), mut out)
+        let checked = false
+        for effect in out {
+            if effect is .Work { work: .CheckLive { run: of }, .. } { checked = of == run }
+        }
+        assert checked
+        out.clear()
+        step(mut r, .Heard { run, signal: .Joined }, mut out)
+        assert r.joined && out[0] is .Live { signal: .Joined }
+        step(mut r, .FollowEnded { generation: 0, run, expired: false }, mut out)
+        out.clear()
+        step(mut r, .CheckLive, mut out)
+        assert followed(out) > run
+        step(mut r, .FollowEnded { generation: 0, run: followed(out), expired: true }, mut out)
+        assert r.account == .Expired && !r.live
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-083 A-090 the discreet mode goes to the phone of the next account" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        step(mut r, .Output { discreet: true }, mut out)
+        signed_again(mut r, guard, mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        out.clear()
+        let _ = exchange(mut r, at, 1, mut out)
+        let replay = false
+        for effect in out {
+            if effect is .Badge { message: .Phone { can_replay, .. }, .. } { replay = replay || can_replay }
+        }
+        assert replay
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-078 a phone whose account was just left by a sign-in dates nothing" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        // Saved by the sign-in task, not yet told to the relay.
+        std.sync.Shared.with_mutex(guard, { mut g => g.generation = 1 })
+        let _ = r.take("s1", net.Time.now(), mut out)
+        assert core.Prefs.long("alertsSeen") == .None
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+/// `soon`: how many seconds are left, for the call to be renewed.
+priv fn renewed_when(soon: i64) needs { std.sys.Clock, std.sys.Random } {
+    let device = machine_device()
+    provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        let (generation, link) = exchange(mut r, at, 1, mut out)
+        step(mut r, .SpeakerIdle, mut out)
+        let now_s = net.Time.now().wall_ms / 1000
+        let far = 31556889864403199 - now_s
+        for (left, renewed) in [(3600i64, false), (far, false), (1798027200000000000, false), (-1798027200000000000, false), (soon, true)] {
+            step(mut r, .Opening { generation, access_ends_s: .Some(now_s + left) }, mut out)
+            out.clear()
+            r.receive(at, .Awake { on: true }, net.Time.now(), mut out)
+            let hung = false
+            for effect in out {
+                if effect is .Work { generation: of, work: .Hangup { at: over } } { hung = of == generation && over == link }
+            }
+            assert hung == renewed
+        }
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the end told at its opening" {
+    provide { std.sys.Host } {
+        renewed_when(100)
+        // Near the first date there is: its milliseconds do not fit.
+        renewed_when(-31557014167219200 + 1000000)
+    }
+}
+
+test "A-068 A-079 the refusal of an earlier attempt is ignored" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        step(mut r, .SignIn { address: SERVER }, mut out)
+        step(mut r, .SignIn { address: SERVER }, mut out)
+        step(mut r, .SignInWaiting { attempt: 2, url: "new" }, mut out)
+        step(mut r, .SignInRefused { attempt: 1, failure: .TimedOut }, mut out)
+        assert r.account == .Waiting { url: "new" } && r.sign_in_error is .None
+        step(mut r, .SignInRefused { attempt: 2, failure: .TimedOut }, mut out)
+        assert r.sign_in_error is .Some(_) && !(r.account is .Waiting { .. })
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-079 the end of the sound says nothing to the phone of the old account" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        let _ = exchange(mut r, at, 1, mut out)
+        signed_again(mut r, guard, mut out)
+        out.clear()
+        step(mut r, .SpeakerIdle, mut out)
+        assert out.is_empty()
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}

@@ -1,0 +1,323 @@
+namespace link
+
+/// The `key=hexadecimal` lines of a shared vector file.
+priv fn vectors(name: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    for line in std.sys.Fs.read_text("link/testdata/$name")?.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split("=")
+        let hex: view str = parts[1]
+        let bytes: Vec<u8> = []
+        for i in 0..hex.len() / 2 {
+            bytes.push((nibble(hex.byte(2 * i)) << 4) | nibble(hex.byte(2 * i + 1)))
+        }
+        out.insert(parts[0].clone(), move bytes)
+    }
+    out
+}
+
+priv fn entry(v: Map<str, Vec<u8>>, key: str) -> Vec<u8> fails { NotFound } { v.get(key)? }
+
+priv fn text_of(v: Map<str, Vec<u8>>, key: str) -> str fails { NotFound, Malformed } {
+    std.text.from_utf8_slice(entry(v, key)?)?
+}
+
+priv fn nibble(c: u8) -> u8 {
+    if c <= '9' { c - '0' } else { c - 'a' + 10 }
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? "not UTF-8"
+}
+
+priv fn samples(bytes: [u8]) -> Vec<i16> {
+    let out: Vec<i16> = []
+    for i in 0..bytes.len() / 2 {
+        out.push((bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)).to_i16())
+    }
+    out
+}
+
+priv fn add_all(mut r: Reassembly, fragments: Vec<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fragments {
+        if r.add(f) is .Some(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+priv fn assert_texts(got: Vec<str>, want: str) {
+    assert got.len() == 1
+    assert got[0] == want
+}
+
+priv fn repeated(part: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+test "R-001 R-002 R-003 R-004 R-005 the constants of the format" {
+    assert VERSION == 1
+    assert MAX_MESSAGE == 32768
+    assert NAME == "RELAIS"
+    assert SERVICE == "6f1d0001-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert VOICE == "6f1d0002-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert TO_PHONE == "6f1d0003-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert TO_BADGE == "6f1d0004-5b0e-4c55-9d0a-3f2b7c1e8a40"
+    assert SPEAKER == "6f1d0005-5b0e-4c55-9d0a-3f2b7c1e8a40"
+}
+
+test "R-006 R-007 R-009 R-014 the shared link vectors" {
+    provide { std.sys.Host } {
+        let v = vectors("link-vectors.txt")?
+        let r = Reassembly.new()
+        for name in ["short", "long"] {
+            let count: u64 = if name == "short" { 1 } else { 3 }
+            let message = text_of(v, "$name.message")?
+            let cut = fragments(message, 247)
+            assert cut.len() == count
+            for n in 0..count {
+                let want = entry(v, "$name.fragment${n + 1}")?
+                assert cut[n] == want
+            }
+            assert_texts(add_all(mut r, cut), message)
+        }
+        assert entry(v, "long.message")?.len() == 600
+        assert entry(v, "short.fragment1")?[0] == 0xC0
+
+        let .Some(frame) = VoiceFrame.parse(entry(v, "voice.frame")?) else { assert false; return }
+        assert frame.turn == 7
+        assert frame.seq == 258
+        assert frame.predictor == -1234
+        assert frame.index == 42
+        assert frame.data.len() == 160
+        for i in 0..160u64 { assert frame.data[i] == i.to_u8() }
+    }
+}
+
+test "R-006 R-007 a character cut in two survives" {
+    let message = "a${repeated("é€", 30)}"
+    let cut = fragments(message, 8)
+    let split = false
+    for f in cut {
+        assert f.len() <= 5
+        if f[1] & 0xC0 == 0x80 { split = true }
+    }
+    assert split
+    let r = Reassembly.new()
+    assert_texts(add_all(mut r, cut), message)
+}
+
+test "R-007 an mtu without room still cuts by one byte" {
+    for mtu in [0u64, 4, 5] {
+        let cut = fragments("ab", mtu)
+        assert cut.len() == 2
+        let r = Reassembly.new()
+        assert_texts(add_all(mut r, cut), "ab")
+    }
+}
+
+test "R-008 an empty message gives no fragment" {
+    assert fragments("", 247).is_empty()
+}
+
+test "R-010 a fragment under two bytes drops the message under way" {
+    let good = fragments("abcdefgh", 8)
+    let r = Reassembly.new()
+    let empty: Vec<u8> = []
+    let header_only: Vec<u8> = [0x01]
+    assert r.add(good[0]) is .None
+    assert r.add(empty) is .None
+    assert r.add(good[1]) is .None
+    assert r.add(good[0]) is .None
+    assert r.add(header_only) is .None
+    assert r.add(good[1]) is .None
+}
+
+test "R-011 a first fragment restarts at the number it carries" {
+    let r = Reassembly.new()
+    let stale: Vec<u8> = [0x80, 'x']
+    let first: Vec<u8> = [0x85, 'a']
+    let last: Vec<u8> = [0x46, 'b']
+    assert r.add(stale) is .None
+    assert r.add(first) is .None
+    assert r.add(last) == .Some("ab")
+}
+
+test "R-012 a lost fragment drops only its message" {
+    let first = fragments("abcdefghijkl", 8)
+    for lost in 0..first.len() {
+        let r = Reassembly.new()
+        for i in 0..first.len() {
+            if i != lost { assert r.add(first[i]) is .None }
+        }
+        assert_texts(add_all(mut r, fragments("mnopqrstuvwx", 8)), "mnopqrstuvwx")
+    }
+}
+
+test "R-012 reset forgets the message under way" {
+    let good = fragments("abcdefgh", 8)
+    let r = Reassembly.new()
+    assert r.add(good[0]) is .None
+    r.reset()
+    assert r.add(good[1]) is .None
+    assert_texts(add_all(mut r, good), "abcdefgh")
+}
+
+test "R-001 R-006 R-012 a message over 32 KiB is dropped" {
+    let r = Reassembly.new()
+    let largest = repeated("a", MAX_MESSAGE)
+    // More than 64 fragments: their number wraps.
+    assert_texts(add_all(mut r, fragments(largest, 247)), largest)
+    assert add_all(mut r, fragments("${largest}a", 247)).is_empty()
+    assert_texts(add_all(mut r, fragments("b", 247)), "b")
+}
+
+test "R-013 invalid UTF-8 gives nothing and resets" {
+    let r = Reassembly.new()
+    let bad: Vec<u8> = [0xC0, 0xFF]
+    let after: Vec<u8> = [0x41, 'a']
+    assert r.add(bad) is .None
+    assert r.add(after) is .None
+    let surrogate: Vec<u8> = [0xC0, 0xED, 0xA0, 0x80]
+    assert r.add(surrogate) is .None
+}
+
+test "R-015 other sizes and wild indexes are refused" {
+    provide { std.sys.Host } {
+        let frame = entry(vectors("link-vectors.txt")?, "voice.frame")?
+        assert VoiceFrame.parse(frame[0..168]) is .None
+        let longer = frame.clone()
+        longer.push(0)
+        assert VoiceFrame.parse(longer) is .None
+        frame[8] = 88
+        assert VoiceFrame.parse(frame).is_some()
+        frame[8] = 89
+        assert VoiceFrame.parse(frame) is .None
+    }
+}
+
+test "R-014 R-016 the header is little-endian and the turn keeps its 32 bits" {
+    let bytes: Vec<u8> = Vec.filled(169, 0xFFu8)
+    bytes[8] = 0
+    let .Some(frame) = VoiceFrame.parse(bytes) else { assert false; return }
+    assert frame.turn == 4294967295
+    assert frame.seq == 65535
+    assert frame.predictor == -1
+}
+
+test "R-017 speaker frames are those of the badge" {
+    let codec = Adpcm {}
+    let want = [
+        "01020304ffff000000ffffff4c43333443ff0c000101111121ff19000010100111ff00000000101001df00000001101111ff80000100101001df00000001011120ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010",
+        "010203040000701a3edf00000001101111ff80000100101001df00000001101111ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010df00000001101111ff80000100101001df00000001101111ff80100000101010",
+    ]
+    for n in 0..2u64 {
+        let pcm: Vec<i16> = []
+        for i in 0..320u64 {
+            pcm.push(((((n * 320 + i) * 1000) % 16000).to_i32() - 8000).to_i16())
+        }
+        let seq: i32 = if n == 0 { 0xFFFF } else { 0 }
+        assert hex(speaker_frame(0x04030201, seq, mut codec, pcm)) == want[n]
+    }
+}
+
+test "R-018 a stop is a header alone" {
+    assert hex(speaker_stop(0x01020304, 42)) == "040302012a00000000"
+}
+
+test "R-023 R-025 R-026 R-027 R-029 the shared ADPCM vectors give the same bytes" {
+    provide { std.sys.Host } {
+        let v = vectors("adpcm-vectors.txt")?
+        let encoder = Adpcm {}
+        for n in 1..=3u64 {
+            let before = encoder
+            let data = encoder.encode(samples(entry(v, "pcm$n")?))
+            let block = entry(v, "block$n")?
+            let predictor = samples(block[2..4])[0].to_i32()
+            let index = block[4].to_i32()
+            assert data.len() == 160
+            assert hex(data) == hex(block[6..block.len()])
+            assert before == Adpcm { predictor: predictor, index: index }
+            // Each block decodes alone from the state it carries.
+            let decoder = before
+            assert decoder.decode(data) == samples(entry(v, "decoded$n")?)
+        }
+    }
+}
+
+test "R-027 R-028 a wild index is brought back and the predictor stays in range" {
+    let wild = Adpcm { predictor: -32768, index: 255 }
+    let top = Adpcm { predictor: -32768, index: 88 }
+    let data: Vec<u8> = Vec.filled(160, 0xFFu8)
+    let pcm = wild.decode(data)
+    assert pcm == top.decode(data)
+    assert pcm[319] == -32768
+    assert wild.index == 88
+    let low = Adpcm { index: -3 }
+    let zero = Adpcm {}
+    assert low.decode(data) == zero.decode(data)
+}
+
+/// The block that every frame of these tests carries, decoded alone.
+priv fn lone_block() -> Vec<u8> {
+    let codec = Adpcm { predictor: 100, index: 20 }
+    let out: Vec<u8> = []
+    for sample in codec.decode(Vec.filled(160, 0x17u8)) {
+        out.push_u16_le(sample.to_u16())
+    }
+    out
+}
+
+/// Decodes a frame and asserts that this many blocks of silence come before its own.
+priv fn expect_silence(mut d: VoiceDecoder, turn: u32, seq: i32, blocks: u64) {
+    let pcm = d.decode(VoiceFrame { turn: turn, seq: seq, predictor: 100, index: 20, data: Vec.filled(160, 0x17u8) })
+    assert pcm.len() == (blocks + 1) * 640
+    for i in 0..blocks * 640 { assert pcm[i] == 0 }
+    assert hex(pcm[blocks * 640..pcm.len()]) == hex(lone_block())
+}
+
+test "R-019 R-022 three lost frames give 60 ms of silence" {
+    let d = VoiceDecoder.new()
+    expect_silence(mut d, 1, 0, 0)
+    expect_silence(mut d, 1, 4, 3)
+    expect_silence(mut d, 1, 5, 0)
+}
+
+test "R-019 a long gap is limited to one second" {
+    let d = VoiceDecoder.new()
+    expect_silence(mut d, 1, 0, 0)
+    expect_silence(mut d, 1, 200, 50)
+    expect_silence(mut d, 1, 201, 0)
+}
+
+test "R-020 a first frame or a new turn starts without silence" {
+    let d = VoiceDecoder.new()
+    expect_silence(mut d, 1, 9, 0)
+    expect_silence(mut d, 2, 40, 0)
+    expect_silence(mut d, 2, 41, 0)
+}
+
+test "R-021 seq wraps at 65536" {
+    let d = VoiceDecoder.new()
+    expect_silence(mut d, 1, 65534, 0)
+    expect_silence(mut d, 1, 65535, 0)
+    expect_silence(mut d, 1, 0, 0)
+    expect_silence(mut d, 1, 65535, 0)
+    expect_silence(mut d, 1, 2, 2)
+}
+
+test "R-021 a frame from behind is not a gap" {
+    let d = VoiceDecoder.new()
+    expect_silence(mut d, 1, 5, 0)
+    expect_silence(mut d, 1, 3, 0)
+    expect_silence(mut d, 1, 32771, 50)
+    expect_silence(mut d, 1, 5, 0)
+}

@@ -1,0 +1,50 @@
+namespace bench
+
+fn served(mut f: FakeWebUi, method: str, target: str, body: str) -> str {
+    match f.dispatch(method, target, body) {
+        .Some(r) => "${r.status} ${r.body}"
+        .None => "lost"
+    }
+}
+
+test "a seeded chat is listed with a default date and read with its history" {
+    let f = FakeWebUi {}
+    f.seed("c1", false)
+    assert served(mut f, "GET", "/api/v1/chats/?page=1", "") == r#"200 [{"id":"c1","title":"Seeded","updated_at":1700000000,"last_read_at":0}]"#
+    assert served(mut f, "GET", "/api/v1/chats/c1", "") == r#"200 {"id":"c1","title":"Seeded","updated_at":0,"run_ids":[],"chat":{"models":["m"],"history":{"currentId":"old","messages":{"old":{"id":"old","parentId":null,"role":"user","content":"Earlier"}}}}}"#
+}
+
+test "an unknown chat answers 401 and a failing path 500" {
+    let f = FakeWebUi {}
+    assert served(mut f, "GET", "/api/v1/chats/none", "") == "401 {}"
+    f.failing.push("/api/config")
+    assert served(mut f, "GET", "/api/config", "") == "500 {}"
+}
+
+test "a question starts a run that a cancel ends" {
+    let f = FakeWebUi {}
+    f.seed("c1", false)
+    let asked = served(mut f, "POST", "/api/chat/completions", r#"{"chat_id":"c1","id":"a","user_message":{"id":"old","content":"Hi"}}"#)
+    assert asked == r#"200 {"status":true,"run_ids":["run-a"]}"#
+    assert served(mut f, "POST", "/api/v1/chats/c1/runs/cancel", "{}") == "200 {}"
+    let chat = served(mut f, "GET", "/api/v1/chats/c1", "")
+    assert chat.contains(r#""run_ids":[]"#)
+    assert chat.contains(r#""done":true,"model":"m","output":[{"type":"message","status":"incomplete","content":[]}]"#)
+}
+
+test "a waiting tool call is listed until it is resolved" {
+    let f = FakeWebUi {}
+    f.block("b1", parse(r#"[{"type":"function_call","status":"pending"}]"#), "m-b1", "T", 3)
+    assert served(mut f, "GET", "/api/v1/activity/waiting?limit=50", "") == r#"200 {"items":[{"id":"b1"}]}"#
+    assert served(mut f, "POST", "/api/v1/chats/b1/messages/m-b1/resolve", "{}") == "200 {}"
+    assert served(mut f, "GET", "/api/v1/activity/waiting", "") == r#"200 {"items":[]}"#
+}
+
+test "a write merges the title and the messages, and a new chat gets its number" {
+    let f = FakeWebUi {}
+    let made = served(mut f, "POST", "/api/v1/chats/new", r#"{"chat":{"title":"T","history":{"currentId":"x","messages":{"x":{"id":"x"}}}}}"#)
+    assert made == r#"200 {"id":"chat1"}"#
+    assert f.last_message("chat1") == .Some("x")
+    f.finish("x", "done")
+    assert served(mut f, "GET", "/api/v1/chats/chat1", "").contains(r#""x":{"id":"x","done":true,"content":"done","output":[]}"#)
+}

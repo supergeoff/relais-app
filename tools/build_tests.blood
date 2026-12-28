@@ -1,0 +1,156 @@
+namespace tools
+
+/// The part of the manifest from this tag to its end.
+fn tag(manifest: str, start: str, end: str) -> str {
+    let at = manifest.find(start) ?? { return "" }
+    let rest = manifest[at..]
+    rest[0..rest.find(end) ?? 0].clone()
+}
+
+fn has(text: str, wanted: Vec<str>) -> bool {
+    for w in wanted { if !text.contains(w) { return false } }
+    true
+}
+
+test "A-002 A-003 A-004 A-005 A-006 A-007 A-008 A-017 A-018 what the manifest says" {
+    provide { std.sys.Host } {
+        let manifest = read("Test", "app/AndroidManifest.xml")?
+        assert has(manifest, ["package=\"top.supergeoff.relais\"", "android:name=\"android.hardware.bluetooth_le\" android:required=\"true\""])
+        assert has(tag(manifest, "<application", ">"), [
+            "\".App\"", "allowBackup=\"false\"", "enableOnBackInvokedCallback=\"true\"", "@xml/data_extraction_rules", "@mipmap/ic_launcher",
+            "label=\"RELAIS\"", "@style/Relais",
+        ])
+        assert has(tag(manifest, "<activity", "</activity>"), [
+            "\".MainActivity\"", "exported=\"true\"", "launchMode=\"singleTop\"", "windowSoftInputMode=\"adjustResize\"",
+            "android.intent.action.MAIN", "android.intent.category.LAUNCHER",
+        ])
+        assert has(tag(manifest, "<service", "/>"), ["\".RelayService\"", "exported=\"false\"", "foregroundServiceType=\"connectedDevice\""])
+        assert manifest.contains("<receiver android:name=\".AlarmReceiver\" android:exported=\"false\" />")
+        assert has(tag(manifest, "<receiver android:name=\".BootReceiver\"", "</receiver>"), [
+            "exported=\"false\"", "android.intent.action.BOOT_COMPLETED", "android.intent.action.MY_PACKAGE_REPLACED",
+        ])
+        let permissions: u64 = 0
+        for line in manifest.lines() { if line.contains("<uses-permission") { permissions += 1 } }
+        assert permissions == 12
+        assert manifest.contains("BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\"")
+        for name in [
+            "BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "POST_NOTIFICATIONS", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
+            "CHANGE_NETWORK_STATE", "RECEIVE_BOOT_COMPLETED", "WAKE_LOCK", "INTERNET", "ACCESS_NETWORK_STATE", "RECORD_AUDIO",
+            "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        ] { assert manifest.contains("\"android.permission.$name\"") }
+
+        let rules = read("Test", "app/res/xml/data_extraction_rules.xml")?
+        for part in [tag(rules, "<cloud-backup", "</cloud-backup>"), tag(rules, "<device-transfer", "</device-transfer>")] {
+            for domain in ["root", "file", "database", "sharedpref", "external", "device_root", "device_file", "device_database", "device_sharedpref"] {
+                assert part.contains("<exclude domain=\"$domain\"")
+            }
+        }
+    }
+}
+
+test "A-280 the icon has a monochrome version on its dark ground" {
+    provide { std.sys.Host } {
+        let icon = read("Test", "app/res/mipmap-anydpi/ic_launcher.xml")?
+        assert has(icon, ["<adaptive-icon", "<background", "<foreground", "<monochrome"])
+        assert read("Test", "app/res/values/theme.xml")?.contains("#0A0A0A")
+    }
+}
+
+test "O-002 a step that fails stops what follows" {
+    provide { std.sys.Host } {
+        let failed = try {
+            let _ = run("Étape voulue", "false", [])?
+            false
+        } catch { Failed { step } => step == "Étape voulue" }
+        assert failed
+    }
+}
+
+/// Keeps each command instead of running it. `git` knows one file, and every other program succeeds, except `broken`.
+priv layer Commands(ran: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = "${cmd.program} ${std.text.join(cmd.args, " ")}"
+        std.sync.Shared.with_mutex(ran, { mut all => all.push(line.clone()) })
+        let known = if line.contains("ls-files -coz") { "link/uplink.blood\0" } else { "" }
+        std.sys.Output { status: .Code(if !broken.is_empty() && line.contains(broken) { 1 } else { 0 }), stdout: known, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// The status of these words and the commands that they run, in order.
+priv fn ran(words: Vec<str>, broken: str) -> (u8, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    // The folders that `mkdir`, which does not run here, would have made.
+    for dir in ["build", "build/apk", "build/apk/classes", "build/apk/classes/top", "build/apk/classes/top/supergeoff", "build/apk/classes/top/supergeoff/relais"] { assert made(dir) }
+    let status = provide { std.sys.Process = Commands(log, broken) } { command(words) }
+    let all = std.sync.Shared.with_mutex(log, { all => all.clone() })
+    std.sync.Shared.release_mutex(move log)
+    (status, all)
+}
+
+/// Another test may make the same folder at the same time.
+priv fn made(dir: str) -> bool needs { std.sys.Fs } {
+    let _: Option<()> = try { std.sys.Fs.create_dir(dir)? }
+    try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn place(all: Vec<str>, what: str) -> i64 {
+    for i in 0..all.len() { if all[i].contains(what) { return i.to_i64() } }
+    -1
+}
+
+test "O-005 words that say nothing show the usage and give 2" {
+    provide { std.sys.Host } {
+        let cases: Vec<Vec<str>> = [[], ["remote"], ["autre"]]
+        for words in cases {
+            let (status, all) = ran(words, "")
+            assert status == 2
+            assert all.is_empty()
+        }
+    }
+}
+
+test "O-001 O-002 the APK comes after the tests and the static check, and is shown" {
+    provide { std.sys.Host } {
+        let (status, all) = ran(["apk"], "")
+        assert status == 0
+        assert all[0] == "blood test"
+        assert all[1] == "blood lint"
+        assert place(all, "aapt2 link") > 1
+        assert place(all, "apksigner sign") > place(all, "aapt2 link")
+        assert all[all.len() - 1] == "pwd "
+
+        let (stopped, few) = ran(["apk"], "blood lint")
+        assert stopped == 1
+        assert few == ["blood test", "blood lint"]
+    }
+}
+
+test "A-001 O-006 what the APK is" {
+    provide { std.sys.Host } {
+        let (_, all) = ran(["apk"], "")
+        let link = all[place(all, "aapt2 link").to_u64()].clone()
+        assert has(link, [
+            "--manifest app/AndroidManifest.xml", "--min-sdk-version 31 ", "--target-sdk-version 35 ", "--version-code 8 ", "--version-name 2.3.0 ", "--debug-mode ",
+        ])
+        assert read("Test", "app/AndroidManifest.xml")?.contains("package=\"top.supergeoff.relais\"")
+    }
+}
+
+test "O-003 O-004 the distant folder gets these files and keeps its caches, then the APK comes back" {
+    provide { std.sys.Host } {
+        let (status, all) = ran(["remote", "apk"], "")
+        assert status == 0
+        let clean = all[place(all, "-delete").to_u64()].clone()
+        assert clean.starts_with("ssh devbox cd ~/.cache/relais-app-build && find . -type f ")
+        assert has(clean, ["-not -path './build/*'", "-not -path './.blood/*'", "tar -xf .sources.tar"])
+        assert place(all, "scp -q build/sources.tar devbox:.cache/relais-app-build/.sources.tar") < place(all, "-delete")
+        assert place(all, "tools.main -- 'apk'") > place(all, "-delete")
+        assert place(all, "scp -q devbox:.cache/relais-app-build/build/relais.apk build/relais.apk") > place(all, "tools.main -- 'apk'")
+        assert std.sys.Fs.read_text("build/sources.txt")? == "link/uplink.blood"
+    }
+}

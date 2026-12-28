@@ -1,0 +1,308 @@
+/// The body of the request that asks the chat model, as `sendMessageSocket` writes it.
+namespace webui
+
+/// What is known of the answer to ask.
+struct Turn {
+    chat_id: str
+    /// The `chat` object of the chat.
+    content: std.json.Value
+    thread: Vec<std.json.Value>
+    question: std.json.Value
+    model: str
+    entry: std.json.Value
+    response_id: str
+    session: str
+}
+
+/// What the server, the account and the model allow.
+struct Rights {
+    features: std.json.Value
+    user: std.json.Value
+    meta: std.json.Value
+}
+
+fn supports(r: Rights, feature: str) -> bool {
+    flag(field(field(r.meta, "capabilities"), feature)) ?? true
+}
+
+fn enabled(features: std.json.Value, feature: str) -> bool {
+    flag(field(features, "enable_$feature")) == .Some(true)
+}
+
+fn allowed(r: Rights, feature: str) -> bool {
+    enabled(r.features, feature)
+        && (account.string(r.user, "role") == .Some("admin")
+            || flag(field(field(field(r.user, "permissions"), "features"), feature)) == .Some(true))
+}
+
+fn by_default(r: Rights, feature: str) -> bool {
+    allowed(r, feature) && supports(r, feature) && texts(field(r.meta, "defaultFeatureIds")).contains(feature.clone())
+}
+
+/// `false`, `true`, or the model that makes the images or the videos.
+fn media(r: Rights, feature: str, model_key: str) -> std.json.Value {
+    if !by_default(r, feature) { return bool_value(false) }
+    match word_at(r.meta, model_key) {
+        .Some(model) => single("model", string_value(model)),
+        .None => bool_value(true),
+    }
+}
+
+fn distinct(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        if !out.contains(v.clone()) { out.push(v.clone()) }
+    }
+    out
+}
+
+fn kept_in(values: Vec<str>, known: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        if known.contains(v.clone()) { out.push(v.clone()) }
+    }
+    out
+}
+
+fn tool_ids(r: Rights, ui: std.json.Value) -> Vec<str> needs { Web } fails { net.Problem } {
+    let wanted = if field(r.meta, "toolIds") is .List { .. } {
+        kept_in(texts(field(r.meta, "toolIds")), ids_of(offered("/api/v1/tools/")?))
+    } else {
+        texts(field(ui, "tools"))
+    }
+    let out: Vec<str> = []
+    for id in distinct(wanted) {
+        if enabled(r.features, if id.starts_with("server:") { "tool_servers" } else { "tools" }) { out.push(id.clone()) }
+    }
+    out
+}
+
+fn skill_ids(r: Rights) -> Vec<str> needs { Web } fails { net.Problem } {
+    let wanted = distinct(texts(field(r.meta, "skillIds")))
+    if wanted.len() == 0 { return wanted }
+    let active: Vec<str> = []
+    for skill in objects(offered("/api/v1/skills/")?) {
+        if flag(field(skill, "is_active")) == .Some(true) {
+            if account.string(skill, "id") is .Some(id) { active.push(id) }
+        }
+    }
+    kept_in(wanted, active)
+}
+
+fn filter_ids(r: Rights, entry: std.json.Value) -> Vec<str> {
+    kept_in(distinct(texts(field(r.meta, "defaultFilterIds"))), ids_of(field(entry, "filters")))
+}
+
+/// A text of the chat's or else of the account's, when not empty.
+fn system_prompt(chat_params: std.json.Value, ui: std.json.Value) -> Option<str> {
+    for source in [chat_params.clone(), ui.clone()] {
+        if account.string(source, "system") is .Some(prompt) {
+            if !prompt.is_empty() { return .Some(prompt) }
+        }
+    }
+    .None
+}
+
+/// The `stop` setting as a list: a text is cut at its commas.
+fn stop_tokens(stop: std.json.Value) -> Option<std.json.Value> {
+    let tokens: Vec<str> = []
+    match stop {
+        .List { .. } => tokens = texts(stop),
+        .Str { value } => {
+            if value.is_empty() { return .None }
+            for part in value.split(",") { tokens.push(trimmed(part)) }
+        },
+        _ => return .None,
+    }
+    let out: Vec<str> = []
+    for token in tokens {
+        if !token.is_empty() { out.push(unescaped(token)) }
+    }
+    .Some(strings_value(out))
+}
+
+/// Escapes such as `\n` are typed as text in the settings.
+fn unescaped(token: str) -> str {
+    let quoted = token.replace("\"", "\\\"")
+    match net.read_json("\"$quoted\"") {
+        .Some(value) => value.as_str() ?? token.clone(),
+        .None => token.clone(),
+    }
+}
+
+fn is_raster_image(content_type: str) -> bool {
+    let parts = content_type.split(";")
+    let kind = std.text.ascii_lower_str(trimmed(parts[0]))
+    kind.starts_with("image/") && kind != "image/svg+xml"
+}
+
+/// Two files without id match each other, as the page compares them.
+fn same_id(a: std.json.Value, b: std.json.Value) -> bool {
+    same_member(a, b, "id")
+}
+
+fn is_document(file: std.json.Value) -> bool {
+    let .Some(kind) = account.string(file, "type") else { return false }
+    let documents = ["doc", "text", "note", "canvas", "artifact", "chat", "collection", "folder"]
+    for d in documents {
+        if d == kind { return true }
+    }
+    kind == "file" && !is_raster_image(account.string(file, "content_type") ?? "")
+}
+
+/// The files of the chat that its thread still shows, and the documents of the question.
+fn files(turn: Turn) -> Vec<std.json.Value> {
+    let shown: Vec<std.json.Value> = []
+    for m in turn.thread {
+        for file in objects(field(m, "files")) { shown.push(file.clone()) }
+    }
+    let all: Vec<std.json.Value> = []
+    for file in objects(field(turn.content, "files")) {
+        for other in shown {
+            if same_id(file, other) {
+                all.push(file.clone())
+                break
+            }
+        }
+    }
+    for file in objects(field(turn.question, "files")) {
+        if is_document(file) { all.push(file.clone()) }
+    }
+    let out: Vec<std.json.Value> = []
+    for file in all {
+        let known = false
+        for other in out {
+            if same(file, other) { known = true }
+        }
+        if !known { out.push(file.clone()) }
+    }
+    out
+}
+
+fn variables(user: std.json.Value) -> std.json.Value needs { Web } {
+    let now = net.Time.now().wall_ms
+    let local = std.time.at_offset(std.time.Timestamp { ns: now * 1_000_000 }, net.Time.offset_s(now))
+    let out = std.json.object()
+    put(mut out, "{{USER_NAME}}", optional_value(account.string(user, "name")))
+    put(mut out, "{{USER_EMAIL}}", string_value(account.string(user, "email") ?? "Unknown"))
+    put(mut out, "{{USER_LOCATION}}", string_value("Unknown"))
+    put(mut out, "{{CURRENT_DATETIME}}", string_value(std.time.format_civil(local, "%F %T")))
+    put(mut out, "{{CURRENT_DATE}}", string_value(std.time.format_civil(local, "%F")))
+    put(mut out, "{{CURRENT_TIME}}", string_value(std.time.format_civil(local, "%T")))
+    put(mut out, "{{CURRENT_WEEKDAY}}", string_value(std.time.format_civil(local, "%A")))
+    put(mut out, "{{CURRENT_TIMEZONE}}", string_value(net.Time.zone()))
+    put(mut out, "{{USER_LANGUAGE}}", string_value(Memory.language()))
+    (move out).finish()
+}
+
+fn completion(turn: Turn) -> std.json.Value needs { Web } fails { net.Problem } {
+    let ui = settings()?
+    let server = config()?
+    let features = object_of(field(server, "features"))
+    let user = object_of(read("/api/v1/auths/")?)
+    let info = field(turn.entry, "info")
+    let rights = Rights { features: features.clone(), user: user.clone(), meta: object_of(field(info, "meta")) }
+    let chat_params = std.json.object()
+    if field(turn.content, "params") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !(std.buf.get(values, i) is .Null) {
+                put(mut chat_params, std.buf.get(keys, i), std.buf.get(values, i).clone())
+            }
+        }
+    }
+    let own = (move chat_params).finish()
+    let general = object_of(field(ui, "params"))
+
+    let tools = tool_ids(rights, ui)?
+    let skills = skill_ids(rights)?
+    let filters = filter_ids(rights, turn.entry)
+    // Where the page asks to confirm a web search, nobody can: it stays off.
+    let web_search = !enabled(features, "web_search_confirmation") && allowed(rights, "web_search")
+        && (by_default(rights, "web_search")
+            || (supports(rights, "web_search") && account.string(ui, "webSearch") == .Some("always")))
+    let system = system_prompt(own, ui)
+    let stop = stop_tokens(match own.get_view("stop") {
+        .Some(value) => value.to_owned(),
+        .None => field(general, "stop"),
+    })
+    let machine = machine_of(turn.content)
+    if !accepts_machine(turn.entry, features) { machine = .None }
+    let attached = files(turn)
+    // With a machine, its own tools run the code. The other engine runs it in the page, and none is there.
+    let interpreter = by_default(rights, "code_interpreter") && machine is .None
+        && account.string(field(server, "code"), "interpreter_engine") == .Some("jupyter")
+    let parent_id = field(turn.question, "parentId")
+    let stream = flag(field(field(info, "params"), "stream_response"))
+        ?? (flag(field(own, "stream_response")) ?? (flag(field(general, "stream_response")) ?? true))
+
+    let out = std.json.object()
+    put(mut out, "stream", bool_value(stream))
+    put(mut out, "model", string_value(turn.model))
+    if system is .Some(prompt) {
+        let message = std.json.object()
+        put(mut message, "role", string_value("system"))
+        put(mut message, "content", string_value(prompt))
+        put(mut out, "messages", list_value([(move message).finish()]))
+    }
+    let params = std.json.object()
+    put_all(mut params, general)
+    put_all(mut params, own)
+    put(mut params, "model_controls", object_of(field(general, "model_controls")))
+    let kept_params = (move params).finish()
+    put(mut out, "params", with_stop(kept_params, stop))
+    if attached.len() > 0 { put(mut out, "files", list_value(attached)) }
+    if enabled(features, "functions") && filters.len() > 0 { put(mut out, "filter_ids", strings_value(filters)) }
+    put(mut out, "tool_ids", strings_value(tools))
+    if skills.len() > 0 { put(mut out, "skill_ids", strings_value(skills)) }
+    put(mut out, "machine_id", optional_value(machine))
+
+    let asked = std.json.object()
+    put(mut asked, "voice", bool_value(true))
+    put(mut asked, "image_generation", media(rights, "image_generation", "imageModelId"))
+    put(mut asked, "video_generation", media(rights, "video_generation", "videoModelId"))
+    put(mut asked, "code_interpreter", bool_value(interpreter))
+    put(mut asked, "web_search", bool_value(web_search))
+    if flag(field(ui, "memory")) ?? enabled(features, "memories") { put(mut asked, "memory", bool_value(true)) }
+    put(mut out, "features", (move asked).finish())
+
+    put(mut out, "variables", variables(user))
+    put(mut out, "session_id", string_value(turn.session))
+    put(mut out, "chat_id", string_value(turn.chat_id))
+    put(mut out, "id", string_value(turn.response_id))
+    let target = std.json.object()
+    put(mut target, "model_id", string_value(turn.model))
+    put(mut target, "message_id", string_value(turn.response_id))
+    put(mut target, "modelIdx", std.json.Value.from_i64(0))
+    put(mut out, "message_ids", list_value([(move target).finish()]))
+    let first = parent_id is .Null && turn.thread.len() == 1
+    put(mut out, "parent_id", move parent_id)
+    let question = std.json.object()
+    put_all(mut question, turn.question)
+    put(mut question, "models", strings_value([turn.model.clone()]))
+    put(mut out, "user_message", (move question).finish())
+    let tasks = std.json.object()
+    if first {
+        put(mut tasks, "title_generation", bool_value(flag(field(field(ui, "title"), "auto")) ?? true))
+        put(mut tasks, "tags_generation", bool_value(flag(field(ui, "autoTags")) ?? true))
+    }
+    put(mut tasks, "follow_up_generation", bool_value(flag(field(ui, "autoFollowUps")) ?? true))
+    put(mut out, "background_tasks", (move tasks).finish())
+    (move out).finish()
+}
+
+/// The parameters with `stop` replaced, or removed when there is none.
+fn with_stop(params: std.json.Value, stop: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.buf.get(keys, i)
+            if name == "stop" {
+                if stop is .Some(tokens) { put(mut out, "stop", tokens.clone()) }
+            } else {
+                put(mut out, name, std.buf.get(values, i).clone())
+            }
+        }
+        if stop is .Some(tokens) { put(mut out, "stop", tokens.clone()) }
+    }
+    (move out).finish()
+}

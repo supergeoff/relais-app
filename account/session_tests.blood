@@ -1,0 +1,258 @@
+namespace account
+
+test "R-068 R-069 a stored session keeps the keys and their order, and survives JSON" {
+    let value = stored(60)
+    assert value.to_json() == "{\"server\":\"$SERVER\",\"session_id\":\"$SESSION_ID\",\"access_token\":\"access-1\",\"expires_at\":1000060,\"refresh_token\":\"refresh-1\"}"
+    assert Stored.parse(value.to_json()) == .Some(value.clone())
+    value.pending_request_id = .Some("id")
+    value.refresh_expires_at = .Some(9_999_999)
+    assert value.to_json().ends_with(",\"refresh_token\":\"refresh-1\",\"pending_request_id\":\"id\",\"refresh_expires_at\":9999999}")
+    assert Stored.parse(value.to_json()) == .Some(value.clone())
+}
+
+test "R-069 R-066 a damaged text is nothing, a quoted number is a number" {
+    assert Stored.parse("") == .None
+    assert Stored.parse("[1]") == .None
+    assert Stored.parse("{\"server\":\"s\",\"session_id\":\"i\",\"access_token\":\"a\",\"refresh_token\":\"r\"}") == .None
+    assert Stored.parse("{\"server\":1,\"session_id\":\"i\",\"access_token\":\"a\",\"expires_at\":1,\"refresh_token\":\"r\"}") == .None
+    let old = Stored.parse("{\"server\":\"s\",\"session_id\":\"i\",\"access_token\":\"a\",\"expires_at\":\"1e3\",\"refresh_token\":\"r\",\"pending_request_id\":3}")
+    let .Some(value) = old else { return assert false }
+    assert value.expires_at == 1000
+    assert value.pending_request_id == .None
+    assert value.refresh_expires_at == .None
+}
+
+test "R-071 R-080 a token valid long enough is returned without request" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(300))?
+        assert account.Session.token(300)? == "access-1"
+        assert account.Session.ends_at() == .Some(NOW_S + 300)
+        assert account.Session.server()? == SERVER
+        assert Server.count() == 0
+    }
+}
+
+test "R-073 without a session everything says it expired" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        assert (try account.Session.token(30)) == .Err(.SessionExpired {})
+        assert (try account.Session.server()) == .Err(.SessionExpired {})
+        assert (try account.Session.server_version()) == .Err(.SessionExpired {})
+        assert account.Session.ends_at() == .None
+        assert account.Session.sign_out()
+        assert Server.count() == 0
+    }
+}
+
+test "R-074 R-075 R-078 the request id is stored before the renewal leaves" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(299))?
+        Server.answers(200, renewed("access-2", "refresh-2"))
+        assert account.Session.token(300)? == "access-2"
+        let sent = Server.seen(0)
+        assert sent.method == .Post
+        assert sent.url == "$SERVER/api/v1/auths/sessions/refresh"
+        assert sent.bearer == .None
+        assert sent.body == "{\"refresh_token\":\"refresh-1\",\"request_id\":\"request-1\"}"
+        let .Some(before) = sent.stored else { return assert false }
+        assert before.pending_request_id == .Some("request-1")
+        assert before.refresh_token == "refresh-1"
+        let .Some(after) = Store.load()? else { return assert false }
+        assert after.refresh_token == "refresh-2"
+        assert after.expires_at == NOW_S + 900
+        assert after.pending_request_id == .None
+        assert after.refresh_expires_at == .Some(9_999_999)
+    }
+}
+
+test "R-076 a lost renewal is sent once more with the same request id" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Server.loses()
+        Server.answers(200, renewed("access-2", "refresh-2"))
+        assert account.Session.token(30)? == "access-2"
+        assert Server.count() == 2
+        assert Server.seen(0).body == Server.seen(1).body
+    }
+}
+
+test "R-075 R-077 after a failure the same token and request id leave again" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Server.loses()
+        Server.loses()
+        Server.answers(500, "oops")
+        Server.answers(200, "<html>secret-body")
+        Server.answers(200, renewed("access-2", "refresh-2"))
+        assert (try account.Session.token(30)) == .Err(.Unreachable { unsent: false })
+        assert (try account.Session.token(30)) == .Err(.Server { status: 500 })
+        assert (try account.Session.token(30)) == .Err(.Server { status: 200 })
+        let .Some(kept) = Store.load()? else { return assert false }
+        assert kept.refresh_token == "refresh-1"
+        assert kept.pending_request_id == .Some("request-1")
+        assert account.Session.token(30)? == "access-2"
+        for at in 1..Server.count() {
+            assert Server.seen(at).body == Server.seen(0).body
+        }
+    }
+}
+
+test "R-065 R-067 only a 200 with every credential renews" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Server.answers(201, renewed("a", "r"))
+        Server.answers(204, "")
+        Server.answers(200, "[]")
+        Server.answers(200, "{\"session_id\":\"s\",\"token\":\"t\",\"expires_at\":1}")
+        assert (try account.Session.token(30)) == .Err(.Server { status: 201 })
+        assert (try account.Session.token(30)) == .Err(.Server { status: 204 })
+        assert (try account.Session.token(30)) == .Err(.Server { status: 200 })
+        assert (try account.Session.token(30)) == .Err(.Server { status: 200 })
+    }
+}
+
+test "R-077 a 401 on the renewal clears the session" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Server.answers(401, "{\"detail\":\"no\"}")
+        assert (try account.Session.token(30)) == .Err(.SessionExpired {})
+        assert Store.load()? == .None
+    }
+}
+
+test "R-075 a session that cannot be kept sends nothing" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Disk.refuses()
+        assert (try account.Session.token(30)) == .Err(.Broken {})
+        assert Server.count() == 0
+    }
+}
+
+test "R-072 simultaneous calls renew once" {
+    provide { std.tasks.PoolTasks, Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Server.answers(200, renewed("access-2", "refresh-2"))
+        scope {
+            let first = fork { try account.Session.token(300) }
+            let second = fork { try account.Session.token(300) }
+            assert std.tasks.Task.join_ok(move first) == .Ok("access-2")
+            assert std.tasks.Task.join_ok(move second) == .Ok("access-2")
+        }
+        assert Server.count() == 1
+    }
+}
+
+test "R-062 only a GET is sent once more" {
+    provide { Disk.Fake, Server.Fake } {
+        for method in [net.Method.Post, net.Method.Delete] {
+            assert (try send(net.Request { method, url: SERVER })) is .Err(.Unreachable { unsent: false })
+        }
+        assert Server.count() == 2
+        Server.loses()
+        Server.answers(200, "ok")
+        assert send(net.Request { method: .Get, url: SERVER })?.text == "ok"
+        assert (try send(net.Request { method: .Get, url: SERVER })) is .Err(.Unreachable { unsent: false })
+        assert Server.count() == 6
+    }
+}
+
+test "R-080 R-081 R-082 the name and the version come from the API" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(30))?
+        Server.answers(200, "{\"name\":\"Ada\"}")
+        Server.answers(200, "{\"version\":\"0.15.0\"}")
+        assert account.Session.account_name()? == "Ada"
+        assert account.Session.server_version()? == "0.15.0"
+        assert Server.seen(0).url == "$SERVER/api/v1/auths/"
+        assert Server.seen(0).bearer == .Some("access-1")
+        assert Server.seen(1).url == "$SERVER/api/version"
+        assert Server.seen(1).bearer == .None
+    }
+}
+
+test "R-081 R-082 a 401 on the account expires without clearing, a missing name is an error" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(60))?
+        Server.answers(401, "{}")
+        Server.answers(200, "{\"name\":3}")
+        Server.answers(200, "{}")
+        assert (try account.Session.account_name()) == .Err(.SessionExpired {})
+        assert Store.load()?.is_some()
+        assert (try account.Session.account_name()) == .Err(.Server { status: 200 })
+        assert (try account.Session.server_version()) == .Err(.Server { status: 200 })
+    }
+}
+
+test "R-083 R-084 signing out revokes, and 401 or 404 mean it is already done" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        for status in [200u64, 401, 404] {
+            Store.save(stored(60))?
+            Server.answers(status, "{}")
+            assert account.Session.sign_out()
+            assert Store.load()? == .None
+        }
+        assert Server.seen(0).method == .Delete
+        assert Server.seen(0).url == "$SERVER/api/v1/auths/sessions/$SESSION_ID"
+        assert Server.seen(0).bearer == .Some("access-1")
+    }
+}
+
+test "R-084 signing out clears even when the server does not confirm" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(60))?
+        Server.answers(500, "")
+        assert !account.Session.sign_out()
+        assert Store.load()? == .None
+        Store.save(stored(60))?
+        assert !account.Session.sign_out()
+        assert Store.load()? == .None
+    }
+}
+
+test "R-085 revoking renews in memory and touches no store" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds } {
+        Server.answers(200, renewed("access-2", "refresh-2"))
+        Server.answers(200, "{}")
+        assert revoke(stored(0))
+        assert Server.seen(1).bearer == .Some("access-2")
+        assert Server.seen(1).stored == .None
+        assert Store.load()? == .None
+    }
+}
+
+test "R-073 a store that cannot be read is not a missing session" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(60))?
+        Disk.breaks()
+        assert (try account.Session.token(30)) == .Err(.Broken {})
+        assert (try account.Session.server()) == .Err(.Broken {})
+        assert (try account.Session.account_name()) == .Err(.Broken {})
+        assert (try account.Session.server_version()) == .Err(.Broken {})
+        assert account.Session.ends_at() == .None
+        assert !account.Session.sign_out()
+        assert Server.count() == 0
+    }
+}
+
+test "R-071 the furthest dates neither overflow nor keep an old token" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        let value = stored(0)
+        value.expires_at = std.i64.MIN
+        Store.save(value)?
+        Server.answers(401, "")
+        assert (try account.Session.token(30)) == .Err(.SessionExpired {})
+        value.expires_at = std.i64.MAX
+        Store.save(value)?
+        assert account.Session.token(30)? == "access-1"
+    }
+}
+
+test "R-064 R-070 no failure message holds a token" {
+    provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+        Store.save(stored(0))?
+        Server.answers(500, "access-1 refresh-1")
+        let got = try account.Session.token(30)
+        let .Err(problem) = got else { return assert false }
+        assert "$problem" == "Problem.Server { status: 500 }"
+    }
+}

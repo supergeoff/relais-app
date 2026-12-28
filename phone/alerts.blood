@@ -1,0 +1,1079 @@
+/// What waits for the user in Open WebUI, what the badge is told of it, and the answers sent back. It is a
+/// state machine: an action changes the state at once, a job is run by a task and comes back as an event.
+/// The signals of the server only say which chat to read again.
+namespace phone.alerts
+
+/// What the phone notifies of a chat.
+@derive(Eq)
+pub struct Told { pub kind: link.AlertKind, pub title: str, pub text: str }
+
+/// Neither the title nor the text ends up in a log.
+impl std.Show for Told {
+    fn show(told: Told, mut s: str) {
+        let kind = match told.kind {
+            .Question => "Question"
+            .Permission => "Permission"
+            .Message => "Message"
+        }
+        s.push("Told(kind=$kind)")
+    }
+}
+
+/// When finished answers were last looked at, in seconds. It is kept on the device.
+pub shareable service Seen {
+    fn get() -> Option<i64>;
+    fn set(at_s: i64);
+}
+
+/// False when the phone must not be disturbed.
+pub shareable service Audible {
+    fn audible() -> bool;
+}
+
+/// Requests made by a task. Each case holds all that [run] needs.
+pub enum Job {
+    /// The chats that wait for a permission or an answer.
+    Waiting
+    /// The last chats, and those unread among them that changed after `since`, in seconds.
+    CatchUp { since: i64 }
+    /// One chat, and the list of the last ones when `list`.
+    Read { chat_id: str, list: bool }
+    Resolve { request: webui.WaitingRequest, reply: webui.Reply }
+}
+
+pub struct Fetched { pub summary: webui.ChatSummary, pub chat: std.json.Value }
+
+/// What a [Job] gave. `None` is what could not be read.
+pub enum Done {
+    Waiting { chats: Option<Vec<str>> }
+    /// `complete` is false when one of the chats could not be read, unless it no longer exists.
+    CatchUp { recent: Option<Vec<webui.ChatSummary>>, chats: Vec<Fetched>, complete: bool }
+    /// `gone` says that the server refused the chat as one that does not exist.
+    Read { chat: Option<std.json.Value>, gone: bool, list: Option<Vec<webui.ChatSummary>> }
+    /// False when the request was already handled.
+    Resolve { result: Result<bool, net.Problem> }
+}
+
+pub enum Event {
+    Signal { signal: webui.live.Signal }
+    Job { id: u64, done: Done }
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Sends to the badge; nothing leaves without a link.
+    Badge { message: link.FromPhone }
+    /// What the phone notifies of a chat, with or without the badge; nothing once there is nothing left to see.
+    Notify { chat_id: str, told: Option<Told> }
+    /// An alert was given to the badge, and the phone may be heard.
+    Alerted
+    /// The answer to [Alerts.dictated]. Nothing when another question follows: its alert is the reply.
+    Dictated { ticket: u64, outcome: Option<link.Outcome> }
+    Job { id: u64, job: Job }
+    After { ms: i64, id: u64 }
+}
+
+/// Whether the badge is in an exchange with a chat, as [step] must know it.
+pub struct Talking {
+    pub exchanges: Vec<str>
+    /// Until when each chat just answered still counts, in `ticks_ms`.
+    pub answered: std.OrderedMap<str, i64>
+}
+
+/// The novelties of this long are announced by one alert.
+priv const GROUP_MS: i64 = 1000
+priv const RETRY_MS: i64 = 5000
+/// How long a chat stays quiet before its answer is taken as finished.
+priv const SETTLE_MS: i64 = 10000
+/// In seconds: a longer answer is announced even when it was read.
+priv const LONG_ANSWER: i64 = 60
+priv const ALERTED: u64 = 50
+priv const BEGINNING: i64 = 300
+priv const MODEL_FAILED: str = "Le modèle a échoué"
+priv const CHOICES: u64 = 12
+priv const LABEL_LIMIT: i64 = 80
+priv const DETAIL_LIMIT: i64 = 160
+
+priv enum Kind {
+    /// A request that blocks the chat.
+    Request { request: webui.WaitingRequest }
+    /// A finished answer. `last_read_at` is when the chat had been read, as it was announced.
+    Finished { message_id: str, text: str, last_read_at: i64 }
+}
+
+/// What waits in a chat, as the badge knows it.
+priv struct Entry {
+    number: i64
+    id: str
+    chat_id: str
+    title: str
+    updated_at: i64
+    kind: Kind
+    /// To the first questions of a request, in order.
+    answers: Vec<webui.Answer> = []
+    received: bool = false
+    /// Its rank among the alerts sent, 0 when it was only listed.
+    alerted: i64 = 0
+    /// The numbers of what was listed to the badge with its alert.
+    group: Vec<i64> = []
+}
+
+/// What a job under way was asked for.
+priv enum Pending {
+    Join { retry: bool }
+    CatchUp { retry: bool, failed_before: i64 }
+    Read { chat_id: str, retry: bool, answered: bool }
+    /// Whether the chat of a request still waits, after it answered as a deleted one.
+    Forget { number: i64 }
+    Resolve { number: i64, chat_id: str, id: str, key: str, success: link.Outcome, ticket: Option<u64> }
+}
+
+priv enum Delay {
+    Settle { chat_id: str }
+    Group
+    Reread { chat_id: str }
+    Rejoin
+    Recatch
+}
+
+pub struct Alerts {
+    priv run: str
+    /// The last id given to a job or a delay.
+    priv ids: u64 = 0
+    priv jobs: std.Map<u64, Pending>
+    priv timers: std.Map<u64, Delay>
+    /// In the order they were found.
+    priv entries: Vec<Entry> = []
+    /// Answered: what is read late must not alert again.
+    priv settled: Set<str>
+    priv resolving: Set<str>
+    priv reading: Set<str>
+    priv again: Set<str>
+    /// Blocked chats whose next reading is tried once more if it fails.
+    priv retried: Set<str>
+    /// The numbers of what is grouped for the next alert.
+    priv fresh: Vec<i64> = []
+    priv grouping: bool = false
+    /// The delay of the quiet time after the last end of answer of each chat.
+    priv settling: std.Map<str, u64>
+    /// Chats whose next reading looks for a finished answer.
+    priv due: Set<str>
+    /// Messages already announced, oldest first.
+    priv announced: std.VecDeque<str>
+    priv catching: bool = false
+    priv catch_again: bool = false
+    /// Chats whose finished answer is being read.
+    priv answering: Set<str>
+    /// Chats read elsewhere while they were being fetched.
+    priv read_meanwhile: Set<str>
+    /// An answer was not looked at: only a complete catch-up moves [Seen] again.
+    priv behind: bool = false
+    priv failures: i64 = 0
+    priv numbers: i64 = 0
+    priv alerts: i64 = 0
+}
+
+/// `run` sets the ids of these alerts apart from those the badge may still hold from another one: eight
+/// hexadecimal digits and a dash.
+pub fn Alerts.new(run: str) -> Alerts {
+    Alerts {
+        run: run.clone(),
+        jobs: Map.new(),
+        announced: std.VecDeque.new(),
+        timers: Map.new(),
+        settled: Set.new(),
+        resolving: Set.new(),
+        reading: Set.new(),
+        again: Set.new(),
+        retried: Set.new(),
+        settling: Map.new(),
+        due: Set.new(),
+        answering: Set.new(),
+        read_meanwhile: Set.new(),
+    }
+}
+
+pub fn Alerts.step(mut a: Alerts, move event: Event, talking: Talking, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {
+    match move event {
+        .Signal { signal } => happened(mut a, move signal, now, mut out)
+        .Job { id, done } => {
+            if a.jobs.remove(id) is .Some(pending) { finish(mut a, move pending, move done, talking, now, mut out) }
+        }
+        .Timer { id } => {
+            if a.timers.remove(id) is .Some(delay) { elapsed(mut a, move delay, now, mut out) }
+        }
+    }
+}
+
+pub fn Alerts.linked(mut a: Alerts, on: bool, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {
+    if !on { return }
+    tell_waiting(a, mut out)
+    // Those still being grouped are about to be announced.
+    let missed: Vec<i64> = []
+    let last: Option<u64> = .None
+    for i in 0..a.entries.len() {
+        if a.entries[i].received || a.fresh.contains(a.entries[i].number) { continue }
+        missed.push(a.entries[i].number)
+        let later = match last {
+            .Some(j) => later_missed(a.entries[i], a.entries[j])
+            .None => true
+        }
+        if later { last = .Some(i) }
+    }
+    if last is .Some(i) {
+        a.alerts += 1
+        a.entries[i].group = move missed
+        a.entries[i].alerted = a.alerts
+        sound_alert(a.entries[i], mut out)
+    }
+    catch_up(mut a, true, now, mut out)
+}
+
+pub fn Alerts.receive(mut a: Alerts, message: link.ToPhone, now: net.Now, mut out: Vec<Effect>) {
+    match message {
+        .AlertReceived { id } => {
+            if by_id(a, id) is .Some(i) { received(mut a, i) }
+        }
+        .OpenAlert { id } => open(mut a, id, mut out)
+        .Choose { id, question, choice } => choose(mut a, id, question, choice, mut out)
+        .Decide { id, allow } => decide(mut a, id, allow, mut out)
+        .Select { id } => {
+            if by_chat(a, id) is .Some(i) {
+                if a.entries[i].kind is .Finished { .. } { drop_entry(mut a, i, mut out) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Answers this question with what was dictated; the text is missing when nothing was understood.
+pub fn Alerts.dictated(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, now: net.Now, mut out: Vec<Effect>) {
+    let outcome = dictate(mut a, ticket, id, question, text, mut out)
+    match outcome {
+        .Said { outcome: said } => out.push(.Dictated { ticket, outcome: said })
+        .Later => {}
+    }
+}
+
+/// How many delays are running: a phone that suspends its processor meanwhile would stretch them.
+pub fn Alerts.delays(a: Alerts) -> i64 { a.timers.len().to_i64() }
+
+/// Runs in a task.
+pub fn run(job: Job) -> Done needs { webui.Web } {
+    match job {
+        .Waiting => .Waiting { chats: (try webui.waiting()).ok() }
+        .CatchUp { since } => catch_up_job(since)
+        .Read { chat_id, list } => {
+            let chat: Option<std.json.Value> = .None
+            let gone = false
+            match try webui.chat(chat_id) {
+                .Ok(found) => chat = .Some(found.clone())
+                .Err(problem) => gone = no_chat(problem)
+            }
+            // Only the list says when a chat was read.
+            let recent: Option<Vec<webui.ChatSummary>> = .None
+            if list && chat.is_some() { recent = (try webui.recent(phone.LISTED)).ok() }
+            .Read { chat, gone, list: recent }
+        }
+        .Resolve { request, reply } => .Resolve { result: try webui.resolve(request, reply) }
+    }
+}
+
+priv fn catch_up_job(since: i64) -> Done needs { webui.Web } {
+    let recent = (try webui.recent(phone.LISTED)).ok()
+    let chats: Vec<Fetched> = []
+    let complete = true
+    if recent is .Some(list) {
+        for summary in list {
+            if summary.updated_at <= since || summary.last_read_at >= summary.updated_at { continue }
+            match try webui.chat(summary.id) {
+                .Ok(chat) => chats.push(Fetched { summary: summary.clone(), chat: chat.clone() })
+                .Err(problem) => if !no_chat(problem) { complete = false }
+            }
+        }
+    }
+    .CatchUp { recent, chats, complete }
+}
+
+/// What a chat that was deleted answers, and also some refusals.
+priv fn no_chat(problem: net.Problem) -> bool {
+    if problem is .Server { status } { status == 401 || status == 404 } else { false }
+}
+
+priv fn start(mut a: Alerts, move pending: Pending, move job: Job, mut out: Vec<Effect>) {
+    a.ids += 1
+    a.jobs.insert(a.ids, move pending)
+    out.push(.Job { id: a.ids, job })
+}
+
+priv fn delay(mut a: Alerts, ms: i64, move what: Delay, mut out: Vec<Effect>) -> u64 {
+    a.ids += 1
+    a.timers.insert(a.ids, move what)
+    out.push(.After { ms, id: a.ids })
+    a.ids
+}
+
+priv fn elapsed(mut a: Alerts, move what: Delay, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {
+    match move what {
+        .Settle { chat_id } => {
+            let _ = a.settling.remove(chat_id)
+            let _ = a.due.insert(chat_id.clone())
+            read(mut a, chat_id, mut out)
+        }
+        .Group => announce(mut a, mut out)
+        .Reread { chat_id } => read(mut a, chat_id, mut out)
+        .Rejoin => join(mut a, false, mut out)
+        .Recatch => catch_up(mut a, false, now, mut out)
+    }
+}
+
+priv fn happened(mut a: Alerts, move signal: webui.live.Signal, now: net.Now, mut out: Vec<Effect>) needs { Seen } {
+    match move signal {
+        .Joined => {
+            join(mut a, true, mut out)
+            catch_up(mut a, true, now, mut out)
+        }
+        .Lost => {}
+        .Changed { chat_id, change, .. } => match change {
+            .Blocked => {
+                let _ = a.retried.insert(chat_id.clone())
+                read(mut a, chat_id, mut out)
+            }
+            .Output => reread(mut a, chat_id, mut out)
+            .Finished | .Failed => {
+                reread(mut a, chat_id, mut out)
+                settle(mut a, chat_id, mut out)
+            }
+            .Read => {
+                if a.catching || a.answering.contains(chat_id) { let _ = a.read_meanwhile.insert(chat_id.clone()) }
+                forget_answer(mut a, chat_id, mut out)
+            }
+        }
+    }
+}
+
+priv fn reread(mut a: Alerts, chat_id: str, mut out: Vec<Effect>) {
+    let blocked = if by_chat(a, chat_id) is .Some(i) { a.entries[i].kind is .Request { .. } } else { false }
+    if blocked || a.reading.contains(chat_id.clone()) { read(mut a, chat_id, mut out) }
+}
+
+priv fn settle(mut a: Alerts, chat_id: str, mut out: Vec<Effect>) {
+    if a.settling.remove(chat_id) is .Some(old) { let _ = a.timers.remove(old) }
+    let id = delay(mut a, SETTLE_MS, .Settle { chat_id: chat_id.clone() }, mut out)
+    a.settling.insert(chat_id.clone(), id)
+}
+
+/// The unread answers that ended since the last time they were looked at.
+priv fn catch_up(mut a: Alerts, retry: bool, now: net.Now, mut out: Vec<Effect>) needs { Seen } {
+    let .Some(since) = Seen.get() else {
+        Seen.set(now.seconds())
+        return
+    }
+    if a.catching {
+        a.catch_again = true
+        return
+    }
+    a.catching = true
+    let kept: Set<str> = Set.new()
+    for chat_id in a.read_meanwhile.items_view() {
+        if a.answering.contains(chat_id.clone()) { let _ = kept.insert(chat_id.clone()) }
+    }
+    a.read_meanwhile = move kept
+    let failed_before = a.failures
+    start(mut a, .CatchUp { retry, failed_before }, .CatchUp { since }, mut out)
+}
+
+priv fn join(mut a: Alerts, retry: bool, mut out: Vec<Effect>) {
+    start(mut a, .Join { retry }, .Waiting, mut out)
+}
+
+/// One reading of a chat at a time, and one more after it for what was signalled meanwhile.
+priv fn read(mut a: Alerts, chat_id: str, mut out: Vec<Effect>) {
+    if !a.reading.insert(chat_id.clone()) {
+        let _ = a.again.insert(chat_id.clone())
+        return
+    }
+    let retry = a.retried.remove(chat_id.clone())
+    let answered = a.due.remove(chat_id.clone())
+    if answered {
+        let _ = a.answering.insert(chat_id.clone())
+        let _ = a.read_meanwhile.remove(chat_id.clone())
+    }
+    let pending: Pending = .Read { chat_id: chat_id.clone(), retry, answered }
+    start(mut a, move pending, .Read { chat_id: chat_id.clone(), list: answered }, mut out)
+}
+
+/// Takes what a job gave. A result of another kind than what was asked is ignored.
+priv fn finish(mut a: Alerts, move pending: Pending, move done: Done, talking: Talking, now: net.Now, mut out: Vec<Effect>) needs { Seen } {
+    match move pending {
+        .Join { retry } => {
+            if done is .Waiting { chats } { joined(mut a, chats, retry, mut out) }
+        }
+        .CatchUp { retry, failed_before } => {
+            if done is .CatchUp { recent, chats, complete } {
+                caught_up(mut a, recent, chats, complete, retry, failed_before, talking, now, mut out)
+            }
+        }
+        .Read { chat_id, retry, answered } => {
+            if done is .Read { chat, gone, list } {
+                was_read(mut a, chat_id, retry, answered, chat, gone, list, talking, now, mut out)
+            }
+        }
+        .Forget { number } => {
+            if done is .Waiting { chats: .Some(waiting) } {
+                if by_number(a, number) is .Some(i) {
+                    if !waiting.contains(a.entries[i].chat_id) { drop_entry(mut a, i, mut out) }
+                }
+            }
+        }
+        .Resolve { number, chat_id, id, key, success, ticket } => {
+            if done is .Resolve { result } {
+                let gone = false
+                let outcome: link.Outcome = match result {
+                    .Ok(taken) => if taken { success } else { .AlreadyHandled }
+                    .Err(problem) => match problem {
+                        .Unreachable { .. } => .NoNetwork
+                        .SessionExpired => .SessionExpired
+                        .Server { .. } | .Broken => {
+                            gone = no_chat(problem)
+                            .Failed
+                        }
+                    }
+                }
+                resolved(mut a, number, chat_id, id, key, outcome, success, ticket, mut out)
+                if gone && by_number(a, number).is_some() { forget_if_deleted(mut a, number, mut out) }
+            }
+        }
+    }
+}
+
+priv fn joined(mut a: Alerts, waiting: Option<Vec<str>>, retry: bool, mut out: Vec<Effect>) {
+    if waiting.is_none() && retry { let _ = delay(mut a, RETRY_MS, .Rejoin, mut out) }
+    let chats: Vec<str> = []
+    if waiting is .Some(found) {
+        for chat_id in found {
+            if !chats.contains(chat_id.clone()) { chats.push(chat_id.clone()) }
+        }
+    }
+    // Those known may have been handled meanwhile.
+    for entry in a.entries {
+        if entry.kind is .Request { .. } && !chats.contains(entry.chat_id) { chats.push(entry.chat_id.clone()) }
+    }
+    for chat_id in chats { read(mut a, chat_id, mut out) }
+}
+
+priv fn caught_up(
+    mut a: Alerts,
+    recent: Option<Vec<webui.ChatSummary>>,
+    chats: Vec<Fetched>,
+    complete: bool,
+    retry: bool,
+    failed_before: i64,
+    talking: Talking,
+    now: net.Now,
+    mut out: Vec<Effect>,
+) needs { Seen } {
+    a.catching = false
+    if recent is .Some(list) {
+        for summary in list { drop_if_read(mut a, summary, mut out) }
+    }
+    for fetched in chats {
+        let read_now = a.read_meanwhile.contains(fetched.summary.id)
+        look(mut a, fetched.chat, fetched.summary, read_now, true, talking, now, mut out)
+    }
+    if recent.is_none() || !complete {
+        lost(mut a, retry, mut out)
+    } else if a.failures == failed_before {
+        a.behind = false
+        if recent is .Some(list) {
+            let newest: Option<i64> = .None
+            for summary in list { newest = .Some(std.num.max(newest ?? summary.updated_at, summary.updated_at)) }
+            if newest is .Some(time) { advance(a, list, time) }
+        }
+    }
+    if a.catch_again {
+        a.catch_again = false
+        catch_up(mut a, true, now, mut out)
+    }
+}
+
+priv fn was_read(
+    mut a: Alerts,
+    chat_id: str,
+    retry: bool,
+    answered: bool,
+    chat: Option<std.json.Value>,
+    gone: bool,
+    list: Option<Vec<webui.ChatSummary>>,
+    talking: Talking,
+    now: net.Now,
+    mut out: Vec<Effect>,
+) needs { Seen } {
+    let _ = a.reading.remove(chat_id.clone())
+    let read_now = false
+    if answered {
+        let _ = a.answering.remove(chat_id.clone())
+        read_now = a.read_meanwhile.contains(chat_id)
+        if !gone && (chat.is_none() || list.is_none()) { lost(mut a, true, mut out) }
+    }
+    if a.again.remove(chat_id.clone()) { read(mut a, chat_id, mut out) }
+    if chat is .Some(found) {
+        apply(mut a, chat_id, found, mut out)
+        if list is .Some(recent) {
+            for summary in recent {
+                if summary.id != chat_id { continue }
+                look(mut a, found, summary, read_now, false, talking, now, mut out)
+                // Unless the answer is still being written.
+                if !a.behind && !a.catching && finished(found).is_some() { advance(a, recent, summary.updated_at) }
+                break
+            }
+        }
+        return
+    }
+    if gone && by_chat(a, chat_id) is .Some(i) {
+        if a.entries[i].kind is .Request { .. } { forget_if_deleted(mut a, a.entries[i].number, mut out) }
+    }
+    if retry { let _ = delay(mut a, RETRY_MS, .Reread { chat_id: chat_id.clone() }, mut out) }
+}
+
+/// Removes the request once the server's list confirms that nothing waits in its chat.
+priv fn forget_if_deleted(mut a: Alerts, number: i64, mut out: Vec<Effect>) {
+    start(mut a, .Forget { number }, .Waiting, mut out)
+}
+
+/// Read elsewhere since it was announced, maybe while the server could not say so.
+priv fn drop_if_read(mut a: Alerts, chat: webui.ChatSummary, mut out: Vec<Effect>) {
+    let .Some(i) = by_chat(a, chat.id) else {
+        if chat.last_read_at >= chat.updated_at { forget_answer(mut a, chat.id, mut out) }
+        return
+    }
+    let read = if a.entries[i].kind is .Finished { last_read_at, .. } {
+        chat.last_read_at > last_read_at && chat.last_read_at >= a.entries[i].updated_at
+    } else {
+        false
+    }
+    if read { drop_entry(mut a, i, mut out) }
+}
+
+/// The answer of this chat was read. An earlier run of the app may have notified it.
+priv fn forget_answer(mut a: Alerts, chat_id: str, mut out: Vec<Effect>) {
+    if by_chat(a, chat_id) is .Some(i) {
+        if a.entries[i].kind is .Finished { .. } { drop_entry(mut a, i, mut out) }
+    } else {
+        out.push(.Notify { chat_id: chat_id.clone(), told: .None })
+    }
+}
+
+/// Something could not be read: it is caught up once, shortly after.
+priv fn lost(mut a: Alerts, retry: bool, mut out: Vec<Effect>) {
+    a.behind = true
+    a.failures += 1
+    if retry { let _ = delay(mut a, RETRY_MS, .Recatch, mut out) }
+}
+
+/// Moves [Seen] to `time`, by the server's clock, but never past a chat whose answer is still to be read.
+priv fn advance(a: Alerts, list: Vec<webui.ChatSummary>, time: i64) needs { Seen } {
+    let to = time
+    for summary in list {
+        if a.settling.contains(summary.id) || a.due.contains(summary.id.clone()) || a.answering.contains(summary.id.clone()) {
+            to = std.num.min(to, std.i64.wrapping_sub(summary.updated_at, 1))
+        }
+    }
+    Seen.set(std.num.max(Seen.get() ?? to, to))
+}
+
+/// The answer the chat ends on, once it is written.
+priv fn finished(chat: std.json.Value) -> Option<std.json.Value> {
+    let message = webui.message(chat, webui.current_id(chat)?)?
+    let done = webui.flag(webui.field(message, "done")) == .Some(true)
+    if account.string(message, "role") == .Some("assistant") && done { .Some(message.clone()) } else { .None }
+}
+
+/// Announces the answer the chat ends on. A `missed` one that was read is left alone, however long.
+priv fn look(
+    mut a: Alerts,
+    chat: std.json.Value,
+    summary: webui.ChatSummary,
+    read: bool,
+    missed: bool,
+    talking: Talking,
+    now: net.Now,
+    mut out: Vec<Effect>,
+) {
+    let chat_id = summary.id.clone()
+    let .Some(message) = finished(chat) else { return }
+    let .Some(message_id) = account.string(message, "id") else { return }
+    if by_chat(a, chat_id) is .Some(i) {
+        if a.entries[i].kind is .Finished { message_id: known, .. } {
+            if known == message_id { return }
+            drop_entry(mut a, i, mut out)
+        }
+    }
+    // What is still there is a request.
+    if by_chat(a, chat_id).is_some() || webui.pending_request(chat_id, chat).is_some() { return }
+    // Heard on the badge: what the exchange writes to the chat must not make it new again.
+    if in_exchange(talking, chat_id, now) {
+        remember(mut a, message_id)
+        return
+    }
+    // With a delegation, what was spoken only announced the work: the answer came after.
+    let voice = webui.field(webui.field(message, "meta"), "voice")
+    let said = voice.get_view("function_call_id").is_none() && !webui.items(webui.field(voice, "speech")).is_empty()
+    if has_announced(a, message_id) || said { return }
+    let updated_at = summary.updated_at
+    if (read || summary.last_read_at >= updated_at) && (missed || !took_long(chat, updated_at)) { return }
+    remember(mut a, message_id)
+    let text = phone.plain(webui.visible_text(.Some(message.clone())))
+    if text.is_empty() && webui.answer_state(.Some(message.clone())) == .Failed { text = MODEL_FAILED.clone() }
+    let kind: Kind = .Finished {
+        message_id: message_id.clone(),
+        text: phone.shorten(text, BEGINNING).text.clone(),
+        last_read_at: summary.last_read_at,
+    }
+    add(mut a, chat_id, phone.titled(account.string(chat, "title")), updated_at, move kind, mut out)
+}
+
+priv fn in_exchange(talking: Talking, chat_id: str, now: net.Now) -> bool {
+    if talking.exchanges.contains(chat_id.clone()) { return true }
+    if talking.answered.get_cloned(chat_id.clone()) is .Some(until) { now.ticks_ms < until } else { false }
+}
+
+priv fn has_announced(a: Alerts, message_id: str) -> bool {
+    for i in 0..a.announced.len() {
+        if a.announced.get(i) == .Some(message_id.clone()) { return true }
+    }
+    false
+}
+
+priv fn remember(mut a: Alerts, message_id: str) {
+    if has_announced(a, message_id) { return }
+    a.announced.push_back(message_id.clone())
+    if a.announced.len() > ALERTED { let _ = a.announced.pop_front() }
+}
+
+/// Whether the answer took long enough for the user to have left.
+priv fn took_long(chat: std.json.Value, updated_at: i64) -> bool {
+    let history = webui.branch(chat, .None)
+    for i in 0..history.len() {
+        let message = history[history.len() - 1 - i].clone()
+        if account.string(message, "role") != .Some("user") { continue }
+        let .Some(time) = account.long(message, "timestamp") else { return false }
+        // Seconds, or milliseconds as the web page writes them.
+        let asked = if time > 100000000000 { time / 1000 } else { time }
+        // Wraps as the original does: these are numbers of the server.
+        return std.i64.wrapping_sub(updated_at, asked) > LONG_ANSWER
+    }
+    false
+}
+
+priv fn apply(mut a: Alerts, chat_id: str, chat: std.json.Value, mut out: Vec<Effect>) {
+    let found: Option<webui.WaitingRequest> = .None
+    if webui.pending_request(chat_id, chat) is .Some(request) {
+        if !a.settled.contains(key_of(request)) { found = .Some(request.clone()) }
+    }
+    let title = phone.titled(account.string(chat, "title"))
+    let removed = false
+    if by_chat(a, chat_id) is .Some(i) {
+        let same = false
+        if a.entries[i].kind is .Request { request: known } {
+            if found is .Some(request) { same = key_of(known) == key_of(request) && same_content(known.ask, request.ask) }
+        }
+        if same {
+            a.entries[i].title = title.clone()
+            return
+        }
+        // A finished answer stays until a request replaces it.
+        if found.is_some() || a.entries[i].kind is .Request { .. } {
+            let id = a.entries[i].id.clone()
+            remove(mut a, i, mut out)
+            out.push(.Badge { message: .AlertGone { id } })
+            removed = true
+        }
+    }
+    if found is .Some(request) {
+        let updated_at = account.long(chat, "updated_at") ?? 0
+        add(mut a, chat_id, move title, updated_at, .Request { request: request.clone() }, mut out)
+    }
+    if removed { tell_waiting(a, mut out) }
+}
+
+priv fn key_of(request: webui.WaitingRequest) -> str {
+    "${request.chat_id}\n${request.message_id}\n${request.call_id}"
+}
+
+/// All that the user was shown of a request, and can answer.
+priv fn same_content(known: webui.Ask, found: webui.Ask) -> bool {
+    match known {
+        .Permission { .. } => known == found
+        .Questions { list } => {
+            let .Questions { list: others } = found else { return false }
+            if list.len() != others.len() { return false }
+            for i in 0..list.len() {
+                let same = list[i].id == others[i].id && list[i].text == others[i].text && list[i].other == others[i].other
+                if !same || list[i].options != others[i].options { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn add(mut a: Alerts, chat_id: str, move title: str, updated_at: i64, move kind: Kind, mut out: Vec<Effect>) {
+    a.numbers += 1
+    let id = "${a.run}${a.numbers}"
+    a.entries.push(Entry { number: a.numbers, id, chat_id: chat_id.clone(), title, updated_at, kind })
+    a.fresh.push(a.numbers)
+    if a.grouping { return }
+    a.grouping = true
+    let _ = delay(mut a, GROUP_MS, .Group, mut out)
+}
+
+priv fn by_chat(a: Alerts, chat_id: str) -> Option<u64> {
+    for i in 0..a.entries.len() {
+        if a.entries[i].chat_id == chat_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn by_id(a: Alerts, id: str) -> Option<u64> {
+    for i in 0..a.entries.len() {
+        if a.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn by_number(a: Alerts, number: i64) -> Option<u64> {
+    for i in 0..a.entries.len() {
+        if a.entries[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+/// Requests first, then the newest ones.
+priv fn newer(x: Entry, y: Entry) -> bool {
+    let request = x.kind is .Request { .. }
+    if request != (y.kind is .Request { .. }) { return request }
+    if x.updated_at != y.updated_at { return x.updated_at > y.updated_at }
+    x.number > y.number
+}
+
+/// Which of two missed alerts is sent again: a request, else the one alerted last, else the newest.
+priv fn later_missed(x: Entry, y: Entry) -> bool {
+    let request = x.kind is .Request { .. }
+    if request != (y.kind is .Request { .. }) { return request }
+    if x.alerted != y.alerted { return x.alerted > y.alerted }
+    newer(x, y)
+}
+
+/// The places of the entries, in the order of the list of the badge.
+priv fn newest_first(a: Alerts) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..a.entries.len() {
+        order.push(i)
+    }
+    order.sort_by { x, y => if newer(a.entries[x], a.entries[y]) { .Less } else { .Greater } }
+    order
+}
+
+priv fn announce(mut a: Alerts, mut out: Vec<Effect>) needs { Audible } {
+    a.grouping = false
+    let group: Vec<u64> = []
+    for i in newest_first(a) {
+        if a.fresh.contains(a.entries[i].number) { group.push(i) }
+    }
+    a.fresh.clear()
+    if group.is_empty() { return }
+    let first = group[0]
+    a.alerts += 1
+    a.entries[first].alerted = a.alerts
+    let numbers: Vec<i64> = []
+    for i in group { numbers.push(a.entries[i].number) }
+    a.entries[first].group = move numbers
+    let sound = Audible.audible()
+    out.push(.Badge { message: alert(a.entries[first], sound) })
+    tell_waiting(a, mut out)
+    if sound { out.push(.Alerted) }
+    for i in group { notify_phone(a.entries[i], mut out) }
+}
+
+priv fn sound_alert(entry: Entry, mut out: Vec<Effect>) needs { Audible } {
+    let sound = Audible.audible()
+    out.push(.Badge { message: alert(entry, sound) })
+    if sound { out.push(.Alerted) }
+}
+
+priv fn notify_phone(entry: Entry, mut out: Vec<Effect>) {
+    let (kind, text) = summary(entry)
+    let told = Told { kind, title: entry.title.clone(), text: phone.shorten(text, BEGINNING).text.clone() }
+    out.push(.Notify { chat_id: entry.chat_id.clone(), told: .Some(told) })
+}
+
+priv fn tell_waiting(a: Alerts, mut out: Vec<Effect>) {
+    let items: Vec<link.WaitingItem> = []
+    for i in newest_first(a) {
+        if items.len().to_i64() == phone.LISTED { break }
+        let (kind, text) = summary(a.entries[i])
+        items.push(link.WaitingItem {
+            id: a.entries[i].id.clone(),
+            kind,
+            title: a.entries[i].title.clone(),
+            text: phone.shorten(text, DETAIL_LIMIT).text.clone(),
+        })
+    }
+    out.push(.Badge { message: .Waiting { items, count: a.entries.len().to_i64() } })
+}
+
+priv fn summary(entry: Entry) -> (link.AlertKind, str) {
+    match entry.kind {
+        .Finished { text, .. } => (.Message, text.clone())
+        .Request { request } => match request.ask {
+            .Permission { tool, .. } => (.Permission, tool.clone())
+            .Questions { list } => (.Question, phone.plain(list[asked(entry, list.len())].text))
+        }
+    }
+}
+
+/// The place of the question asked now.
+priv fn asked(entry: Entry, count: u64) -> u64 { std.num.min(entry.answers.len(), count - 1) }
+
+priv fn alert(entry: Entry, sound: bool) -> link.FromPhone {
+    let ask: link.AlertAsk = match entry.kind {
+        .Finished { text, .. } => .Message { chat: entry.chat_id.clone(), text: text.clone() }
+        .Request { request } => request_ask(entry, request.ask)
+    }
+    .Alert { id: entry.id.clone(), title: entry.title.clone(), sound, ask }
+}
+
+priv fn request_ask(entry: Entry, ask: webui.Ask) -> link.AlertAsk {
+    match ask {
+        .Permission { tool, arguments } => {
+            // Exactly what would be allowed: no Markdown is taken out.
+            let lines: Vec<str> = []
+            for argument in arguments { lines.push("${argument.name} : ${argument.value}") }
+            let text = phone.shorten(std.text.join(lines, "\n"), phone.TEXT_LIMIT)
+            let name = phone.shorten(tool, LABEL_LIMIT)
+            .Permission { tool: name.text.clone(), text: text.text.clone(), cut: text.cut || name.cut }
+        }
+        .Questions { list } => {
+            let index = asked(entry, list.len())
+            let choices: Vec<link.AlertChoice> = []
+            for option in list[index].options {
+                if choices.len() == CHOICES { break }
+                choices.push(link.AlertChoice {
+                    label: phone.shorten(phone.plain(option.label), LABEL_LIMIT).text.clone(),
+                    detail: phone.shorten(phone.plain(option.description), DETAIL_LIMIT).text.clone(),
+                })
+            }
+            .Question {
+                index: index.to_i64(),
+                count: list.len().to_i64(),
+                text: phone.shorten(phone.plain(list[index].text), phone.TEXT_LIMIT).text.clone(),
+                choices,
+                other: list[index].other,
+            }
+        }
+    }
+}
+
+/// The badge has this alert, and what was listed to it with it.
+priv fn received(mut a: Alerts, at: u64) {
+    let group = a.entries[at].group.clone()
+    group.push(a.entries[at].number)
+    for i in 0..a.entries.len() {
+        if group.contains(a.entries[i].number) { a.entries[i].received = true }
+    }
+}
+
+priv fn remove(mut a: Alerts, at: u64, mut out: Vec<Effect>) {
+    out.push(.Notify { chat_id: a.entries[at].chat_id.clone(), told: .None })
+    let number = a.entries[at].number
+    a.entries.retain { entry => entry.number != number }
+}
+
+priv fn drop_entry(mut a: Alerts, at: u64, mut out: Vec<Effect>) {
+    let id = a.entries[at].id.clone()
+    remove(mut a, at, mut out)
+    out.push(.Badge { message: .AlertGone { id } })
+    tell_waiting(a, mut out)
+}
+
+priv fn result(id: str, outcome: link.Outcome, mut out: Vec<Effect>) {
+    out.push(.Badge { message: .AlertResult { id: id.clone(), outcome } })
+}
+
+priv fn open(mut a: Alerts, id: str, mut out: Vec<Effect>) {
+    let .Some(i) = by_id(a, id) else {
+        out.push(.Badge { message: .AlertGone { id: id.clone() } })
+        tell_waiting(a, mut out)
+        return
+    }
+    received(mut a, i)
+    out.push(.Badge { message: alert(a.entries[i], false) })
+}
+
+priv fn choose(mut a: Alerts, id: str, question: i64, choice: i64, mut out: Vec<Effect>) {
+    if a.resolving.contains(id.clone()) { return }
+    let .Some(i) = by_id(a, id) else {
+        result(id, .AlreadyHandled, mut out)
+        return
+    }
+    let .Some(list) = questions_of(a.entries[i]) else { return }
+    // The badge missed the next question: it is shown again.
+    if question != a.entries[i].answers.len().to_i64() {
+        out.push(.Badge { message: alert(a.entries[i], false) })
+        return
+    }
+    let options = list[question.to_u64()].options.clone()
+    if choice < 0 || choice.to_u64() >= std.num.min(options.len(), CHOICES) { return }
+    received(mut a, i)
+    let picked: webui.Answer = .Choice { index: choice, option: options[choice.to_u64()].clone() }
+    let _ = answer(mut a, i, list, move picked, .None, mut out)
+}
+
+priv fn questions_of(entry: Entry) -> Option<Vec<webui.Question>> {
+    let .Request { request } = entry.kind else { return .None }
+    let .Questions { list } = request.ask else { return .None }
+    .Some(list.clone())
+}
+
+priv fn decide(mut a: Alerts, id: str, allow: bool, mut out: Vec<Effect>) {
+    if a.resolving.contains(id.clone()) { return }
+    let .Some(i) = by_id(a, id) else {
+        result(id, .AlreadyHandled, mut out)
+        return
+    }
+    let .Request { request } = a.entries[i].kind else { return }
+    let asks = request.ask.clone()
+    if !(asks is .Permission { .. }) { return }
+    received(mut a, i)
+    // What was not shown whole cannot be allowed.
+    if allow && request_ask(a.entries[i], asks) is .Permission { cut: true, .. } {
+        result(id, .Failed, mut out)
+        return
+    }
+    let reply: webui.Reply = if allow { .Approve } else { .Reject }
+    resolve(mut a, i, move reply, if allow { .Allowed } else { .Refused }, .None, mut out)
+}
+
+/// What a dictation gets now, or once its request is resolved.
+@derive(Copy)
+priv enum Reaction {
+    Said { outcome: Option<link.Outcome> }
+    Later
+}
+
+priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, mut out: Vec<Effect>) -> Reaction {
+    let found = by_id(a, id)
+    if a.resolving.contains(id.clone()) { return .Said { outcome: .Some(.AlreadyHandled) } }
+    let .Some(i) = found else { return .Said { outcome: .Some(.AlreadyHandled) } }
+    let .Some(list) = questions_of(a.entries[i]) else { return .Said { outcome: .Some(.Failed) } }
+    if question != a.entries[i].answers.len().to_i64() {
+        // As for a choice: the badge missed the next question.
+        out.push(.Badge { message: alert(a.entries[i], false) })
+        return .Said { outcome: .None }
+    }
+    received(mut a, i)
+    let said = text.clone() ?? ""
+    if phone.trim_blank(said).is_empty() { return .Said { outcome: .Some(.NotUnderstood) } }
+    let .Some(picked) = heard(list[question.to_u64()], said) else { return .Said { outcome: .Some(.Choose) } }
+    answer(mut a, i, list, picked.clone(), .Some(ticket), mut out)
+}
+
+/// The choice that was said, else the sentence itself when the question takes it, else the only choice named
+/// in it.
+priv fn heard(question: webui.Question, text: str) -> Option<webui.Answer> {
+    let said = phone.spoken(text)
+    let labels: Vec<str> = []
+    for option in question.options { labels.push(phone.spoken(option.label)) }
+    let chosen: Option<u64> = .None
+    if !said.is_empty() {
+        for i in 0..labels.len() {
+            if labels[i] == said {
+                chosen = .Some(i)
+                break
+            }
+        }
+    }
+    if chosen.is_none() {
+        if question.other { return .Some(.Other { text: phone.trim_blank(text) }) }
+        let named: Vec<u64> = []
+        for i in 0..labels.len() {
+            if !labels[i].is_empty() && " $said ".contains(" ${labels[i]} ") { named.push(i) }
+        }
+        if named.len() == 1 { chosen = .Some(named[0]) }
+    }
+    let i = chosen?
+    .Some(.Choice { index: i.to_i64(), option: question.options[i].clone() })
+}
+
+/// Keeps the answer; the request is resolved once every question has one.
+priv fn answer(
+    mut a: Alerts,
+    at: u64,
+    list: Vec<webui.Question>,
+    move given: webui.Answer,
+    ticket: Option<u64>,
+    mut out: Vec<Effect>,
+) -> Reaction {
+    a.entries[at].answers.push(move given)
+    if a.entries[at].answers.len() < list.len() {
+        out.push(.Badge { message: alert(a.entries[at], false) })
+        tell_waiting(a, mut out)
+        notify_phone(a.entries[at], mut out)
+        return .Said { outcome: .None }
+    }
+    let values: Vec<webui.Answered> = []
+    for i in 0..list.len() {
+        values.push(webui.Answered { question: list[i].id.clone(), answer: a.entries[at].answers[i].clone() })
+    }
+    resolve(mut a, at, .Answers { values }, .Sent, ticket, mut out)
+    .Later
+}
+
+/// Sent once. When it fails the request goes on waiting, and nothing sends it again by itself.
+priv fn resolve(mut a: Alerts, at: u64, move reply: webui.Reply, success: link.Outcome, ticket: Option<u64>, mut out: Vec<Effect>) {
+    let .Request { request } = a.entries[at].kind else { return }
+    let asked = request.clone()
+    let id = a.entries[at].id.clone()
+    let _ = a.resolving.insert(id.clone())
+    let pending: Pending = .Resolve {
+        number: a.entries[at].number,
+        chat_id: a.entries[at].chat_id.clone(),
+        id,
+        key: key_of(asked),
+        success,
+        ticket,
+    }
+    start(mut a, move pending, .Resolve { request: move asked, reply }, mut out)
+}
+
+priv fn resolved(
+    mut a: Alerts,
+    number: i64,
+    chat_id: str,
+    id: str,
+    key: str,
+    outcome: link.Outcome,
+    success: link.Outcome,
+    ticket: Option<u64>,
+    mut out: Vec<Effect>,
+) {
+    let _ = a.resolving.remove(id.clone())
+    if ticket.is_none() { result(id, outcome, mut out) }
+    if outcome != success && outcome != .AlreadyHandled {
+        // The last question is asked again.
+        if by_number(a, number) is .Some(i) {
+            if questions_of(a.entries[i]).is_some() { a.entries[i].answers.truncate(a.entries[i].answers.len() - 1) }
+        }
+    } else {
+        let _ = a.settled.insert(key.clone())
+        if by_number(a, number) is .Some(i) {
+            remove(mut a, i, mut out)
+            if outcome == .AlreadyHandled { out.push(.Badge { message: .AlertGone { id: id.clone() } }) }
+            tell_waiting(a, mut out)
+        }
+        // Another request may follow.
+        read(mut a, chat_id, mut out)
+    }
+    // The phone goes on once all of this is done.
+    if ticket is .Some(waiting) { out.push(.Dictated { ticket: waiting, outcome: .Some(outcome) }) }
+}

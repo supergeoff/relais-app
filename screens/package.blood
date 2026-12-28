@@ -1,0 +1,13 @@
+/// The pages of the application, drawn with `ui`.
+Package {
+    name: "screens"
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true }
+    ]
+    // For the tests, which open a window without a device.
+    ffi: Ffi {
+        symbols: ["@indirect"]
+    }
+}

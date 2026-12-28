@@ -1,0 +1,395 @@
+/// The protocol of one badge: what it says goes to the engine, and what the engine says is cut and written one
+/// fragment at a time, with the voice of the answer between two fragments. It does nothing by itself: what must
+/// happen is added to `out`. The times are wall milliseconds.
+namespace droid.ble
+
+/// What the badge link asks of its host. A `Session` never makes the last five.
+@derive(Eq)
+pub enum Out {
+    /// One fragment to write, whose end is told by [Session.written].
+    Write { bytes: Vec<u8> }
+    /// One voice frame to write, whose end is told by [Session.voice_written].
+    WriteVoice { bytes: Vec<u8> }
+    Status { status: core.LinkStatus }
+    /// The badge forgot this phone.
+    Forgotten
+    Test { result: core.LinkTest }
+    /// The badge can now be spoken to, or no longer.
+    Attach
+    Detach
+    /// Keeps the processor for this long from now, which replaces what was left.
+    Stay { ms: i64 }
+    Log { line: str }
+    /// A badge is there: the engine serves the link of this number, which replaces any other.
+    Join { link: u64, session: str }
+    Leave { link: u64 }
+    Receive { link: u64, message: link.ToPhone }
+    /// The voice of the microphone, PCM 16 bit mono at 16 kHz.
+    Voice { link: u64, turn: u32, pcm: Vec<u8> }
+    /// [Event.Timer] with this `id` is wanted after `ms`.
+    After { ms: i64, id: u64 }
+    /// [Event.Posted] with this `id` is wanted, behind what already waits in the queue of the host.
+    Post { id: u64 }
+    /// An association ended, or a link that will not come back.
+    Ended
+    /// Why the last thing asked of the badge failed, as said to the user.
+    Problem { text: Option<str> }
+    /// Removes the problem only if it is this text.
+    ClearProblem { text: str }
+}
+
+priv const TEST_MS: i64 = 30000
+priv const SMALLEST_MTU: u64 = 23
+/// A voice frame and the 3 bytes of its write.
+priv const VOICE_MTU: u64 = 9 + link.BLOCK_BYTES + 3
+priv const STOP_BYTES: u64 = 9
+/// Voice frames that may wait for the link: 400 ms. The oldest are dropped beyond.
+priv const VOICE_WAITING: u64 = 20
+/// Voice frames that pass between two fragments of a long message, which alone would hold them for a second.
+priv const VOICE_BETWEEN: u64 = 2
+/// A stop refused by a congested link is asked again, this many times at most.
+priv const STOP_TRIES: u64 = 50
+/// A fragment is 3 bytes shorter than the MTU, and an attribute holds 512 bytes at most.
+priv const LARGEST_MTU: u64 = 515
+priv const NOT_FOUND: str = "Badge introuvable. Allume-le, puis recommence."
+/// Only a safety net: the lock is held while the badge is awake, and renewed by what passes.
+priv const AWAKE_MS: i64 = 600000
+/// What is held after a message of a badge that rests, or one written to it.
+priv const REST_MS: i64 = 10000
+
+/// [Session.closed] ends a link, and the next one starts from nothing.
+pub struct Session {
+    priv reassembly: link.Reassembly
+    priv decoder: link.VoiceDecoder
+    priv mtu: u64
+    /// The number of the link served: none until the hello of a badge of the same version.
+    priv linked: Option<u64>
+    priv links: u64
+    /// Fragments to write, the first one being written when `writing`.
+    priv pending: Vec<Vec<u8>>
+    priv writing: bool
+    priv told_beep: bool
+    /// The badge said that it rests: what passes then holds the processor shortly.
+    priv resting: bool
+    /// Whether the badge has the characteristic of the voice.
+    priv has_speaker: bool
+    priv attached: bool
+    priv voices: Vec<Vec<u8>>
+    /// The voice frame being written.
+    priv speaking: Option<Vec<u8>>
+    priv stop_tries: u64
+    /// Voice frames that may still pass before the next fragment.
+    priv passing: u64
+    priv sent: i64
+    priv dropped: i64
+    priv voice_since: Option<i64>
+    priv result: core.LinkTest
+    priv tested_at: i64
+    /// Writes left before the tested message is confirmed, 0 when the test waits for a hello.
+    priv test_writes: u64
+}
+
+/// The links are numbered after `links_after`, so that the numbers of an earlier session are not given again.
+pub fn Session.new(links_after: u64) -> Session {
+    Session {
+        reassembly: link.Reassembly.new()
+        decoder: link.VoiceDecoder.new()
+        mtu: SMALLEST_MTU
+        linked: .None
+        links: links_after
+        pending: []
+        writing: false
+        told_beep: false
+        resting: false
+        has_speaker: false
+        attached: false
+        voices: []
+        speaking: .None
+        stop_tries: 0
+        passing: 0
+        sent: 0
+        dropped: 0
+        voice_since: .None
+        result: .Idle
+        tested_at: 0
+        test_writes: 0
+    }
+}
+
+/// The number of the last link given.
+pub fn Session.last_link(s: Session) -> u64 { s.links }
+
+pub fn Session.send(mut s: Session, move message: link.FromPhone, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
+    if s.linked.is_none() { return }
+    if message is .Failed { failure, .. } {
+        core.set(.LastError { error: .Some(core.Said { at_ms: now_ms, text: core.words(failure) }) })
+    }
+    enqueue(mut s, message, mut out)
+}
+
+/// What the engine says for one of its links: an earlier one is not listened to.
+pub fn Session.send_from(mut s: Session, number: u64, move message: link.FromPhone, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
+    if s.linked is .Some(current) {
+        if current == number { s.send(move message, now_ms, mut out) }
+    }
+}
+
+/// One notification of `TO_PHONE`.
+pub fn Session.message(mut s: Session, fragment: [u8], now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
+    stay_awake(s, mut out)
+    let .Some(text) = s.reassembly.add(fragment) else { return }
+    let .Some(message) = link.decode(text) else { return }
+    if message is .Hello { version, session } {
+        hello(mut s, version, session, now_ms, mut out)
+        return
+    }
+    let .Some(number) = s.linked else { return }
+    if message is .Awake { on } {
+        s.resting = !on
+        stay_awake(s, mut out)
+    }
+    match move message {
+        .Battery { percent } => core.set(.Battery { percent: .Some(percent) })
+        .ForgetPhone => {
+            core.set(.NeedsRepair { needed: true })
+            core.set(.BadgeVersion { version: .None })
+            s.end_test(core.REPAIR_TEXT, mut out)
+            s.closed(now_ms, mut out)
+            out.push(.Forgotten)
+        }
+        other => out.push(.Receive { link: number, message: move other })
+    }
+}
+
+/// One notification of `VOICE`.
+pub fn Session.voice(mut s: Session, frame: [u8], mut out: Vec<Out>) {
+    stay_awake(s, mut out)
+    let .Some(number) = s.linked else { return }
+    let .Some(parsed) = link.VoiceFrame.parse(frame) else { return }
+    let turn = parsed.turn
+    let pcm = s.decoder.decode(parsed)
+    out.push(.Voice { link: number, turn, pcm })
+}
+
+/// To call once the services of the badge are known, before its hello.
+pub fn Session.speaker(mut s: Session, present: bool) {
+    s.has_speaker = present
+}
+
+pub fn Session.say(mut s: Session, move frame: Vec<u8>, now_ms: i64, mut out: Vec<Out>) {
+    if s.linked.is_none() || !s.has_speaker { return }
+    if s.voice_since.is_none() { s.voice_since = .Some(now_ms) }
+    let waiting: u64 = 0
+    for voice in s.voices {
+        if voice.len() > STOP_BYTES { waiting += 1 }
+    }
+    if waiting >= VOICE_WAITING {
+        if s.voices.find_index({ voice => voice.len() > STOP_BYTES }) is .Some(at) {
+            let kept: u64 = 0
+            s.voices.retain { _ =>
+                kept += 1
+                kept != at + 1
+            }
+            s.dropped += 1
+        }
+    }
+    s.voices.push(move frame)
+    write_next(mut s, mut out)
+}
+
+/// The line of `stream` is closed: what waits of it is dropped, then `stop` is sent, if any.
+pub fn Session.hush(mut s: Session, stream: u32, move stop: Option<Vec<u8>>, now_ms: i64, mut out: Vec<Out>) {
+    let waiting = s.voices.len()
+    s.voices.retain { voice => voice.len() <= STOP_BYTES || stream_of(voice) != stream }
+    s.dropped += (waiting - s.voices.len()).to_i64()
+    end_voice(mut s, now_ms, mut out)
+    if s.linked.is_none() { return }
+    let .Some(frame) = move stop else { return }
+    s.voices.push(move frame)
+    write_next(mut s, mut out)
+}
+
+/// The end of the write asked by [Out.WriteVoice]: not `sent` when the link refused it.
+pub fn Session.voice_written(mut s: Session, sent: bool, mut out: Vec<Out>) {
+    let .Some(frame) = std.mem.replace(mut s.speaking, .None) else { return }
+    if frame.len() == STOP_BYTES {
+        if !sent && s.stop_tries + 1 < STOP_TRIES {
+            s.stop_tries += 1
+            let queue: Vec<Vec<u8>> = [move frame]
+            queue.append_move(std.mem.take(mut s.voices))
+            s.voices = move queue
+        } else {
+            s.stop_tries = 0
+        }
+    } else if !sent {
+        // Counted as sent when it was handed over.
+        s.sent = std.num.max(s.sent - 1, 0)
+        s.dropped += 1
+    }
+    write_next(mut s, mut out)
+}
+
+pub fn Session.mtu(mut s: Session, value: u64) {
+    s.mtu = std.num.min(value, LARGEST_MTU)
+}
+
+pub fn Session.written(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
+    if !s.writing { return }
+    s.writing = false
+    let _ = take_first(mut s.pending)
+    s.passing = if s.pending.is_empty() { 0 } else { VOICE_BETWEEN }
+    if s.test_writes > 0 {
+        s.test_writes -= 1
+        if s.test_writes == 0 { tested(mut s, now_ms, mut out) }
+    }
+    write_next(mut s, mut out)
+}
+
+pub fn Session.closed(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
+    if s.linked is .Some(number) { out.push(.Leave { link: number }) }
+    s.linked = .None
+    s.resting = false
+    s.pending.clear()
+    s.writing = false
+    s.test_writes = 0
+    s.reassembly.reset()
+    s.decoder = link.VoiceDecoder.new()
+    s.mtu = SMALLEST_MTU
+    if s.attached {
+        s.attached = false
+        out.push(.Detach)
+    }
+    end_voice(mut s, now_ms, mut out)
+    s.has_speaker = false
+    s.voices.clear()
+    s.speaking = .None
+    s.stop_tries = 0
+    s.passing = 0
+}
+
+/// The beep was changed on the phone.
+pub fn Session.settings_changed(mut s: Session, mut out: Vec<Out>) needs { core.Prefs } {
+    if s.linked.is_some() && badge_beeps() != s.told_beep { tell_beep(mut s, mut out) }
+}
+
+/// Measures the answer of the badge: its hello, or one write when it is already there.
+pub fn Session.start_test(mut s: Session, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
+    s.tested_at = now_ms
+    s.test_writes = 0
+    set_test(mut s, .Running, mut out)
+    if s.linked.is_none() { return }
+    tell_beep(mut s, mut out)
+    s.test_writes = s.pending.len()
+}
+
+/// To call once the test had the time to end.
+pub fn Session.tick(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
+    if s.result == .Running && now_ms - s.tested_at >= TEST_MS {
+        s.test_writes = 0
+        set_test(mut s, .Failed { text: NOT_FOUND }, mut out)
+    }
+}
+
+/// A test under way cannot succeed any more.
+pub fn Session.end_test(mut s: Session, reason: str, mut out: Vec<Out>) {
+    if s.result != .Running { return }
+    s.test_writes = 0
+    set_test(mut s, .Failed { text: reason.clone() }, mut out)
+}
+
+priv fn set_test(mut s: Session, move result: core.LinkTest, mut out: Vec<Out>) {
+    if s.result == result { return }
+    let told: core.LinkTest = match result {
+        .Idle => .Idle
+        .Running => .Running
+        .Done { delay_ms } => .Done { delay_ms }
+        .Failed { text } => .Failed { text: text.clone() }
+    }
+    s.result = move result
+    out.push(.Test { result: move told })
+}
+
+priv fn tested(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
+    if s.result == .Running { set_test(mut s, .Done { delay_ms: now_ms - s.tested_at }, mut out) }
+}
+
+priv fn hello(mut s: Session, version: i64, session: str, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
+    s.resting = false
+    enqueue(mut s, .Hello { version: link.VERSION }, mut out)
+    core.set(.BadgeVersion { version: if version == link.VERSION { .None } else { .Some(version) } })
+    if version != link.VERSION {
+        let status: core.LinkStatus = if version < link.VERSION { .UpdateBadge } else { .UpdateApp }
+        s.end_test("${core.pill(status).word}.", mut out)
+        out.push(.Status { status })
+        return
+    }
+    tell_beep(mut s, mut out)
+    core.set(.LastWake { at_ms: .Some(now_ms) })
+    s.links += 1
+    s.linked = .Some(s.links)
+    out.push(.Join { link: s.links, session: session.clone() })
+    if s.test_writes == 0 { tested(mut s, now_ms, mut out) }
+    // Remembered while the badge sleeps, for the page of the conversation.
+    core.set(.BadgeWithoutVoice { without: !s.has_speaker })
+    if s.has_speaker && s.mtu >= VOICE_MTU && !s.attached {
+        s.attached = true
+        out.push(.Attach)
+    }
+    out.push(.Status { status: .Linked })
+}
+
+priv fn badge_beeps() -> bool needs { core.Prefs } { core.Settings.read().beep == .Badge }
+
+priv fn tell_beep(mut s: Session, mut out: Vec<Out>) needs { core.Prefs } {
+    s.told_beep = badge_beeps()
+    enqueue(mut s, .Settings { beep: s.told_beep }, mut out)
+}
+
+priv fn enqueue(mut s: Session, message: link.FromPhone, mut out: Vec<Out>) {
+    s.pending.append_move(link.fragments(link.encode(message), s.mtu))
+    write_next(mut s, mut out)
+}
+
+/// One write at a time. A message waits for one voice frame at most, and its fragments then take turns with
+/// `VOICE_BETWEEN` frames.
+priv fn write_next(mut s: Session, mut out: Vec<Out>) {
+    if s.writing || s.speaking.is_some() { return }
+    if !s.pending.is_empty() && (s.passing == 0 || s.voices.is_empty()) {
+        s.writing = true
+        stay_awake(s, mut out)
+        out.push(.Write { bytes: s.pending[0].clone() })
+        return
+    }
+    let .Some(frame) = take_first(mut s.voices) else { return }
+    if s.passing > 0 { s.passing -= 1 }
+    s.speaking = .Some(frame.clone())
+    if frame.len() > STOP_BYTES { s.sent += 1 }
+    stay_awake(s, mut out)
+    out.push(.WriteVoice { bytes: move frame })
+}
+
+priv fn stay_awake(s: Session, mut out: Vec<Out>) {
+    out.push(.Stay { ms: if s.resting { REST_MS } else { AWAKE_MS } })
+}
+
+priv fn end_voice(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
+    let .Some(since) = s.voice_since else { return }
+    out.push(.Log { line: "voice: ${s.sent} frames sent, ${s.dropped} dropped in ${now_ms - since} ms" })
+    s.voice_since = .None
+    s.sent = 0
+    s.dropped = 0
+}
+
+/// The oldest one of a queue.
+priv fn take_first<T>(mut queue: Vec<T>) -> Option<T> {
+    queue.reverse()
+    let first = queue.try_pop()
+    queue.reverse()
+    first
+}
+
+priv fn stream_of(frame: Vec<u8>) -> u32 {
+    let stream: u32 = 0
+    for i in 0u64..4 { stream |= frame[i].to_u32() << (8 * i).to_u32() }
+    stream
+}

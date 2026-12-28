@@ -1,0 +1,725 @@
+/// The relay inside the application: the account, the call and the conversation. A state machine on one
+/// thread, without network: what goes out is added to `out`, and the tasks of `worker` answer with events.
+namespace app
+
+/// What the tasks and the thread of the relay share. The store of the session is read and written under it.
+@derive(Copy)
+pub struct Guard {
+    /// Changes with the account: the tasks of an earlier one read and write nothing any more.
+    pub generation: u64 = 0
+    /// The sign-in under way: an older one saves nothing.
+    pub attempt: u64 = 0
+}
+
+pub enum RelayEvent {
+    // From the screen and the device.
+    SignIn { address: str }
+    CancelSignIn
+    SignOut
+    /// Asks the server for the name and the version, for the page of the account.
+    Refresh
+    /// The models that a call can use: `RelayEffect.Models` answers with the same `ask`.
+    AskModels { ask: u64 }
+    /// Whether a badge is wanted: the signals of the server are then followed for it.
+    Watch { on: bool }
+    /// The network came back, or changed.
+    NetworkBack
+    /// The device wakes up.
+    CheckLive
+    /// The discreet mode of the phone.
+    Output { discreet: bool }
+    SpeakerIdle
+    Timer { generation: u64, id: u64 }
+    // From the tasks.
+    /// The server no longer accepts the session of this generation.
+    Expired { generation: u64 }
+    SignInWaiting { attempt: u64, url: str }
+    SignInRefused { attempt: u64, failure: account.SignInFailed }
+    SignedIn { attempt: u64, generation: u64, session: account.Stored, previous: Option<account.Stored> }
+    Named { generation: u64, name: str, server: str }
+    /// The end of `Work.Fetch`, whatever it could read.
+    Fetched { generation: u64, release: Option<u64>, version: Option<str>, expired: bool }
+    Version { generation: u64, version: str }
+    Models { generation: u64, ask: u64, models: Result<Vec<str>, net.Problem> }
+    Done { generation: u64, id: u64, done: phone.Done }
+    Call { generation: u64, event: call.Event }
+    /// When the access given to a call ends, in epoch seconds.
+    Opening { generation: u64, access_ends_s: Option<i64> }
+    /// A signal as soon as it is read, then the same for the alerts.
+    Heard { run: u64, signal: webui.live.Signal }
+    Signal { run: u64, signal: webui.live.Signal }
+    FollowEnded { generation: u64, run: u64, expired: bool }
+}
+
+/// What the user is to be told, even with the application closed.
+pub enum Notice {
+    /// `told` is missing for an approval that a call asked for, whose content is not known.
+    Alert { url: str, told: Option<phone.alerts.Told> }
+    /// The notice of `url` is not needed any more.
+    Gone { url: str }
+    /// No notice of a chat is needed any more: their account was left.
+    Cleared
+}
+
+pub enum RelayEffect {
+    /// A public field of the relay changed.
+    Changed
+    /// To the badge of this link.
+    Badge { at: u64, message: link.FromPhone }
+    /// Another badge took the place of this link.
+    Replaced { at: u64 }
+    Cue { cue: phone.Cue }
+    Notice { notice: Notice }
+    CallEnded
+    /// A signal of the server, told before the alerts handle it, so that the device can be kept awake.
+    Live { signal: webui.live.Signal }
+    Models { ask: u64, models: Result<Vec<str>, net.Problem> }
+    /// Runs `run_sign_in` in its own task.
+    SignIn { attempt: u64, address: str }
+    /// Runs `run_revoke` in its own task.
+    Revoke { session: account.Stored }
+    /// Runs `run_worker` for this generation, with a new channel of jobs.
+    Start { generation: u64 }
+    Work { generation: u64, work: Work }
+    /// After `Work.End`, the channel of this generation can be released.
+    End { generation: u64 }
+    /// A `RelayEvent.Timer` after this time.
+    After { generation: u64, ms: i64, id: u64 }
+}
+
+/// The services of `Relay.step`.
+pub bundle RelayAround = { call.Speaker, net.Ids, net.Time, phone.alerts.Audible, account.Store, core.Prefs }
+
+/// How long the call of an earlier account has to close.
+priv const CLOSING_MS: i64 = 6000
+/// The timer of that wait: the phone counts its own ids from 1.
+priv const CLOSING_ID: u64 = std.u64.MAX
+
+/// The phone of one generation.
+priv struct Current {
+    generation: u64
+    /// A phone built without an account takes over a badge too: it must not date what was forgotten.
+    signed: bool
+    phone: phone.Phone
+    access_ends_s: Option<i64> = .None
+}
+
+priv struct Served {
+    at: u64
+    session: str
+    trial: bool
+    /// Nothing leaves before the `link` of the phone: what it queued for an earlier badge is dropped.
+    linked: bool = false
+}
+
+/// One following of the signals of the server.
+@derive(Copy)
+priv struct Following {
+    run: u64
+    generation: u64
+    over: bool = false
+}
+
+/// What the screen reads, to tell that it changed.
+@derive(Eq)
+priv struct Shown {
+    account: core.Account
+    version: Option<str>
+    called_version: Option<str>
+    sign_in_error: Option<str>
+    calling: bool
+    live: bool
+    joined: bool
+    delays: i64
+}
+
+pub linear struct Relay {
+    pub account: core.Account
+    /// The version of the server, once it told it.
+    pub version: Option<str> = .None
+    pub called_version: Option<str>
+    /// Why the last sign-in failed, as said to the user.
+    pub sign_in_error: Option<str> = .None
+    /// Whether a voice call is open.
+    pub calling: bool = false
+    /// Whether the signals of the server are followed.
+    pub live: bool = false
+    /// Whether the account is joined on the server.
+    pub joined: bool = false
+    /// The delays running in the alerts.
+    pub delays: i64 = 0
+    priv guard: std.sync.Shared<std.sync.Mutex<Guard>>
+    priv name: str
+    priv discreet: bool
+    /// The account, without what `account` shows while a sign-in waits.
+    priv base: core.Account
+    priv waiting: Option<str> = .None
+    /// Whether the account just signed in may be another one than that of the last look.
+    priv unconfirmed: bool = false
+    priv watching: bool = false
+    priv current: Current
+    /// The phones of earlier accounts, while their calls close.
+    priv closing: Vec<Current> = []
+    priv served: Option<Served> = .None
+    /// The link of the badge that is there, which is never a trial.
+    priv real: Option<u64> = .None
+    priv links: u64 = 0
+    priv following: Option<Following> = .None
+    priv runs: u64 = 0
+}
+
+/// Read without network. `name` is the badge's name for the phone.
+pub fn Relay.new(move guard: std.sync.Shared<std.sync.Mutex<Guard>>, name: str, discreet: bool, now: net.Now,
+    mut out: Vec<RelayEffect>) -> Relay needs { RelayAround } {
+    let base = stored()
+    let generation = generation_of(guard)
+    let effects: Vec<phone.Effect> = []
+    let current = new_current(generation, name, base, now, mut effects)
+    let r = Relay {
+        account: copy_account(base)
+        called_version: core.Settings.read().called_version
+        guard
+        name: name.clone()
+        discreet
+        base
+        current
+    }
+    out.push(.Start { generation })
+    translate(mut r, generation, move effects, mut out)
+    r.to_phone(generation, .Output { discreet }, now, mut out)
+    r
+}
+
+pub fn Relay.drop(move r: Relay) {
+    let Relay { guard, .. } = move r
+    std.sync.Shared.release_mutex(move guard)
+}
+
+pub fn Relay.step(mut r: Relay, move event: RelayEvent, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let before = r.shown()
+    r.handle(move event, now, mut out)
+    r.tell_change(before, mut out)
+}
+
+/// The badge is there. The newest one replaces the other.
+pub fn Relay.take(mut r: Relay, session: str, now: net.Now, mut out: Vec<RelayEffect>) -> u64 needs { RelayAround } {
+    let at = r.serve(session, false, now, mut out)
+    r.real = .Some(at)
+    at
+}
+
+/// As `take`, for a trial without the badge: nothing while the badge is there.
+pub fn Relay.borrow(mut r: Relay, session: str, now: net.Now, mut out: Vec<RelayEffect>) -> Option<u64> needs { RelayAround } {
+    if r.real.is_some() { return .None }
+    .Some(r.serve(session, true, now, mut out))
+}
+
+pub fn Relay.leave(mut r: Relay, at: u64, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    if r.real == .Some(at) { r.real = .None }
+    if !r.serving(at) { return }
+    let before = r.shown()
+    r.served = .None
+    r.to_current(.Lost { link: at }, now, mut out)
+    r.tell_change(before, mut out)
+}
+
+pub fn Relay.receive(mut r: Relay, at: u64, move message: link.ToPhone, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    // The badge never chooses the output of the sound.
+    if message is .Output { .. } || !r.serving(at) { return }
+    let before = r.shown()
+    r.to_current(.Received { link: at, message }, now, mut out)
+    r.tell_change(before, mut out)
+}
+
+/// The voice of the microphone, PCM 16 bit mono at 16 kHz.
+pub fn Relay.audio(mut r: Relay, at: u64, turn: u32, move pcm16k: Vec<u8>, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    if !r.serving(at) { return }
+    let before = r.shown()
+    r.to_current(.Audio { link: at, turn, pcm16k }, now, mut out)
+    r.tell_change(before, mut out)
+}
+
+priv fn Relay.handle(mut r: Relay, move event: RelayEvent, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    match move event {
+        .SignIn { address } => {
+            r.sign_in_error = .None
+            let attempt = r.stop_signing_in()
+            r.publish()
+            out.push(.SignIn { attempt, address })
+        }
+        .CancelSignIn => {
+            let _ = r.stop_signing_in()
+            r.publish()
+        }
+        .SignOut => r.sign_out(now, mut out)
+        .Refresh => if r.base is .In { .. } {
+            out.push(.Work { generation: r.current.generation, work: .Fetch { release: .None } })
+        }
+        .AskModels { ask } => out.push(.Work { generation: r.current.generation, work: .Models { ask } })
+        .Watch { on } => {
+            r.watching = on
+            r.tune(mut out)
+        }
+        .NetworkBack => if r.following.is_some() { r.restart(mut out) }
+        .CheckLive => r.check(mut out)
+        .Output { discreet } => {
+            r.discreet = discreet
+            r.to_current(.Output { discreet }, now, mut out)
+        }
+        .SpeakerIdle => {
+            r.to_current(.SpeakerIdle, now, mut out)
+            let earlier: Vec<u64> = []
+            for old in r.closing { earlier.push(old.generation) }
+            for generation in earlier { r.to_phone(generation, .SpeakerIdle, now, mut out) }
+        }
+        .Timer { generation, id } => if id == CLOSING_ID {
+            r.end(generation, mut out)
+        } else {
+            r.to_phone(generation, .Timer { id }, now, mut out)
+        }
+        .Expired { generation } => r.expired(generation, mut out)
+        .SignInWaiting { attempt, url } => if attempt == r.attempt() {
+            r.waiting = .Some(url.clone())
+            r.publish()
+        }
+        .SignInRefused { attempt, failure } => if attempt == r.attempt() {
+            r.sign_in_error = .Some(said(failure))
+            r.waiting = .None
+            r.publish()
+        }
+        .SignedIn { attempt, generation, session, previous } =>
+            r.signed_in(attempt, generation, move session, move previous, now, mut out)
+        .Named { generation, name, server } => r.named(generation, name, server, mut out)
+        .Fetched { generation, release, version, expired } => {
+            if expired { r.expired(generation, mut out) }
+            if generation == r.current.generation && version.is_some() { r.version = version.clone() }
+            // A later sign-in waits on its own.
+            if release == .Some(r.attempt()) {
+                r.waiting = .None
+                r.publish()
+            }
+        }
+        .Version { generation, version } => if generation == r.current.generation {
+            core.set(.CalledVersion { version: .Some(version.clone()) })
+            r.version = .Some(version.clone())
+            r.called_version = .Some(version.clone())
+        }
+        .Models { generation, ask, models } => {
+            if models is .Err(.SessionExpired) { r.expired(generation, mut out) }
+            out.push(.Models { ask, models })
+        }
+        .Done { generation, id, done } => r.to_phone(generation, .Job { id, done }, now, mut out)
+        .Call { generation, event: told } => r.to_phone(generation, .Call { event: told }, now, mut out)
+        .Opening { generation, access_ends_s } => {
+            if generation == r.current.generation { r.current.access_ends_s = access_ends_s }
+            for i in 0..r.closing.len() {
+                if r.closing[i].generation == generation { r.closing[i].access_ends_s = access_ends_s }
+            }
+        }
+        .Heard { run, signal } => if r.follows(run) {
+            r.joined = !(signal is .Lost)
+            out.push(.Live { signal })
+        }
+        .Signal { run, signal } => if r.follows(run) { r.to_current(.Signal { signal }, now, mut out) }
+        .FollowEnded { generation, run, expired } => {
+            if r.follows(run) {
+                if r.following is .Some(following) { r.following = .Some(Following { run, generation: following.generation, over: true }) }
+            }
+            if expired { r.expired(generation, mut out) }
+        }
+    }
+}
+
+priv fn Relay.shown(r: Relay) -> Shown {
+    Shown {
+        account: copy_account(r.account)
+        version: r.version.clone()
+        called_version: r.called_version.clone()
+        sign_in_error: r.sign_in_error.clone()
+        calling: r.calling
+        live: r.live
+        joined: r.joined
+        delays: r.delays
+    }
+}
+
+priv fn Relay.tell_change(r: Relay, before: Shown, mut out: Vec<RelayEffect>) {
+    if r.shown() != before { out.push(.Changed) }
+}
+
+priv fn copy_account(account: core.Account) -> core.Account {
+    match account {
+        .None => .None
+        .Waiting { url } => .Waiting { url: url.clone() }
+        .In { name, server } => .In { name: name.clone(), server: server.clone() }
+        .Expired => .Expired
+    }
+}
+
+/// A session that cannot be read is not a missing one.
+priv fn stored() -> core.Account needs { account.Store, core.Prefs } {
+    let settings = core.Settings.read()
+    let read = try account.Store.load()
+    match move read {
+        .Ok(found) => match move found {
+            .Some(session) => .In { name: (settings.account ?? "").clone(), server: session.server.clone() }
+            .None => if settings.account.is_none() { .None } else { .Expired }
+        }
+        .Err(_) => match settings.account {
+            .Some(name) => .In { name: name.clone(), server: (settings.server ?? "").clone() }
+            .None => .None
+        }
+    }
+}
+
+priv fn generation_of(guard: std.sync.Shared<std.sync.Mutex<Guard>>) -> u64 {
+    std.sync.Shared.with_mutex(guard, { mut g => g.generation })
+}
+
+priv fn Relay.attempt(r: Relay) -> u64 {
+    std.sync.Shared.with_mutex(r.guard, { mut g => g.attempt })
+}
+
+priv fn Relay.publish(mut r: Relay) {
+    r.account = match r.waiting {
+        .Some(url) => .Waiting { url: url.clone() }
+        .None => copy_account(r.base)
+    }
+}
+
+/// Gives the number of the next sign-in.
+priv fn Relay.stop_signing_in(mut r: Relay) -> u64 {
+    r.waiting = .None
+    std.sync.Shared.with_mutex(r.guard, { mut g =>
+        g.attempt += 1
+        g.attempt
+    })
+}
+
+/// Told once: afterwards the account is no longer `.In`.
+priv fn Relay.expired(mut r: Relay, generation: u64, mut out: Vec<RelayEffect>) {
+    if generation != generation_of(r.guard) || !(r.base is .In { .. }) { return }
+    r.base = .Expired
+    r.publish()
+    r.tune(mut out)
+}
+
+priv fn Relay.sign_out(mut r: Relay, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let _ = r.stop_signing_in()
+    r.sign_in_error = .None
+    let previous = std.sync.Shared.with_mutex(r.guard, { mut g =>
+        let kept = loaded()
+        g.generation += 1
+        account.Store.clear()
+        kept
+    })
+    core.set(.Account { account: .None })
+    forget_choices()
+    r.base = .None
+    out.push(.Notice { notice: .Cleared })
+    r.publish()
+    r.build(now, mut out)
+    if move previous is .Some(session) { out.push(.Revoke { session }) }
+}
+
+/// Nothing for a store that cannot be read.
+priv fn loaded() -> Option<account.Stored> needs { account.Store } {
+    match move try account.Store.load() {
+        .Ok(found) => found.clone()
+        .Err(_) => .None
+    }
+}
+
+/// A model chosen with another account may not exist for this one, and its last look is not ours.
+priv fn forget_choices() needs { core.Prefs } {
+    core.set(.Model { model: .None })
+    core.set(.AlertsSeen { at_s: .None })
+}
+
+priv fn Relay.signed_in(mut r: Relay, attempt: u64, generation: u64, move session: account.Stored,
+    move previous: Option<account.Stored>, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let settings = core.Settings.read()
+    // The models of one server mean nothing on another.
+    let before: Option<str> = match previous {
+        .Some(old) => .Some(old.server.clone())
+        .None => settings.server.clone()
+    }
+    if move previous is .Some(old) { out.push(.Revoke { session: old }) }
+    out.push(.Notice { notice: .Cleared })
+    // Signed out since it was saved.
+    if generation != generation_of(r.guard) { return }
+    let moved = if before is .Some(server) { server != session.server } else { false }
+    if moved { forget_choices() }
+    core.set(.Server { server: .Some(session.server.clone()) })
+    // The name of before stays until the server tells the new one, which is compared with it.
+    if moved || settings.account.is_none() { core.set(.Account { account: .Some("") }) }
+    r.base = .In { name: "", server: session.server.clone() }
+    r.unconfirmed = !moved && !(settings.account ?? "").is_empty()
+    r.build(now, mut out)
+    out.push(.Work { generation, work: .Fetch { release: .Some(attempt) } })
+}
+
+priv fn Relay.named(mut r: Relay, generation: u64, name: str, server: str, mut out: Vec<RelayEffect>) needs { core.Prefs } {
+    // An account that expired stays so until the next sign-in.
+    if generation != r.current.generation || !(r.base is .In { .. }) { return }
+    let known = (core.Settings.read().account ?? "").clone()
+    if !known.is_empty() && known != name { forget_choices() }
+    core.set(.Account { account: .Some(name.clone()) })
+    let again = r.unconfirmed
+    r.unconfirmed = false
+    r.base = .In { name: name.clone(), server: server.clone() }
+    if r.waiting.is_none() { r.publish() }
+    // Joined again: the date left alone meanwhile is now read and written.
+    if again && r.following.is_some() { r.restart(mut out) }
+}
+
+priv fn new_current(generation: u64, name: str, base: core.Account, now: net.Now, mut effects: Vec<phone.Effect>) -> Current
+    needs { RelayAround } {
+    let signed = base is .In { .. }
+    // Nothing is read or written by a phone that is only being made.
+    provide { app.Looks(false, false), app.PhoneSettings(idle_ms(), .None) } {
+        Current { generation, signed, phone: phone.Phone.new(name, net.Ids.uuid(), now, mut effects) }
+    }
+}
+
+priv fn idle_ms() -> i64 needs { core.Prefs } { core.Settings.read().idle_seconds * 1000 }
+
+/// A new phone for the current account. It takes over the badge; the earlier one is closed.
+priv fn Relay.build(mut r: Relay, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let generation = generation_of(r.guard)
+    let effects: Vec<phone.Effect> = []
+    let next = new_current(generation, r.name, r.base, now, mut effects)
+    let old = std.mem.replace(mut r.current, move next)
+    let earlier = old.generation
+    r.closing.push(move old)
+    r.calling = false
+    r.version = .None
+    r.delays = 0
+    // A replay of the earlier phone would go on.
+    call.Speaker.stop()
+    out.push(.Start { generation })
+    translate(mut r, generation, move effects, mut out)
+    r.to_current(.Output { discreet: r.discreet }, now, mut out)
+    if r.served is .Some(served) {
+        let at = served.at
+        let session = served.session.clone()
+        let trial = served.trial
+        r.served = .Some(Served { at, session: session.clone(), trial })
+        // Nothing more comes of what was asked before: the badge leaves its wait with the link.
+        out.push(.Badge { at, message: .Link { on: false } })
+        r.to_current(.Connected { link: at, session, trial }, now, mut out)
+    }
+    r.tune(mut out)
+    out.push(.After { generation: earlier, ms: CLOSING_MS, id: CLOSING_ID })
+    r.to_phone(earlier, .Close, now, mut out)
+}
+
+/// The earlier account is over: its tasks are cancelled.
+priv fn Relay.end(mut r: Relay, generation: u64, mut out: Vec<RelayEffect>) {
+    for i in 0..r.closing.len() {
+        if r.closing[i].generation == generation {
+            // The index was just found.
+            if (try r.closing.remove(i)) is .Err(_) { assert false }
+            out.push(.Work { generation, work: .End })
+            out.push(.End { generation })
+            return
+        }
+    }
+}
+
+priv fn Relay.serve(mut r: Relay, session: str, trial: bool, now: net.Now, mut out: Vec<RelayEffect>) -> u64 needs { RelayAround } {
+    let before = r.shown()
+    if r.served is .Some(served) { out.push(.Replaced { at: served.at }) }
+    r.links += 1
+    let at = r.links
+    r.served = .Some(Served { at, session: session.clone(), trial })
+    r.to_current(.Connected { link: at, session: session.clone(), trial }, now, mut out)
+    if !trial { r.check(mut out) }
+    r.tell_change(before, mut out)
+    at
+}
+
+priv fn Relay.serving(r: Relay, at: u64) -> bool {
+    if r.served is .Some(served) { served.at == at } else { false }
+}
+
+priv fn Relay.to_current(mut r: Relay, move event: phone.Event, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    r.to_phone(r.current.generation, move event, now, mut out)
+}
+
+/// Gives an event to the phone of a generation, if it is still there.
+priv fn Relay.to_phone(mut r: Relay, generation: u64, move event: phone.Event, now: net.Now, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    let reads = !r.unconfirmed
+    let latest = generation == generation_of(r.guard)
+    let effects: Vec<phone.Effect> = []
+    if generation == r.current.generation {
+        let writes = reads && latest && r.current.signed
+        step_phone(mut r.current, move event, reads, writes, now, mut effects)
+        r.delays = r.current.phone.delays()
+    } else {
+        let found: Option<u64> = .None
+        for i in 0..r.closing.len() {
+            if r.closing[i].generation == generation { found = .Some(i) }
+        }
+        let .Some(i) = found else { return }
+        step_phone(mut r.closing[i], move event, reads, false, now, mut effects)
+    }
+    translate(mut r, generation, move effects, mut out)
+}
+
+priv fn step_phone(mut c: Current, move event: phone.Event, reads: bool, writes: bool, now: net.Now, mut effects: Vec<phone.Effect>)
+    needs { RelayAround } {
+    // The number of the server may be no date; then the end is not known, as `Instant` has it in the original.
+    let ends: Option<i64> = match c.access_ends_s {
+        .Some(s) => if s >= -31557014167219200 && s <= 31556889864403199 { .Some(s.saturating_mul(1000)) } else { .None }
+        .None => .None
+    }
+    provide { app.Looks(reads, writes), app.PhoneSettings(idle_ms(), ends) } {
+        c.phone.step(move event, now, mut effects)
+    }
+}
+
+/// What the phone asked, with its generation. Nothing of an earlier one reaches the badge or the notices.
+priv fn translate(mut r: Relay, generation: u64, move effects: Vec<phone.Effect>, mut out: Vec<RelayEffect>) needs { RelayAround } {
+    for effect in move effects {
+        match move effect {
+            .Badge { message } => r.deliver(generation, move message, mut out)
+            .Cue { cue } => out.push(.Cue { cue })
+            .Notify { chat_id, told } => if r.url_of(generation, chat_id) is .Some(url) {
+                match move told {
+                    .Some(what) => out.push(.Notice { notice: .Alert { url: url.clone(), told: .Some(what) } })
+                    .None => out.push(.Notice { notice: .Gone { url: url.clone() } })
+                }
+            }
+            // Once joined, the alerts tell what waits.
+            .Approval { chat_id } => if !r.joined {
+                if r.url_of(generation, chat_id) is .Some(url) {
+                    out.push(.Notice { notice: .Alert { url: url.clone(), told: .None } })
+                }
+            }
+            .Heard { event } => r.heard_call(generation, event, mut out)
+            .Open { link: at, chat_id } => out.push(.Work { generation, work: .Open { at, chat_id } })
+            .Send { link: at, command } => out.push(.Work { generation, work: .Send { at, command } })
+            .Hangup { link: at } => out.push(.Work { generation, work: .Hangup { at } })
+            .Job { id, job } => out.push(.Work { generation, work: .Job { id, job } })
+            .Forget { id } => out.push(.Work { generation, work: .Forget { id } })
+            .After { ms, id } => out.push(.After { generation, ms, id })
+            .Closed => r.end(generation, mut out)
+        }
+    }
+}
+
+priv fn Relay.deliver(mut r: Relay, generation: u64, move message: link.FromPhone, mut out: Vec<RelayEffect>) {
+    if generation != r.current.generation { return }
+    // Asked now: the server may have changed since its version was last read.
+    if message is .Answer { .. } { out.push(.Work { generation, work: .Version }) }
+    let .Some(served) = r.served else { return }
+    let at = served.at
+    let linked = served.linked || message is .Link { .. }
+    let session = served.session.clone()
+    let trial = served.trial
+    r.served = .Some(Served { at, session, trial, linked })
+    if linked { out.push(.Badge { at, message }) }
+}
+
+priv fn Relay.heard_call(mut r: Relay, generation: u64, event: call.CallEvent, mut out: Vec<RelayEffect>) {
+    // An earlier account may still close its call.
+    if generation == r.current.generation {
+        if event is .Opened { .. } { r.calling = true }
+        if event is .Closed { .. } { r.calling = false }
+    }
+    if event is .Closed { cause } {
+        out.push(.CallEnded)
+        if cause is .Some(.Net { problem }) {
+            if problem == .SessionExpired { r.expired(generation, mut out) }
+        }
+    }
+}
+
+/// The address of a chat; nothing for the chats of an account that was left.
+priv fn Relay.url_of(r: Relay, generation: u64, chat_id: str) -> Option<str> needs { account.Store } {
+    let session = std.sync.Shared.with_mutex(r.guard, { mut g =>
+        if g.generation == generation { loaded() } else { Option<account.Stored>.None }
+    })
+    match session {
+        .Some(found) => .Some("${found.server}/c/$chat_id")
+        .None => .None
+    }
+}
+
+/// Follows the signals of the server while there is an account and a badge to tell.
+priv fn Relay.tune(mut r: Relay, mut out: Vec<RelayEffect>) {
+    let wanted = r.watching && r.base is .In { .. }
+    if r.following is .Some(following) {
+        if !wanted || following.generation != r.current.generation { r.stop_following(mut out) }
+    }
+    if wanted && r.following.is_none() { r.follow(mut out) }
+    r.live = r.following.is_some()
+}
+
+priv fn Relay.follow(mut r: Relay, mut out: Vec<RelayEffect>) {
+    r.runs += 1
+    let generation = r.current.generation
+    r.following = .Some(Following { run: r.runs, generation })
+    out.push(.Work { generation, work: .Follow { run: r.runs } })
+}
+
+priv fn Relay.stop_following(mut r: Relay, mut out: Vec<RelayEffect>) {
+    let .Some(following) = r.following else { return }
+    let generation = following.generation
+    let run = following.run
+    r.following = .None
+    r.joined = false
+    out.push(.Work { generation, work: .Unfollow { run } })
+}
+
+priv fn Relay.restart(mut r: Relay, mut out: Vec<RelayEffect>) {
+    r.stop_following(mut out)
+    r.follow(mut out)
+}
+
+priv fn Relay.follows(r: Relay, run: u64) -> bool {
+    if r.following is .Some(following) { following.run == run } else { false }
+}
+
+priv fn Relay.check(mut r: Relay, mut out: Vec<RelayEffect>) {
+    let .Some(following) = r.following else { return }
+    if following.over {
+        r.restart(mut out)
+    } else {
+        out.push(.Work { generation: following.generation, work: .CheckLive { run: following.run } })
+    }
+}
+
+priv fn said(failure: account.SignInFailed) -> str {
+    match failure {
+        .BadAddress => "Adresse refusée : elle doit commencer par https://"
+        .Refused => "La connexion a été refusée. Recommence."
+        .TimedOut => "Aucune approbation reçue en 10 minutes. Recommence."
+        .NotSaved => "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
+        // The task of a cancelled sign-in says nothing.
+        .Cancelled => "Erreur inattendue (CancellationException)."
+        .Net { problem } => match problem {
+            .Unreachable { .. } => "Le serveur ne répond pas. Réessaie plus tard."
+            .Server { status } => "Le serveur a répondu de façon inattendue (HTTP $status)."
+            // The classes that the original showed for a local failure.
+            .SessionExpired => "Erreur inattendue (SessionExpired)."
+            .Broken => "Erreur inattendue (IOException)."
+        }
+    }
+}
+
+/// The date of the last look, neither read nor written while the account is not confirmed.
+layer app.Looks(reads: bool, writes: bool): phone.alerts.Seen needs { core.Prefs } {
+    fn get() -> Option<i64> {
+        if reads { core.Prefs.long("alertsSeen") } else { .None }
+    }
+    fn set(at_s: i64) {
+        if writes && core.Prefs.long("alertsSeen") != .Some(at_s) { core.set(.AlertsSeen { at_s: .Some(at_s) }) }
+    }
+}
+
+layer app.PhoneSettings(idle: i64, ends: Option<i64>): phone.Host {
+    fn idle_after_ms() -> i64 { idle }
+    fn access_ends_ms() -> Option<i64> { ends }
+}

@@ -1,0 +1,1557 @@
+/// The alerts against a scripted Open WebUI, in virtual time.
+namespace phone.alerts
+
+/// What the scripted server and the phone hold.
+struct World {
+    chats: std.OrderedMap<str, Chat> = std.OrderedMap.new()
+    /// Paths that answer 500.
+    failing: Vec<str> = []
+    resolve_status: u64 = 200
+    offline: bool = false
+    expired: bool = false
+    /// "METHOD /path" of every request.
+    asked: Vec<str> = []
+    /// The bodies of the resolutions.
+    resolved: Vec<str> = []
+    seen: Option<i64> = .None
+    audible: bool = true
+}
+
+struct Chat {
+    title: str
+    updated_at: i64
+    last_read_at: i64 = 0
+    /// The current message, as JSON members.
+    message: str
+    id_of_message: str = "m"
+    asked_at: i64 = 0
+    /// An earlier message that still waits.
+    left: Option<str> = .None
+    waits: bool = false
+    unlisted: bool = false
+}
+
+shareable service Server {
+    fn put(id: str, move chat: Chat);
+    fn delete(id: str);
+    fn fail_path(path: str);
+    fn mend();
+    fn answer_resolve(status: u64);
+    fn cut(offline: bool);
+    fn expire();
+    fn hush();
+    fn see(at: i64);
+    fn asked() -> Vec<str>;
+    fn resolved() -> Vec<str>;
+}
+
+fn listed(w: World) -> str {
+    let order: Vec<(i64, str)> = []
+    w.chats.for_each { id, chat =>
+        if !chat.unlisted {
+            order.push((
+                chat.updated_at,
+                "{\"id\":\"$id\",\"title\":\"${chat.title}\",\"updated_at\":${chat.updated_at},\"last_read_at\":${chat.last_read_at}}",
+            ))
+        }
+    }
+    order.sort_by { x, y => y.0.cmp(x.0) }
+    let items: Vec<str> = []
+    for item in order { items.push(item.1.clone()) }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// Message ids are unique across chats, as on the server.
+fn chat_json(chat_id: str, chat: Chat) -> str {
+    let left = if chat.left is .Some(m) { ",\"old\":{\"id\":\"old\",\"role\":\"assistant\",$m}" } else { "" }
+    let id = "${chat.id_of_message}-$chat_id"
+    "{\"title\":\"${chat.title}\",\"updated_at\":${chat.updated_at},\"chat\":{\"history\":{\"currentId\":\"$id\",\"messages\":{\"u\":{\"id\":\"u\",\"role\":\"user\",\"timestamp\":${chat.asked_at}},\"$id\":{\"id\":\"$id\",\"parentId\":\"u\",\"role\":\"assistant\",${chat.message}}$left}}}}"
+}
+
+/// Status 0 is a request that never left.
+fn serve(mut w: World, request: net.Request) -> net.Reply {
+    if w.offline { return net.Reply { status: 0, text: "" } }
+    let path: str = request.url["https://host.example".len()..].clone()
+    let method = if request.method is .Get { "GET" } else { "POST" }
+    w.asked.push("$method $path")
+    for failing in w.failing {
+        if path.starts_with(failing) { return net.Reply { status: 500, text: "{}" } }
+    }
+    if path.ends_with("/resolve") {
+        w.resolved.push(request.body.clone() ?? "")
+        return net.Reply { status: w.resolve_status, text: "{}" }
+    }
+    if path.starts_with("/api/v1/chats/?") { return net.Reply { status: 200, text: listed(w) } }
+    if path.starts_with("/api/v1/activity/waiting") {
+        let items: Vec<str> = []
+        w.chats.for_each { id, chat =>
+            if chat.waits { items.push("{\"id\":\"$id\"}") }
+        }
+        return net.Reply { status: 200, text: "{\"items\":[${std.text.join(items, ",")}]}" }
+    }
+    let chat_id: str = path["/api/v1/chats/".len()..].clone()
+    match w.chats.get_view(chat_id) {
+        .Some(chat) => net.Reply { status: 200, text: chat_json(chat_id, chat.clone()) }
+        .None => net.Reply { status: 401, text: "{}" }
+    }
+}
+
+layer Server.Fake: net.Http, net.Time, net.Pause, net.Ids, account.Session, webui.Memory, Seen, Audible, Server {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World {})
+
+    fn once(request: net.Request) -> net.Reply fails { net.Problem } {
+        let reply = std.sync.Shared.with_mutex(world) { mut w => serve(mut w, request) }
+        if reply.status == 0 { fail net.Problem.Unreachable { unsent: true } }
+        reply
+    }
+    fn now() -> net.Now { net.Now { wall_ms: 0, ticks_ms: 0 } }
+    fn offset_s(wall_ms: i64) -> i64 { 0 }
+    fn zone() -> str { "UTC" }
+    fn sleep(ms: i64) {}
+    fn uuid() -> str { "id" }
+    fn session_id() -> str { "id" }
+    fn language() -> str { "en" }
+    fn is_stopped(message_id: str) -> bool { false }
+    fn stop(message_ids: Vec<str>) -> Vec<str> { [] }
+    fn unstop(message_ids: Vec<str>) {}
+    fn token(min_valid_s: i64) -> str fails { net.Problem } {
+        let expired = std.sync.Shared.with_mutex(world) { mut w => w.expired }
+        if expired { fail net.Problem.SessionExpired {} }
+        "access"
+    }
+    fn server() -> str fails { net.Problem } { "https://host.example" }
+    fn ends_at() -> Option<i64> { .None }
+    fn account_name() -> str fails { net.Problem } { "Ann" }
+    fn server_version() -> str fails { net.Problem } { "1" }
+    fn sign_out() -> bool { true }
+    fn get() -> Option<i64> { std.sync.Shared.with_mutex(world) { mut w => w.seen } }
+    fn set(at_s: i64) { std.sync.Shared.with_mutex(world) { mut w => w.seen = .Some(at_s) } }
+    fn audible() -> bool { std.sync.Shared.with_mutex(world) { mut w => w.audible } }
+    fn put(id: str, move chat: Chat) {
+        std.sync.Shared.with_mutex(world) { mut w => w.chats.insert(id.clone(), chat.clone()) }
+    }
+    fn delete(id: str) { std.sync.Shared.with_mutex(world) { mut w => { let _ = w.chats.remove(id.clone()) } } }
+    fn fail_path(path: str) { std.sync.Shared.with_mutex(world) { mut w => w.failing.push(path.clone()) } }
+    fn mend() { std.sync.Shared.with_mutex(world) { mut w => w.failing.clear() } }
+    fn answer_resolve(status: u64) { std.sync.Shared.with_mutex(world) { mut w => w.resolve_status = status } }
+    fn cut(offline: bool) { std.sync.Shared.with_mutex(world) { mut w => w.offline = offline } }
+    fn expire() { std.sync.Shared.with_mutex(world) { mut w => w.expired = true } }
+    fn hush() { std.sync.Shared.with_mutex(world) { mut w => w.audible = false } }
+    fn see(at: i64) { std.sync.Shared.with_mutex(world) { mut w => w.seen = .Some(at) } }
+    fn asked() -> Vec<str> { std.sync.Shared.with_mutex(world) { mut w => w.asked.clone() } }
+    fn resolved() -> Vec<str> { std.sync.Shared.with_mutex(world) { mut w => w.resolved.clone() } }
+}
+
+bundle All = { webui.Web, Seen, Audible, Server }
+
+/// What the server and the phone of a test are.
+const NOW: i64 = 1000000
+
+@derive(Copy)
+struct Due { at: i64, id: u64 }
+struct Asked { id: u64, job: Job }
+
+struct Rig {
+    alerts: Alerts
+    talking: Vec<str> = []
+    /// A chat just answered, and until when it counts.
+    answered: Option<(str, i64)> = .None
+    clock_s: i64 = NOW
+    ticks: i64 = 0
+    timers: Vec<Due> = []
+    jobs: Vec<Asked> = []
+    /// Holds what is sent to the network meanwhile, until [release].
+    holding: bool = false
+    heard: Vec<link.FromPhone> = []
+    told: Vec<(str, Option<Told>)> = []
+    beeps: i64 = 0
+    outcomes: Vec<Option<link.Outcome>> = []
+}
+
+fn rig(run: str) -> Rig { Rig { alerts: Alerts.new(run) } }
+
+fn now(r: Rig) -> net.Now { net.Now { wall_ms: r.clock_s * 1000, ticks_ms: r.ticks } }
+
+fn take_in(mut r: Rig, effects: Vec<Effect>) needs { All } {
+    for effect in effects {
+        match effect {
+            .Badge { message } => r.heard.push(message.clone())
+            .Notify { chat_id, told } => {
+                let kept: Option<Told> = .None
+                if told is .Some(t) { kept = .Some(Told { kind: t.kind, title: t.title.clone(), text: t.text.clone() }) }
+                r.told.push((chat_id.clone(), kept))
+            }
+            .Alerted => r.beeps += 1
+            .Dictated { outcome, .. } => r.outcomes.push(outcome)
+            .Job { id, job } => r.jobs.push(Asked { id, job: job.clone() })
+            .After { ms, id } => r.timers.push(Due { at: r.ticks + ms, id })
+        }
+    }
+}
+
+fn event(mut r: Rig, move e: Event) needs { All } {
+    let answered: std.OrderedMap<str, i64> = std.OrderedMap.new()
+    if r.answered is .Some(just) { answered.insert(just.0.clone(), just.1) }
+    let talking = Talking { exchanges: r.talking.clone(), answered }
+    let out: Vec<Effect> = []
+    r.alerts.step(move e, talking, now(r), mut out)
+    take_in(mut r, out)
+}
+
+/// Runs the jobs and takes their results, unless they are held.
+fn settle_jobs(mut r: Rig) needs { All } {
+    while !r.holding && !r.jobs.is_empty() {
+        let asked = first_job(mut r)
+        let done = run(asked.job)
+        event(mut r, .Job { id: asked.id, done })
+    }
+}
+
+fn first_job(mut r: Rig) -> Asked {
+    let id = r.jobs[0].id
+    let job = r.jobs[0].job.clone()
+    r.jobs.retain { j => j.id != id }
+    Asked { id, job }
+}
+
+fn release(mut r: Rig) needs { All } {
+    r.holding = false
+    settle_jobs(mut r)
+}
+
+fn pass(mut r: Rig, ms: i64) needs { All } {
+    settle_jobs(mut r)
+    let until = r.ticks + ms
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..r.timers.len() {
+            if r.timers[i].at > until { continue }
+            let earlier = if next is .Some(j) { r.timers[i].at < r.timers[j].at } else { true }
+            if earlier { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        let at = r.timers[i].at
+        let id = r.timers[i].id
+        r.timers.retain { d => d.id != id }
+        r.ticks = at
+        event(mut r, .Timer { id })
+        settle_jobs(mut r)
+    }
+    r.ticks = until
+}
+
+fn signal(mut r: Rig, chat: str, change: webui.live.Change) needs { All } {
+    event(mut r, .Signal { signal: .Changed { chat_id: chat.clone(), message_id: .None, change } })
+    settle_jobs(mut r)
+}
+
+fn blocked(mut r: Rig, chat: str) needs { All } {
+    signal(mut r, chat, .Blocked)
+    pass(mut r, 1000)
+}
+
+fn finished_chat(mut r: Rig, chat: str) needs { All } {
+    signal(mut r, chat, .Finished)
+    pass(mut r, 11000)
+}
+
+fn rejoin(mut r: Rig) needs { All } {
+    event(mut r, .Signal { signal: .Joined })
+    pass(mut r, 1000)
+}
+
+fn link_badge(mut r: Rig, on: bool) needs { All } {
+    let out: Vec<Effect> = []
+    r.alerts.linked(on, now(r), mut out)
+    take_in(mut r, out)
+    settle_jobs(mut r)
+}
+
+fn back(mut r: Rig) needs { All } {
+    link_badge(mut r, true)
+    pass(mut r, 1000)
+}
+
+fn send(mut r: Rig, message: link.ToPhone) needs { All } {
+    let out: Vec<Effect> = []
+    r.alerts.receive(message, now(r), mut out)
+    take_in(mut r, out)
+    settle_jobs(mut r)
+}
+
+fn choose_it(mut r: Rig, id: str, question: i64, choice: i64) needs { All } {
+    send(mut r, .Choose { id: id.clone(), question, choice })
+}
+
+fn decide_it(mut r: Rig, id: str, allow: bool) needs { All } { send(mut r, .Decide { id: id.clone(), allow }) }
+
+/// The outcome told for a dictation; nothing when another question follows.
+fn dictate_it(mut r: Rig, id: str, question: i64, text: Option<str>) -> Option<link.Outcome> needs { All } {
+    let before = r.outcomes.len()
+    let out: Vec<Effect> = []
+    r.alerts.dictated(7, id, question, text, now(r), mut out)
+    take_in(mut r, out)
+    settle_jobs(mut r)
+    assert r.outcomes.len() == before + 1
+    r.outcomes[before]
+}
+
+// What the badge was told.
+
+struct Shown { id: str, title: str, sound: bool, ask: link.AlertAsk }
+
+fn shown(r: Rig) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    for m in r.heard {
+        if m is .Alert { id, title, sound, ask } {
+            out.push(Shown { id: id.clone(), title: title.clone(), sound, ask: ask.clone() })
+        }
+    }
+    out
+}
+
+fn ids(r: Rig) -> str {
+    let out: Vec<str> = []
+    for s in shown(r) { out.push(s.id.clone()) }
+    std.text.join(out, " ")
+}
+
+fn results(r: Rig) -> str {
+    let out: Vec<str> = []
+    for m in r.heard {
+        if m is .AlertResult { id, outcome } { out.push("$id ${outcome_name(outcome)}") }
+    }
+    std.text.join(out, ", ")
+}
+
+fn gone(r: Rig) -> str {
+    let out: Vec<str> = []
+    for m in r.heard {
+        if m is .AlertGone { id } { out.push(id.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+fn kind_name(kind: link.AlertKind) -> str {
+    match kind {
+        .Question => "Question"
+        .Permission => "Permission"
+        .Message => "Message"
+    }
+}
+
+fn outcome_name(outcome: link.Outcome) -> str { "$outcome".replace("Outcome.", "") }
+
+/// The ids, kinds and texts of the last list, and its count.
+fn waiting(r: Rig) -> (str, i64) {
+    let last = ("", -1)
+    for m in r.heard {
+        if m is .Waiting { items, count } {
+            let lines: Vec<str> = []
+            for item in items { lines.push("${item.id} ${kind_name(item.kind)} ${item.text}") }
+            last = (std.text.join(lines, ", "), count)
+        }
+    }
+    last
+}
+
+/// The last question shown: its place and their count.
+fn question_shown(r: Rig) -> (i64, i64) {
+    let out = (-1, -1)
+    for s in shown(r) {
+        if s.ask is .Question { index, count, .. } { out = (index, count) }
+    }
+    out
+}
+
+fn message_chats(r: Rig) -> str {
+    let out: Vec<str> = []
+    for s in shown(r) {
+        if s.ask is .Message { chat, .. } { out.push(chat.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+fn told(r: Rig) -> str {
+    let out: Vec<str> = []
+    for t in r.told {
+        match t.1 {
+            .Some(what) => out.push("${t.0} ${kind_name(what.kind)} ${what.title} ${what.text}")
+            .None => out.push("${t.0} null")
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+fn count(path: str) -> u64 needs { Server } {
+    let n: u64 = 0
+    for asked in Server.asked() {
+        if asked == path { n += 1 }
+    }
+    n
+}
+
+fn gets(chat: str) -> u64 needs { Server } { count("GET /api/v1/chats/$chat") }
+
+fn lists() -> u64 needs { Server } {
+    count("GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true")
+}
+
+// What waits in the chats.
+
+fn quoted(text: str) -> str { std.json.encode(std.json.Value.Str { value: text.clone() }) }
+
+fn call(id: str, name: str, arguments: str) -> str {
+    "{\"type\":\"function_call\",\"call_id\":\"$id\",\"name\":\"$name\",\"status\":\"pending\",\"arguments\":${quoted(arguments)}}"
+}
+
+fn permission() -> str { call("c", "send_mail", "{\"to\":\"a\"}") }
+
+fn question(id: str, text: str, other: bool, labels: Vec<str>) -> str {
+    let options: Vec<str> = []
+    for label in labels { options.push("{\"label\":${quoted(label)}}") }
+    "{\"id\":\"$id\",\"question\":${quoted(text)},\"allow_other\":$other,\"options\":[${std.text.join(options, ",")}]}"
+}
+
+fn ask_user(list: Vec<str>, other: bool) -> str {
+    call("q", "ask_user", "{\"allow_other\":$other,\"questions\":[${std.text.join(list, ",")}]}")
+}
+
+fn three() -> str {
+    ask_user(
+        [question("q1", "How?", false, ["Train", "Car"]), question("q2", "When?", false, ["Today", "Later"]), question("q3", "Who?", true, ["Me"])],
+        false,
+    )
+}
+
+fn waits(id: str, output: str) needs { Server } { waits_at(id, output, id, 0) }
+
+fn waits_at(id: str, output: str, title: str, updated_at: i64) needs { Server } {
+    let message = "\"done\":false,\"output\":[$output]"
+    Server.put(id, Chat { title: title.clone(), updated_at, message, waits: !output.is_empty() })
+}
+
+/// A chat that ends on this answer.
+fn answer_of(content: str, updated_at: i64) -> Chat {
+    Chat { title: "Trip", updated_at, asked_at: updated_at, message: "\"done\":true,\"content\":${quoted(content)}" }
+}
+
+fn answered(id: str, content: str, updated_at: i64) needs { Server } { Server.put(id, answer_of(content, updated_at)) }
+
+test "R-331 R-332 R-335 a blocked chat alerts once, read once at a time" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "Mail", 0)
+        let r = rig("a")
+        r.holding = true
+        signal(mut r, "c1", .Blocked)
+        signal(mut r, "c1", .Blocked)
+        signal(mut r, "c1", .Blocked)
+        release(mut r)
+        pass(mut r, 1000)
+        assert gets("c1") == 2
+        blocked(mut r, "c1")
+        assert ids(r) == "a1"
+        let first = shown(r)
+        assert first[0].title == "Mail" && first[0].sound
+        assert first[0].ask == .Permission { tool: "send_mail", text: "to : a", cut: false }
+        assert waiting(r) == ("a1 Permission send_mail", 1)
+        assert r.beeps == 1
+    }
+}
+
+test "R-332 an unknown chat is read only when blocked, and a failed reading keeps the request" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        for change in [webui.live.Change.Output, .Finished, .Failed, .Read] { signal(mut r, "c1", change) }
+        assert gets("c1") == 0
+        let s = rig("b")
+        blocked(mut s, "c1")
+        Server.fail_path("/api/v1/chats/c1")
+        blocked(mut s, "c1")
+        assert gone(s) == ""
+    }
+}
+
+test "R-333 a failed first reading is tried once more, five seconds later" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        Server.fail_path("/api/v1/chats/c1")
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.mend()
+        pass(mut r, 3999)
+        assert gets("c1") == 1
+        pass(mut r, 1)
+        pass(mut r, 1000)
+        assert ids(r) == "a1"
+        waits("c2", permission())
+        Server.fail_path("/api/v1/chats/c2")
+        blocked(mut r, "c2")
+        pass(mut r, 60000)
+        assert gets("c2") == 2
+    }
+}
+
+test "R-334 what waited is found on joining, and a failed list is read once more" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        Server.fail_path("/api/v1/activity/waiting")
+        let r = rig("a")
+        rejoin(mut r)
+        Server.mend()
+        pass(mut r, 5000)
+        pass(mut r, 1000)
+        assert ids(r) == "a1"
+        rejoin(mut r)
+        assert ids(r) == "a1"
+    }
+}
+
+test "R-335 R-336 R-366 a group gives one alert and each chat is notified" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "Old", 1)
+        waits_at("c2", permission(), "New", 2)
+        let r = rig("a")
+        signal(mut r, "c2", .Blocked)
+        signal(mut r, "c1", .Blocked)
+        pass(mut r, 1000)
+        assert shown(r).len() == 1 && shown(r)[0].title == "New"
+        assert waiting(r) == ("a1 Permission send_mail, a2 Permission send_mail", 2)
+        assert r.beeps == 1
+        assert told(r) == "c2 Permission New send_mail, c1 Permission Old send_mail"
+    }
+}
+
+test "R-337 only ten are listed and the count says all" {
+    provide { Server.Fake } {
+        for i in 0..11 { waits("c$i", permission()) }
+        let r = rig("a")
+        rejoin(mut r)
+        let count: i64 = 0
+        let listed: u64 = 0
+        for m in r.heard {
+            if m is .Waiting { items, count: all } {
+                listed = items.len()
+                count = all
+            }
+        }
+        assert listed == 10 && count == 11
+    }
+}
+
+test "R-338 an id of another run resolves nothing" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        waits("c2", three())
+        let before = rig("0badcafe-")
+        blocked(mut before, "c1")
+        blocked(mut before, "c2")
+        assert ids(before) == "0badcafe-1 0badcafe-2"
+        let after = rig("12345678-")
+        blocked(mut after, "c1")
+        blocked(mut after, "c2")
+        decide_it(mut after, "0badcafe-1", true)
+        choose_it(mut after, "0badcafe-2", 0, 0)
+        assert results(after) == "0badcafe-1 AlreadyHandled, 0badcafe-2 AlreadyHandled"
+        assert dictate_it(mut after, "0badcafe-2", 0, .Some("car")) == .Some(.AlreadyHandled)
+        assert Server.resolved().is_empty()
+        assert ids(after) == "12345678-1 12345678-2"
+    }
+}
+
+test "R-339 quiet when the phone is, also on the return of the badge" {
+    provide { Server.Fake } {
+        Server.hush()
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        back(mut r)
+        assert shown(r).len() == 2 && !shown(r)[0].sound && !shown(r)[1].sound
+        assert r.beeps == 0
+    }
+}
+
+test "R-340 a returning or restarted badge gets what it missed, once received no more" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.heard.clear()
+        back(mut r)
+        assert r.heard[0] is .Waiting { .. }
+        assert ids(r) == "a1"
+        send(mut r, .AlertReceived { id: "a1" })
+        r.heard.clear()
+        back(mut r)
+        assert r.heard.len() == 1
+    }
+}
+
+test "R-340 one receipt covers all that blocked while away" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "One", 1)
+        waits_at("c2", permission(), "Two", 2)
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        pass(mut r, 30000)
+        r.heard.clear()
+        back(mut r)
+        assert ids(r) == "a2"
+        send(mut r, .AlertReceived { id: "a2" })
+        r.heard.clear()
+        back(mut r)
+        assert ids(r) == ""
+    }
+}
+
+test "R-340 what was listed with an alert since handled is sent again, then covered" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "1", 1)
+        waits_at("c2", permission(), "2", 2)
+        waits_at("c3", permission(), "3", 3)
+        let r = rig("a")
+        rejoin(mut r)
+        let announced = shown(r)[0].id.clone()
+        waits("c3", "")
+        signal(mut r, "c3", .Output)
+        assert gone(r) == announced
+        r.heard.clear()
+        back(mut r)
+        send(mut r, .AlertReceived { id: shown(r)[0].id.clone() })
+        r.heard.clear()
+        back(mut r)
+        assert ids(r) == ""
+    }
+}
+
+test "R-341 the answer is taken ten seconds after its last end" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        Server.put("c1", Chat { title: "Trip", updated_at: NOW + 10, message: "\"done\":false,\"content\":\"Do\"" })
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        assert shown(r).is_empty()
+        answered("c1", "Done", NOW + 20)
+        signal(mut r, "c1", .Finished)
+        pass(mut r, 5000)
+        signal(mut r, "c1", .Finished)
+        pass(mut r, 9999)
+        assert gets("c1") == 1
+        pass(mut r, 1)
+        pass(mut r, 1000)
+        assert shown(r).len() == 1
+    }
+}
+
+test "R-341 R-366 R-348 an unread answer alerts, is notified and moves the date seen" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "**Done**", NOW + 10)
+        let r = rig("a")
+        link_badge(mut r, true)
+        finished_chat(mut r, "c1")
+        assert shown(r).len() == 1 && shown(r)[0].title == "Trip" && shown(r)[0].sound
+        assert shown(r)[0].ask == .Message { chat: "c1", text: "Done" }
+        assert waiting(r) == ("a1 Message Done", 1)
+        assert r.beeps == 1
+        assert told(r) == "c1 Message Trip Done"
+        assert Seen.get() == .Some(NOW + 10)
+        signal(mut r, "c1", .Read)
+        assert told(r) == "c1 Message Trip Done, c1 null"
+    }
+}
+
+test "R-342 a read short answer does not alert, a long one does" {
+    provide { Server.Fake } {
+        let end: i64 = 1700000000
+        Server.see(end - 1000)
+        let r = rig("a")
+        for chat in [("c1", end - 61), ("c2", (end - 61) * 1000), ("c3", (end - 60) * 1000)] {
+            Server.put(chat.0, Chat { title: "T", updated_at: end, last_read_at: end, asked_at: chat.1, message: "\"done\":true,\"content\":\"Done\"" })
+            finished_chat(mut r, chat.0)
+        }
+        // R-343: milliseconds are told from seconds by their size.
+        assert message_chats(r) == "c1 c2"
+    }
+}
+
+test "R-343 a date of the question in milliseconds is read as such" {
+    provide { Server.Fake } {
+        let end: i64 = 1700000000
+        Server.see(end - 1000)
+        // In seconds this would be a long answer, in milliseconds it took one second.
+        Server.put("c1", Chat { title: "T", updated_at: end, last_read_at: end, asked_at: (end - 1) * 1000, message: "\"done\":true" })
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        assert shown(r).is_empty()
+    }
+}
+
+test "R-344 not during its own exchange, nor heard there and written later" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        r.talking.push("c1")
+        answered("c1", "Done", NOW + 10)
+        finished_chat(mut r, "c1")
+        r.talking.clear()
+        answered("c1", "Done", NOW + 40)
+        back(mut r)
+        assert shown(r).is_empty()
+    }
+}
+
+test "R-344 a chat just answered still counts until its time" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        r.answered = .Some(("c1", 10001))
+        answered("c1", "Done", NOW + 10)
+        finished_chat(mut r, "c1")
+        assert shown(r).is_empty()
+        r.answered = .Some(("c2", r.ticks + 10000))
+        answered("c2", "Done", NOW + 20)
+        finished_chat(mut r, "c2")
+        assert message_chats(r) == "c2"
+    }
+}
+
+test "R-344 what the voice said is not announced, unless it only announced a delegation" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let said = "\"done\":true,\"content\":\"Done\",\"meta\":{\"voice\":{\"speech\":[{}]}}"
+        let delegated = "\"done\":true,\"content\":\"Done\",\"meta\":{\"voice\":{\"function_call_id\":null,\"speech\":[{}]}}"
+        Server.put("c1", Chat { title: "T", updated_at: NOW + 10, message: said })
+        Server.put("c2", Chat { title: "T", updated_at: NOW + 10, message: delegated })
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        finished_chat(mut r, "c2")
+        assert message_chats(r) == "c2"
+    }
+}
+
+test "R-344 an answer alerts once, among the last fifty" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        finished_chat(mut r, "c1")
+        send(mut r, .Select { id: "c1" })
+        finished_chat(mut r, "c1")
+        assert shown(r).len() == 1
+        assert waiting(r).1 == 0
+    }
+}
+
+test "R-345 a long answer keeps its beginning, a failed one says so" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let text = ""
+        for _ in 0..100 { text.push("mot 🎄 ") }
+        answered("c1", text, NOW + 10)
+        Server.put("c2", Chat { title: "T", updated_at: NOW + 20, message: "\"done\":true,\"error\":{\"content\":\"x\"}" })
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        finished_chat(mut r, "c2")
+        let texts: Vec<str> = []
+        for s in shown(r) {
+            if s.ask is .Message { text: t, .. } { texts.push(t.clone()) }
+        }
+        assert texts[0].starts_with("mot 🎄 mot") && std.text.char_count(texts[0]) <= 300
+        assert texts[1] == "Le modèle a échoué"
+    }
+}
+
+test "R-331 a chat with a request alerts only for it" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        waits_at("c1", permission(), "Trip", NOW + 20)
+        finished_chat(mut r, "c1")
+        assert gone(r) == "a1"
+        assert ids(r) == "a1 a2"
+        assert waiting(r) == ("a2 Permission send_mail", 1)
+    }
+}
+
+test "R-331 a request left on an earlier message keeps the answer quiet" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let chat = answer_of("Done", NOW + 10)
+        chat.left = .Some("\"done\":false,\"output\":[${permission()}]")
+        Server.put("c1", move chat)
+        let r = rig("a")
+        back(mut r)
+        assert shown(r).is_empty()
+    }
+}
+
+test "R-336 requests come before messages, also for the returning badge" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        waits_at("c1", permission(), "T", 1)
+        answered("c2", "Done", NOW + 10)
+        let r = rig("a")
+        signal(mut r, "c2", .Finished)
+        pass(mut r, 10000)
+        signal(mut r, "c1", .Blocked)
+        pass(mut r, 1000)
+        assert waiting(r).0 == "a2 Permission send_mail, a1 Message Done"
+        assert shown(r).len() == 1 && shown(r)[0].ask is .Permission { .. }
+        r.heard.clear()
+        back(mut r)
+        assert shown(r)[0].ask is .Permission { .. }
+    }
+}
+
+test "R-347 the first start alerts nothing" {
+    provide { Server.Fake } {
+        answered("c1", "Done", NOW - 10)
+        let r = rig("a")
+        back(mut r)
+        rejoin(mut r)
+        assert shown(r).is_empty()
+        assert gets("c1") == 0
+        assert Seen.get() == .Some(NOW)
+    }
+}
+
+test "R-346 R-348 the way back catches up what ended unread since the last look" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        back(mut r)
+        link_badge(mut r, false)
+        let one = answer_of("One", NOW + 10)
+        one.asked_at = NOW - 100
+        Server.put("c1", move one)
+        answered("c2", "Two", NOW + 20)
+        let read = answer_of("Read", NOW + 30)
+        read.asked_at = NOW - 100
+        read.last_read_at = NOW + 30
+        Server.put("c3", move read)
+        answered("c4", "Before", NOW)
+        r.clock_s = NOW + 100
+        back(mut r)
+        assert message_chats(r) == "c2"
+        assert waiting(r).1 == 2
+        assert gets("c3") == 0 && gets("c4") == 0
+        // The server's clock, not the phone's.
+        assert Seen.get() == .Some(NOW + 30)
+        link_badge(mut r, false)
+        let before = Server.asked().len()
+        back(mut r)
+        assert Server.asked().len() == before + 1
+    }
+}
+
+test "R-346 joining catches up too, and one asked during another runs after it" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let r = rig("a")
+        rejoin(mut r)
+        pass(mut r, 1000)
+        assert shown(r).len() == 1
+        let s = rig("b")
+        s.holding = true
+        link_badge(mut s, true)
+        link_badge(mut s, false)
+        link_badge(mut s, true)
+        let before = lists()
+        release(mut s)
+        assert lists() == before + 2
+    }
+}
+
+test "R-348 R-349 a failed catch-up leaves the date and is tried once more" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        answered("c2", "Done", NOW + 20)
+        Server.fail_path("/api/v1/chats/c1")
+        let r = rig("a")
+        back(mut r)
+        assert Seen.get() == .Some(NOW)
+        Server.mend()
+        pass(mut r, 5000)
+        pass(mut r, 1000)
+        assert waiting(r).1 == 2
+        assert Seen.get() == .Some(NOW + 20)
+    }
+}
+
+test "R-349 the list is asked once more only" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        Server.fail_path("/api/v1/chats/?")
+        let r = rig("a")
+        back(mut r)
+        pass(mut r, 5000)
+        pass(mut r, 60000)
+        assert lists() == 2
+    }
+}
+
+test "R-348 a failed list is not unread, and a failed answer reading is caught up" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        Server.fail_path("/api/v1/chats/?")
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        assert shown(r).is_empty() && Seen.get() == .Some(NOW)
+        Server.mend()
+        pass(mut r, 5000)
+        pass(mut r, 1000)
+        assert message_chats(r) == "c1"
+    }
+}
+
+test "R-348 a chat still settling or being written is not passed" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        answered("c2", "Done", NOW + 20)
+        let r = rig("a")
+        signal(mut r, "c2", .Finished)
+        pass(mut r, 5000)
+        signal(mut r, "c1", .Finished)
+        pass(mut r, 5000)
+        assert Seen.get() == .Some(NOW + 9)
+        pass(mut r, 5000)
+        assert Seen.get() == .Some(NOW + 10)
+        Server.put("c3", Chat { title: "T", updated_at: NOW + 30, message: "\"done\":false" })
+        finished_chat(mut r, "c3")
+        assert Seen.get() == .Some(NOW + 10)
+    }
+}
+
+test "R-346 a chat missing from the list does not alert" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let chat = answer_of("Done", NOW + 10)
+        chat.unlisted = true
+        Server.put("c1", move chat)
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        assert shown(r).is_empty()
+    }
+}
+
+test "R-350 read elsewhere or chosen at the badge, an answer goes; a request stays" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        answered("c3", "Done", NOW + 10)
+        waits("c2", permission())
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        finished_chat(mut r, "c3")
+        blocked(mut r, "c2")
+        signal(mut r, "c1", .Read)
+        signal(mut r, "c2", .Read)
+        send(mut r, .Select { id: "c3" })
+        send(mut r, .Select { id: "c2" })
+        assert gone(r) == "a1 a2"
+        assert waiting(r) == ("a3 Permission send_mail", 1)
+    }
+}
+
+test "R-350 an answer read while the server was away is dropped on its return" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let long = answer_of("Long", NOW + 10)
+        long.asked_at = NOW - 100
+        long.last_read_at = NOW + 10
+        Server.put("c2", move long)
+        let r = rig("a")
+        signal(mut r, "c1", .Finished)
+        signal(mut r, "c2", .Finished)
+        pass(mut r, 11000)
+        assert waiting(r).1 == 2
+        let read = answer_of("Done", NOW + 10)
+        read.last_read_at = NOW + 20
+        Server.put("c1", move read)
+        rejoin(mut r)
+        // The long one was already read when it was announced.
+        assert waiting(r).1 == 1 && gone(r) == "a1"
+    }
+}
+
+test "R-350 a newer answer replaces it" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let r = rig("a")
+        finished_chat(mut r, "c1")
+        let next = answer_of("Again", NOW + 20)
+        next.id_of_message = "next"
+        Server.put("c1", move next)
+        finished_chat(mut r, "c1")
+        assert gone(r) == "a1"
+        assert waiting(r) == ("a2 Message Again", 1)
+    }
+}
+
+test "R-350 an answer read while it is fetched does not alert, and the next one does" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let done = answer_of("Done", NOW + 10)
+        done.asked_at = NOW - 100
+        Server.put("c1", move done)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        signal(mut r, "c1", .Read)
+        release(mut r)
+        pass(mut r, 1000)
+        assert shown(r).is_empty()
+        let short = answer_of("Short", NOW + 15)
+        short.id_of_message = "short"
+        Server.put("c1", move short)
+        signal(mut r, "c1", .Finished)
+        r.holding = true
+        pass(mut r, 10000)
+        signal(mut r, "c1", .Read)
+        release(mut r)
+        assert shown(r).is_empty()
+        let next = answer_of("Again", NOW + 20)
+        next.id_of_message = "next"
+        Server.put("c1", move next)
+        finished_chat(mut r, "c1")
+        assert shown(r).len() == 1
+    }
+}
+
+test "R-350 an answer told by an earlier run goes once read" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        signal(mut r, "c1", .Read)
+        assert told(r) == "c1 null"
+        r.told.clear()
+        let read = answer_of("Read", NOW - 10)
+        read.last_read_at = NOW - 5
+        Server.put("c2", move read)
+        answered("c3", "Unread", NOW - 10)
+        rejoin(mut r)
+        assert told(r) == "c2 null"
+    }
+}
+
+test "R-351 a deleted chat goes once the list confirms it" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.delete("c1")
+        Server.fail_path("/api/v1/activity/waiting")
+        blocked(mut r, "c1")
+        assert gone(r) == ""
+        Server.mend()
+        blocked(mut r, "c1")
+        assert gone(r) == "a1"
+        assert waiting(r).1 == 0
+    }
+}
+
+test "R-351 R-361 an answer to a deleted chat fails and the request goes" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.delete("c1")
+        Server.answer_resolve(404)
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 Failed"
+        assert gone(r) == "a1"
+        assert waiting(r).1 == 0
+    }
+}
+
+test "R-352 R-353 a changed request is a new alert, a changed title is silent" {
+    provide { Server.Fake } {
+        waits("c1", call("one", "send_mail", "{\"to\":\"a\"}"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        waits_at("c1", call("one", "send_mail", "{\"to\":\"a\"}"), "Renamed", 0)
+        blocked(mut r, "c1")
+        assert ids(r) == "a1" && gone(r) == ""
+        assert waiting(r).1 == 1
+        waits("c1", call("one", "send_mail", "{\"to\":\"b\"}"))
+        blocked(mut r, "c1")
+        assert gone(r) == "a1" && ids(r) == "a1 a2"
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 AlreadyHandled"
+        waits("c1", call("two", "send_mail", "{\"to\":\"b\"}"))
+        blocked(mut r, "c1")
+        assert ids(r) == "a1 a2 a3"
+        assert Server.resolved().is_empty()
+    }
+}
+
+test "R-353 R-366 handled elsewhere goes away" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "Trip", 0)
+        let r = rig("a")
+        blocked(mut r, "c1")
+        link_badge(mut r, true)
+        send(mut r, .AlertReceived { id: "a1" })
+        waits("c1", "")
+        signal(mut r, "c1", .Output)
+        assert gone(r) == "a1"
+        assert waiting(r).1 == 0
+        assert told(r) == "c1 Permission Trip send_mail, c1 null"
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 AlreadyHandled"
+        assert Server.resolved().is_empty()
+    }
+}
+
+test "R-354 R-355 a cut permission can be refused, never allowed" {
+    provide { Server.Fake } {
+        let body = ""
+        for _ in 0..400 { body.push("word ") }
+        waits("c1", call("c", "send_mail", "{\"body\":\"$body\"}"))
+        let tool = ""
+        for _ in 0..30 { tool.push("tool ") }
+        waits("c2", call("c", tool, "{}"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        for s in shown(r) {
+            let .Permission { tool: name, text, cut } = s.ask else { continue }
+            assert cut && std.text.char_count(text) <= 1200 && std.text.char_count(name) <= 80
+        }
+        decide_it(mut r, "a1", true)
+        decide_it(mut r, "a2", true)
+        assert results(r) == "a1 Failed, a2 Failed"
+        assert Server.resolved().is_empty()
+        decide_it(mut r, "a1", false)
+        assert results(r) == "a1 Failed, a2 Failed, a1 Refused"
+    }
+}
+
+test "R-354 a permission keeps its exact text" {
+    provide { Server.Fake } {
+        waits("c1", call("c", "run", "{\"command\":\"# echo **a** 🎄\\n__b__\",\"delay\":5}"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        assert shown(r)[0].ask == .Permission { tool: "run", text: "command : # echo **a** 🎄\n__b__\ndelay : 5", cut: false }
+    }
+}
+
+test "R-356 R-365 long lists and texts are cut, a choice past twelve can still be said" {
+    provide { Server.Fake } {
+        let long = ""
+        for _ in 0..50 { long.push("word ") }
+        let labels: Vec<str> = [long.clone()]
+        for i in 0..12 { labels.push("n$i") }
+        waits("c1", ask_user([question("q1", "**Which?**", false, labels)], false))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        assert shown(r)[0].ask is .Question { text: "Which?", .. }
+        if shown(r)[0].ask is .Question { choices, .. } {
+            assert choices.len() == 12 && std.text.char_count(choices[0].label) <= 80
+        }
+        choose_it(mut r, "a1", 0, 12)
+        assert Server.resolved().is_empty()
+        assert dictate_it(mut r, "a1", 0, .Some("n11")) == .Some(.Sent)
+        assert Server.resolved()[0].contains("\"option_index\":12")
+    }
+}
+
+test "R-357 R-358 three questions are answered together" {
+    provide { Server.Fake } {
+        waits("c1", three())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        assert question_shown(r) == (0, 3)
+        choose_it(mut r, "a1", 0, 1)
+        assert question_shown(r) == (1, 3)
+        choose_it(mut r, "a1", 0, 0)
+        choose_it(mut r, "a1", 1, 2)
+        choose_it(mut r, "a1", 1, -1)
+        choose_it(mut r, "a1", 1, 0)
+        assert Server.resolved().is_empty()
+        let sounds: Vec<bool> = []
+        for s in shown(r) { sounds.push(s.sound) }
+        assert sounds.len() == 4 && sounds[0] && !sounds[1] && !sounds[2] && !sounds[3]
+        assert results(r) == ""
+        choose_it(mut r, "a1", 2, 0)
+        assert results(r) == "a1 Sent"
+        let sent = Server.resolved()
+        assert sent.len() == 1
+        assert sent[0].contains("\"label\":\"Car\"") && sent[0].contains("\"label\":\"Today\"") && sent[0].contains("\"label\":\"Me\"")
+        assert told(r).ends_with("c1 null")
+    }
+}
+
+test "R-359 an unknown alert is gone, a known one is sent again without sound and received" {
+    provide { Server.Fake } {
+        waits("c1", three())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        choose_it(mut r, "a1", 0, 0)
+        send(mut r, .OpenAlert { id: "a1" })
+        assert question_shown(r) == (1, 3)
+        assert !shown(r)[shown(r).len() - 1].sound
+        r.heard.clear()
+        back(mut r)
+        assert ids(r) == ""
+        send(mut r, .OpenAlert { id: "a9" })
+        assert gone(r) == "a9"
+        assert waiting(r).1 == 1
+    }
+}
+
+test "R-360 an answer written twice by the badge is sent once" {
+    provide { Server.Fake } {
+        waits("c1", ask_user([question("t", "Which one?", false, ["Train", "Car"])], false))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        choose_it(mut r, "a1", 0, 0)
+        choose_it(mut r, "a1", 0, 0)
+        assert dictate_it(mut r, "a1", 0, .Some("Car")) == .Some(.AlreadyHandled)
+        release(mut r)
+        assert Server.resolved().len() == 1
+        assert results(r) == "a1 Sent"
+        waits("c2", permission())
+        blocked(mut r, "c2")
+        r.holding = true
+        decide_it(mut r, "a2", false)
+        decide_it(mut r, "a2", true)
+        release(mut r)
+        assert results(r) == "a1 Sent, a2 Refused"
+        assert Server.resolved().len() == 2 && Server.resolved()[1].contains("\"reject\"")
+    }
+}
+
+test "R-361 R-362 the network lost during an answer: nothing is sent later by itself" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.cut(true)
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 NoNetwork"
+        Server.cut(false)
+        rejoin(mut r)
+        pass(mut r, 60000)
+        assert Server.resolved().is_empty()
+        assert waiting(r).1 == 1
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 NoNetwork, a1 Allowed"
+    }
+}
+
+test "R-361 R-362 a refusal of the server keeps the request and asks the last question again" {
+    provide { Server.Fake } {
+        waits("c1", three())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        choose_it(mut r, "a1", 0, 0)
+        choose_it(mut r, "a1", 1, 0)
+        Server.answer_resolve(500)
+        choose_it(mut r, "a1", 2, 0)
+        assert results(r) == "a1 Failed"
+        blocked(mut r, "c1")
+        assert ids(r) == "a1 a1 a1"
+        Server.answer_resolve(200)
+        choose_it(mut r, "a1", 2, 0)
+        assert results(r) == "a1 Failed, a1 Sent"
+    }
+}
+
+test "R-353 R-361 already handled" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.answer_resolve(409)
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 AlreadyHandled"
+        assert gone(r) == "a1"
+        assert waiting(r).1 == 0
+        blocked(mut r, "c1")
+        assert ids(r) == "a1"
+    }
+}
+
+test "R-361 an expired session is said" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.expire()
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 SessionExpired"
+    }
+}
+
+test "R-353 a reading that ends before the resolve says gone once" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        decide_it(mut r, "a1", true)
+        let resolving = first_job(mut r)
+        r.holding = false
+        waits("c1", "")
+        blocked(mut r, "c1")
+        assert gone(r) == "a1" && results(r) == ""
+        Server.answer_resolve(409)
+        r.jobs.push(move resolving)
+        release(mut r)
+        assert results(r) == "a1 AlreadyHandled"
+        assert gone(r) == "a1"
+        assert Server.resolved().len() == 1
+    }
+}
+
+test "R-363 R-364 a spoken choice" {
+    provide { Server.Fake } {
+        let r = rig("a")
+        let cases: Vec<(bool, str, link.Outcome, str)> = [
+            (true, "velo !", .Sent, "\"option_index\":1"),
+            (true, "plutôt le vélo", .Sent, "\"text\":\"plutôt le vélo\""),
+            (false, "plutôt le vélo", .Sent, "\"option_index\":1"),
+            (false, "le vélo ou le car", .Choose, ""),
+            (false, "la carriole", .Choose, ""),
+            (true, "  ", .NotUnderstood, ""),
+        ]
+        for i in 0..cases.len() {
+            let chat = "s$i"
+            let labels: Vec<str> = ["Train de nuit", "Vélo", "Car"]
+            waits(chat, ask_user([question("q1", "How?", cases[i].0, labels)], cases[i].0))
+            blocked(mut r, chat)
+            let id = shown(r)[shown(r).len() - 1].id.clone()
+            let before = Server.resolved().len()
+            assert dictate_it(mut r, id, 0, .Some(cases[i].1.clone())) == .Some(cases[i].2)
+            let sent = Server.resolved()
+            if cases[i].3.is_empty() { assert sent.len() == before } else { assert sent[before].contains(cases[i].3) }
+        }
+    }
+}
+
+test "R-358 R-363 a dictated answer needs its question" {
+    provide { Server.Fake } {
+        waits("c1", three())
+        waits("c2", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        assert dictate_it(mut r, "a1", 1, .Some("Today")) == .None
+        assert question_shown(r) == (0, 3) && !shown(r)[shown(r).len() - 1].sound
+        assert dictate_it(mut r, "a2", 0, .Some("oui")) == .Some(.Failed)
+        assert dictate_it(mut r, "a9", 0, .Some("oui")) == .Some(.AlreadyHandled)
+        assert dictate_it(mut r, "a1", 0, .None) == .Some(.NotUnderstood)
+        // Not the last question: the next one is the reply.
+        assert dictate_it(mut r, "a1", 0, .Some("car")) == .None
+        r.heard.clear()
+        assert dictate_it(mut r, "a1", 0, .Some("car")) == .None
+        assert question_shown(r) == (1, 3)
+        assert results(r) == ""
+        assert Server.resolved().is_empty()
+    }
+}
+
+test "R-357 R-366 the phone follows the questions, without the badge" {
+    provide { Server.Fake } {
+        waits_at("c1", three(), "T", 0)
+        let r = rig("a")
+        blocked(mut r, "c1")
+        choose_it(mut r, "a1", 0, 0)
+        choose_it(mut r, "a1", 1, 0)
+        assert dictate_it(mut r, "a1", 2, .Some("me")) == .Some(.Sent)
+        assert told(r) == "c1 Question T How?, c1 Question T When?, c1 Question T Who?, c1 null"
+    }
+}
+
+test "R-367 the running delays are counted" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        waits("c2", permission())
+        let r = rig("a")
+        assert r.alerts.delays() == 0
+        signal(mut r, "c1", .Finished)
+        signal(mut r, "c1", .Finished)
+        assert r.alerts.delays() == 1
+        signal(mut r, "c2", .Blocked)
+        assert r.alerts.delays() == 2
+        pass(mut r, 60000)
+        assert r.alerts.delays() == 0
+    }
+}
+
+test "R-368 what is told shows only its kind" {
+    let told = Told { kind: .Question, title: "secret", text: "secret" }
+    assert "$told" == "Told(kind=Question)"
+}
+
+test "R-350 a chat read during an earlier catch-up does not stay read" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        signal(mut r, "c1", .Read)
+        release(mut r)
+        answered("c1", "Done", NOW + 10)
+        back(mut r)
+        assert shown(r).len() == 1
+    }
+}
+
+test "R-348 a catch-up during which a reading failed leaves the date" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        signal(mut r, "c2", .Finished)
+        pass(mut r, 11000)
+        let catching = first_job(mut r)
+        Server.fail_path("/api/v1/chats/c2")
+        release(mut r)
+        Server.mend()
+        r.jobs.push(move catching)
+        release(mut r)
+        assert Seen.get() == .Some(NOW)
+    }
+}
+
+test "R-348 an answer read while behind does not move the date" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c9", "Done", NOW + 5)
+        Server.fail_path("/api/v1/chats/c9")
+        let r = rig("a")
+        back(mut r)
+        pass(mut r, 6000)
+        answered("c1", "Done", NOW + 10)
+        finished_chat(mut r, "c1")
+        assert Seen.get() == .Some(NOW)
+    }
+}
+
+test "R-348 an answer read during a catch-up does not move the date" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        let catching = first_job(mut r)
+        answered("c1", "Done", NOW + 10)
+        signal(mut r, "c1", .Finished)
+        pass(mut r, 11000)
+        release(mut r)
+        assert Seen.get() == .Some(NOW)
+        r.jobs.push(move catching)
+    }
+}
+
+test "R-340 of the missed alerts, the one alerted last is sent again" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "1", 5)
+        waits_at("c2", permission(), "2", 1)
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        r.heard.clear()
+        back(mut r)
+        assert shown(r)[0].title == "2"
+    }
+}
+
+test "R-352 the new title of an unchanged request is the one sent again" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        waits_at("c1", permission(), "Renamed", 0)
+        blocked(mut r, "c1")
+        send(mut r, .OpenAlert { id: "a1" })
+        assert shown(r)[shown(r).len() - 1].title == "Renamed"
+    }
+}
+
+test "R-320 the badge lists the ten newest chats" {
+    provide { Server.Fake, Choice.Fake } {
+        for i in 0..12 { answered("c$i", "Done", NOW + i.to_i64()) }
+        let done = phone.run(.Refresh { chat_id: .None })
+        assert done is .Refresh { chats: .Some(found), .. } && found.len() == 10 && found[0].id == "c11" && found[9].id == "c2"
+    }
+}
+
+layer Choice.Fake: call.talk.ModelChoice {
+    fn model() -> str fails { net.Problem } { "m" }
+}
+
+/// Chat `c` ends on the message of this name, and the alerts look at it.
+fn ends_on(mut r: Rig, message: str) needs { All } {
+    let chat = answer_of("Done", NOW)
+    chat.id_of_message = message.clone()
+    Server.put("c", move chat)
+    finished_chat(mut r, "c")
+}
+
+test "R-344 the fiftieth oldest message announced is still known" {
+    provide { Server.Fake } {
+        let r = rig("a")
+        for i in 0..50 { ends_on(mut r, "m$i") }
+        let before = shown(r).len()
+        ends_on(mut r, "m0")
+        assert before == 50 && shown(r).len() == 50
+    }
+}
+
+test "R-344 the fifty-first oldest message announced is forgotten" {
+    provide { Server.Fake } {
+        let r = rig("a")
+        for i in 0..51 { ends_on(mut r, "m$i") }
+        ends_on(mut r, "m0")
+        assert shown(r).len() == 52
+    }
+}
+
+fn trees(count: u64) -> str {
+    let text = ""
+    for _ in 0..count { text.push("🎄") }
+    text
+}
+
+test "R-356 a tool name and a label of 80 code points pass whole, of 81 are cut" {
+    provide { Server.Fake } {
+        let spaced = "${trees(40)} ${trees(40)}"
+        waits("c1", call("c", trees(80), "{}"))
+        waits("c2", call("c", trees(81), "{}"))
+        waits("c3", ask_user([question("q", "Which?", false, [trees(80), trees(81), spaced])], false))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        blocked(mut r, "c3")
+        let all = shown(r)
+        assert all[0].ask == .Permission { tool: trees(80), text: "", cut: false }
+        assert all[1].ask is .Permission { tool, cut: true, .. } && tool == trees(80)
+        assert all[2].ask is .Question { choices, .. } && choices[0].label == trees(80) && choices[1].label == trees(80) && choices[2].label == trees(40)
+    }
+}
+
+test "R-348 the longest possible time does not overflow" {
+    provide { Server.Fake } {
+        let chat = std.json.decode<std.json.Value>("{\"chat\":{\"history\":{\"currentId\":\"m\",\"messages\":{\"m\":{\"id\":\"m\",\"role\":\"user\",\"timestamp\":-9223372036854775807}}}}}")?
+        assert !took_long(chat, 9223372036854775807)
+    }
+}

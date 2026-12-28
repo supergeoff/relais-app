@@ -1,0 +1,177 @@
+namespace account
+
+const NOW_S: i64 = 1_000_000
+const SERVER: str = "https://host.example/webui"
+const SESSION_ID: str = "0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90"
+
+/// What the fake server does with one request.
+enum Step {
+    Answer { status: u64, text: str }
+    Lost
+}
+
+/// One request and what the store held when it left.
+struct Seen {
+    method: net.Method
+    url: str
+    bearer: Option<str>
+    body: str
+    stored: Option<Stored>
+}
+
+shareable service Server {
+    fn answers(status: u64, text: str);
+    fn loses();
+    fn count() -> u64;
+    fn seen(at: u64) -> Seen;
+}
+
+struct Script {
+    steps: Vec<Step> = []
+    seen: Vec<Seen> = []
+}
+
+layer Server.Fake: net.Http, Server needs { Store } {
+    let script: std.sync.Shared<std.sync.Mutex<Script>> = std.sync.Shared.new_mutex<Script>(Script {})
+
+    fn once(request: net.Request) -> net.Reply fails { net.Problem } {
+        let stored: Option<Stored> = try {
+            Store.load()?
+        } catch {
+            NotKept {} => Option.None,
+        }
+        let step = std.sync.Shared.with_mutex(script, { mut s =>
+            let body = match request.body {
+                .Some(text) => text.clone(),
+                .None => "",
+            }
+            s.seen.push(Seen { method: request.method, url: request.url.clone(), bearer: request.bearer.clone(), body, stored: stored.clone() })
+            if s.steps.len() == 0 {
+                Step.Lost {}
+            } else {
+                s.steps.reverse()
+                let next = s.steps.pop() catch { std.NotFound {} => Step.Lost {} }
+                s.steps.reverse()
+                next
+            }
+        })
+        match step {
+            .Answer { status, text } => net.Reply { status, text: text.clone() },
+            .Lost => fail net.Problem.Unreachable { unsent: false },
+        }
+    }
+
+    fn answers(status: u64, text: str) {
+        std.sync.Shared.with_mutex(script, { mut s => s.steps.push(Step.Answer { status, text: text.clone() }) })
+    }
+
+    fn loses() {
+        std.sync.Shared.with_mutex(script, { mut s => s.steps.push(Step.Lost {}) })
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(script, { mut s => s.seen.len() })
+    }
+
+    fn seen(at: u64) -> Seen {
+        std.sync.Shared.with_mutex(script, { mut s =>
+            Seen {
+                method: s.seen[at].method,
+                url: s.seen[at].url.clone(),
+                bearer: s.seen[at].bearer.clone(),
+                body: s.seen[at].body.clone(),
+                stored: s.seen[at].stored.clone(),
+            }
+        })
+    }
+}
+
+shareable service Disk {
+    fn refuses();
+    fn breaks();
+}
+
+struct Kept {
+    value: Option<Stored> = .None
+    refuses: bool = false
+    broken: bool = false
+}
+
+layer Disk.Fake: Store, Disk {
+    let kept: std.sync.Shared<std.sync.Mutex<Kept>> = std.sync.Shared.new_mutex<Kept>(Kept {})
+
+    fn load() -> Option<Stored> fails { NotKept } {
+        if std.sync.Shared.with_mutex(kept, { mut k => k.broken }) { fail NotKept {} }
+        std.sync.Shared.with_mutex(kept, { mut k => k.value.clone() })
+    }
+
+    fn save(value: Stored) fails { NotKept } {
+        let refused = std.sync.Shared.with_mutex(kept, { mut k =>
+            if !k.refuses { k.value = .Some(value.clone()) }
+            k.refuses
+        })
+        if refused { fail NotKept {} }
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(kept, { mut k => k.value = .None })
+    }
+
+    fn refuses() {
+        std.sync.Shared.with_mutex(kept, { mut k => k.refuses = true })
+    }
+
+    fn breaks() {
+        std.sync.Shared.with_mutex(kept, { mut k => k.broken = true })
+    }
+}
+
+shareable service Hands {
+    fn set(wall_ms: i64);
+}
+
+layer Hands.Fake: net.Time, Hands {
+    let at: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(1_000_000_000)
+
+    fn now() -> net.Now {
+        net.Now { wall_ms: std.sync.Shared.with_mutex(at, { mut v => v }), ticks_ms: 0 }
+    }
+
+    fn offset_s(wall_ms: i64) -> i64 { 0 }
+
+    fn zone() -> str { "UTC" }
+
+    fn set(wall_ms: i64) {
+        std.sync.Shared.with_mutex(at, { mut v => v = wall_ms })
+    }
+}
+
+layer FakeIds: net.Ids {
+    let next: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn uuid() -> str {
+        let n = std.sync.Shared.with_mutex(next, { mut v =>
+            v += 1
+            v
+        })
+        "request-$n"
+    }
+}
+
+fn stored(expires_in: i64) -> Stored {
+    Stored {
+        server: SERVER,
+        session_id: SESSION_ID,
+        access_token: "access-1",
+        expires_at: NOW_S + expires_in,
+        refresh_token: "refresh-1",
+    }
+}
+
+fn renewed(token: str, refresh: str) -> str {
+    "{\"session_id\":\"$SESSION_ID\",\"token\":\"$token\",\"token_type\":\"Bearer\",\"expires_at\":${NOW_S + 900},\"refresh_token\":\"$refresh\",\"refresh_expires_at\":9999999}"
+}
+
+fn body_field(body: str, name: str) -> Option<str> {
+    string(object(body)?, name)
+}

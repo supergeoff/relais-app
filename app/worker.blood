@@ -1,0 +1,629 @@
+/// The tasks of the relay: one worker for each generation of the account, a sign-in and a revocation.
+namespace app
+
+/// What the relay asks of the worker of a generation.
+pub enum Work {
+    Job { id: u64, job: phone.Job }
+    Forget { id: u64 }
+    /// Its task is over.
+    Finished { id: u64 }
+    Open { at: u64, chat_id: Option<str> }
+    Send { at: u64, command: call.Command }
+    Hangup { at: u64 }
+    Follow { run: u64 }
+    Unfollow { run: u64 }
+    CheckLive { run: u64 }
+    Version
+    /// The name and the version of the server. `release` is the sign-in that waits for them.
+    Fetch { release: Option<u64> }
+    Models { ask: u64 }
+    /// Cancels everything.
+    End
+}
+
+/// What the worker needs beside the services of the running machine.
+pub struct Wiring {
+    pub guard: std.sync.Shared<std.sync.Mutex<Guard>>
+    pub tell: std.sync.Sink<RelayEvent>
+    /// Whether a socket of signals is open: one at a time, over all the generations.
+    pub turn: std.sync.Shared<std.sync.Mutex<bool>>
+    /// The language of the device, as a tag such as `en-US`.
+    pub language: str
+}
+
+priv fn say(tell: std.sync.Sink<RelayEvent>, move event: RelayEvent) {
+    match tell.send(move event) {
+        // The relay is gone: nobody waits any more.
+        .Ok(_) | .Err(_) => ()
+    }
+}
+
+/// Runs until `Work.End`. Releasing the sinks of the loop does not stop it: it holds one of `jobs` itself.
+pub fn run_worker(generation: u64, move jobs: std.sync.Channel<Work>, move wiring: Wiring)
+    needs { net.Http, net.Time, net.Ids, account.Store, core.Prefs, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let back = jobs.sink()
+    provide {
+        app.Guarded(wiring.guard.share(), generation, wiring.tell.share()), account.Session.Live,
+        webui.Memory.Live(wiring.language), net.Pause.Live, app.Choice,
+    } {
+        serve_jobs(generation, jobs, back, wiring)
+    }
+    std.sync.Sink.release(move back)
+    std.sync.Channel.release(move jobs)
+    let Wiring { guard, tell, turn, .. } = move wiring
+    std.sync.Shared.release_mutex(move guard)
+    std.sync.Sink.release(move tell)
+    std.sync.Shared.release_mutex(move turn)
+}
+
+/// What a task owns. A fork takes nothing by move: it receives it.
+priv enum Handed {
+    Job { id: u64, job: phone.Job, stop: std.sync.Channel<()> }
+    Call { at: u64, chat_id: Option<str>, commands: std.sync.Channel<call.Command> }
+    Follow { run: u64, control: std.sync.Channel<()> }
+    Version
+    Fetch { release: Option<u64> }
+    Models { ask: u64 }
+}
+
+priv fn hand(handoff: std.sync.Channel<Handed>, move item: Handed) {
+    // An unbounded channel that is still open takes every item.
+    match move handoff.send(move item) {
+        .Ok(_) => ()
+        .Err(refused) => match move refused {
+            .Full { item: left } => drop_handed(move left)
+            .Closed { item: left } => drop_handed(move left)
+        }
+    }
+}
+
+priv fn drop_handed(move item: Handed) {
+    match move item {
+        .Job { stop, .. } => std.sync.Channel.release(move stop)
+        .Call { commands, .. } => std.sync.Channel.release(move commands)
+        .Follow { control, .. } => std.sync.Channel.release(move control)
+        .Version | .Fetch { .. } | .Models { .. } => ()
+    }
+}
+
+/// Runs the items one after the other: any task may take any of them. `idle` counts the tasks that wait, so
+/// that there are never more of them than items once under way together.
+priv fn run_handed(generation: u64, handoff: std.sync.Channel<Handed>, back: std.sync.Sink<Work>, wiring: Wiring,
+    idle: std.sync.Atomic<u64>, ready_links: std.sync.Atomic<u64>)
+    needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns } {
+    loop {
+        let item = try { handoff.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move item {
+            .Job { id, job, stop } => run_job(generation, id, move job, move stop, back, wiring.tell)
+            .Call { at, chat_id, commands } => run_call(generation, at, move chat_id, move commands, wiring.tell, ready_links)
+            .Follow { run, control } => run_follow(generation, run, move control, wiring)
+            .Version => read_version(generation, wiring.tell)
+            .Fetch { release } => fetch(generation, release, wiring.tell)
+            .Models { ask } => read_models(generation, ask, wiring.tell)
+        }
+        let _ = idle.fetch_add(1, .SeqCst)
+    }
+}
+
+/// How long the ready calls have to close once the worker ends.
+priv const CLOSE_GRACE_MS: i64 = 1000
+
+/// Releasing `sink` cancels the job.
+priv struct Stop { id: u64, sink: std.sync.Sink<()> }
+
+/// The commands of one call, and its link.
+priv struct Line { at: u64, commands: std.sync.Sink<call.Command> }
+
+priv fn serve_jobs(generation: u64, jobs: std.sync.Channel<Work>, back: std.sync.Sink<Work>, wiring: Wiring)
+    needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let handoff: std.sync.Channel<Handed> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move handoff, { move left => drop_handed(move left) })
+    let idle = std.sync.Atomic.new(0u64)
+    let ready_links = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let stops: Vec<Stop> = Vec.new_linear<Stop>()
+        let lines: Vec<Line> = Vec.new_linear<Line>()
+        // At most one, by its run.
+        let follows: Vec<Stop> = Vec.new_linear<Stop>()
+        loop {
+            let work = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+            let handed: u64 = 0
+            match move work {
+                .Job { id, job } => {
+                    let stop: std.sync.Channel<()> = std.sync.Channel.new(1)
+                    stops.push_linear(Stop { id, sink: stop.sink() })
+                    hand(handoff, .Job { id, job, stop })
+                    handed += 1
+                }
+                .Forget { id } | .Finished { id } => stop_job(mut stops, id)
+                .Open { at, chat_id } => {
+                    let commands: std.sync.Channel<call.Command> = std.sync.Channel.unbounded()
+                    lines.push_linear(Line { at, commands: commands.sink() })
+                    hand(handoff, .Call { at, chat_id, commands })
+                    handed += 1
+                }
+                .Send { at, command } => for line in lines {
+                    if line.at == at {
+                        match line.commands.send(command.clone()) {
+                            // The link is over: its loss was told.
+                            .Ok(_) | .Err(_) => ()
+                        }
+                    }
+                }
+                .Hangup { at } => hang_up(mut lines, at)
+                .Follow { run } => {
+                    let control: std.sync.Channel<()> = std.sync.Channel.new(1)
+                    follows.push_linear(Stop { id: run, sink: control.sink() })
+                    hand(handoff, .Follow { run, control })
+                    handed += 1
+                }
+                .Unfollow { run } => stop_job(mut follows, run)
+                .CheckLive { run } => for follow in follows {
+                    if follow.id == run {
+                        match follow.sink.try_send(()) {
+                            // One check that waits is enough.
+                            .Ok(_) | .Err(_) => ()
+                        }
+                    }
+                }
+                .Version => {
+                    hand(handoff, .Version)
+                    handed += 1
+                }
+                .Fetch { release } => {
+                    hand(handoff, .Fetch { release })
+                    handed += 1
+                }
+                .Models { ask } => {
+                    hand(handoff, .Models { ask })
+                    handed += 1
+                }
+                .End => break
+            }
+            // One task for what was just handed over: a waiting one, else a new one.
+            if handed > 0 {
+                if idle.load(.SeqCst) > 0 {
+                    let _ = idle.fetch_sub(1, .SeqCst)
+                } else {
+                    tasks.push_linear(fork { run_handed(generation, handoff, back, wiring, idle, ready_links) })
+                }
+            }
+        }
+        // The calls that are ready close with their code before all is cancelled.
+        release_lines(move lines)
+        let waited: i64 = 0
+        while ready_links.load(.SeqCst) > 0 && waited < CLOSE_GRACE_MS {
+            net.Pause.sleep(10)
+            waited += 10
+        }
+        std.tasks.scope_token().cancel()
+        std.sync.Channel.close(handoff)
+        release_stops(move stops)
+        release_stops(move follows)
+        tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+    }
+}
+
+priv fn run_job(generation: u64, id: u64, move job: phone.Job, move stop: std.sync.Channel<()>, back: std.sync.Sink<Work>,
+    tell: std.sync.Sink<RelayEvent>) needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks } {
+    race {
+        {
+            let done = phone.run(job)
+            // A cancelled job only failed its requests: it tells nothing.
+            if !std.tasks.scope_cancelled() { say(tell, .Done { generation, id, done }) }
+            match back.send(.Finished { id }) {
+                .Ok(_) | .Err(_) => ()
+            }
+        },
+        closed(stop),
+    }
+    std.sync.Channel.release(move stop)
+}
+
+/// Returns once every sink of this channel is gone.
+priv fn closed(channel: std.sync.Channel<()>) {
+    loop {
+        try { channel.recv()? } catch { std.sync.ChannelClosed {} => return }
+    }
+}
+
+priv fn run_call(generation: u64, at: u64, move chat_id: Option<str>, move commands: std.sync.Channel<call.Command>,
+    tell: std.sync.Sink<RelayEvent>, ready_links: std.sync.Atomic<u64>)
+    needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns } {
+    let ready = std.sync.Atomic.new(false)
+    race {
+        open_link(generation, at, chat_id, commands, ready, tell, ready_links),
+        // Once ready, the link closes itself when the commands end; before, only the cancellation cuts it.
+        {
+            while !commands.is_closed() { net.Pause.sleep(10) }
+            if ready.load(.SeqCst) {
+                scope { std.tasks.scope_token().wait() }
+            }
+        },
+    }
+    if ready.load(.SeqCst) { let _ = ready_links.fetch_sub(1, .SeqCst) }
+    std.sync.Channel.release(move commands)
+}
+
+priv fn open_link(generation: u64, at: u64, chat_id: Option<str>, commands: std.sync.Channel<call.Command>,
+    ready: std.sync.Atomic<bool>, tell: std.sync.Sink<RelayEvent>, ready_links: std.sync.Atomic<u64>)
+    needs { webui.Web, call.talk.ModelChoice, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Dns } {
+    let opened = try call.talk.open_auth(chat_id)
+    match move opened {
+        .Ok(opening) => {
+            say(tell, .Opening { generation, access_ends_s: opening.access_ends_s })
+            call.run_link(opening.auth, commands, { said =>
+                let event: call.Event = match said {
+                    .Ready { ready: found } => {
+                        ready.store(true, .SeqCst)
+                        let _ = ready_links.fetch_add(1, .SeqCst)
+                        .Ready { link: at, ready: call.Ready { model: found.model.clone(), voice: found.voice.clone() } }
+                    }
+                    .Message { event: message } => .Message { link: at, event: message.clone() }
+                    .Lost { cause } => .Lost { link: at, cause }
+                }
+                say(tell, .Call { generation, event })
+            })
+        }
+        .Err(cause) => say(tell, .Call { generation, event: .Refused { link: at, cause } })
+    }
+}
+
+priv fn stop_job(mut stops: Vec<Stop>, id: u64) {
+    for i in 0..stops.len() {
+        if stops[i].id == id {
+            if (try stops.remove(i)) is .Ok(stop) {
+                let Stop { sink, .. } = move stop
+                std.sync.Sink.release(move sink)
+            }
+            return
+        }
+    }
+}
+
+priv fn hang_up(mut lines: Vec<Line>, at: u64) {
+    for i in 0..lines.len() {
+        if lines[i].at == at {
+            if (try lines.remove(i)) is .Ok(line) {
+                let Line { commands, .. } = move line
+                std.sync.Sink.release(move commands)
+            }
+            return
+        }
+    }
+}
+
+priv fn release_stops(move stops: Vec<Stop>) {
+    stops.drain_with({ move stop =>
+        let Stop { sink, .. } = move stop
+        std.sync.Sink.release(move sink)
+    })
+}
+
+priv fn release_lines(move lines: Vec<Line>) {
+    lines.drain_with({ move line =>
+        let Line { commands, .. } = move line
+        std.sync.Sink.release(move commands)
+    })
+}
+
+priv fn read_version(generation: u64, tell: std.sync.Sink<RelayEvent>) needs { webui.Web } {
+    // Asked again after the next answer.
+    if (try account.Session.server_version()) is .Ok(version) {
+        say(tell, .Version { generation, version: version.clone() })
+    }
+}
+
+priv fn fetch(generation: u64, release: Option<u64>, tell: std.sync.Sink<RelayEvent>) needs { webui.Web } {
+    let version: Option<str> = .None
+    let expired = false
+    try {
+        let name = account.Session.account_name()?
+        say(tell, .Named { generation, name, server: account.Session.server()? })
+        version = .Some(account.Session.server_version()?)
+    } catch {
+        // Anything else is asked again by the next refresh.
+        problem => expired = problem == .SessionExpired,
+    }
+    say(tell, .Fetched { generation, release, version, expired })
+}
+
+priv fn read_models(generation: u64, ask: u64, tell: std.sync.Sink<RelayEvent>) needs { webui.Web } {
+    let models: Result<Vec<str>, net.Problem> = match move try webui.models(false) {
+        .Ok(found) => .Ok(found.usable.clone())
+        .Err(problem) => .Err(problem)
+    }
+    say(tell, .Models { generation, ask, models })
+}
+
+/// Follows the signals of the server until `control` closes. Each item of `control` checks the connection.
+priv fn run_follow(generation: u64, run: u64, move control: std.sync.Channel<()>, wiring: Wiring)
+    needs { webui.Web, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    race {
+        follow_in_turn(generation, run, control, wiring),
+        {
+            while !control.is_closed() { net.Pause.sleep(10) }
+        },
+    }
+    std.sync.Channel.release(move control)
+}
+
+priv fn follow_in_turn(generation: u64, run: u64, control: std.sync.Channel<()>, wiring: Wiring)
+    needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    // The one before may still hold its socket.
+    while !std.sync.Shared.with_mutex(wiring.turn, { mut busy => take_turn(mut busy) }) {
+        if std.tasks.scope_cancelled() { return }
+        net.Pause.sleep(10)
+    }
+    defer std.sync.Shared.with_mutex(wiring.turn, { mut busy => busy = false })
+    follow_signals(generation, run, control, wiring.tell)
+}
+
+priv fn take_turn(mut busy: bool) -> bool {
+    if busy { return false }
+    busy = true
+    true
+}
+
+/// The socket of the signals.
+priv struct Socket { id: u64, conn: http.WsConn }
+
+@derive(Copy)
+priv struct Alarm { due_ms: i64, id: u64 }
+
+priv const READ_MS: u64 = 10
+priv const WRITE_MS: u64 = 10000
+
+priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>, tell: std.sync.Sink<RelayEvent>)
+    needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let state = webui.live.State.new()
+    // At most one: the connection under way.
+    let sockets: Vec<Socket> = Vec.new_linear<Socket>()
+    defer close_sockets(move sockets)
+    let alarms: Vec<Alarm> = []
+    let events: std.VecDeque<webui.live.Event> = std.VecDeque.new()
+    events.push_back(.Start)
+    loop {
+        // A cancelled socket only fails, so the loop has to end by itself.
+        if std.tasks.scope_cancelled() { return }
+        while events.pop_front() is .Some(event) {
+            let effects: Vec<webui.live.Effect> = []
+            webui.live.step(mut state, move event, net.Time.now(), mut effects)
+            for effect in effects {
+                match effect {
+                    .Connect { link: id } => {
+                        drop_socket(mut sockets)
+                        match move try connect(id) {
+                            .Ok(opened) => sockets.push_linear(move opened)
+                            .Err(.SessionExpired) => events.push_back(.NoSession { link: id })
+                            .Err(_) => events.push_back(.Closed { link: id })
+                        }
+                    }
+                    .Send { link: id, text } => send_frame(mut sockets, id, text)
+                    .Cut { link: id } => if is_open(sockets, id) { drop_socket(mut sockets) }
+                    .Token { link: id, ask } => {
+                        let token: Result<str, net.Problem> = try account.Session.token(120)
+                        events.push_back(.Token { link: id, ask, token: move token })
+                    }
+                    .After { ms, id } => alarms.push(Alarm { due_ms: net.Time.now().ticks_ms.saturating_add(ms), id })
+                    .Heard { signal } => say(tell, .Heard { run, signal: signal.clone() })
+                    .Tell { signal } => say(tell, .Signal { run, signal: signal.clone() })
+                    .Expired => {
+                        say(tell, .FollowEnded { generation, run, expired: true })
+                        return
+                    }
+                }
+            }
+        }
+        let now = net.Time.now().ticks_ms
+        let i: u64 = 0
+        while i < alarms.len() {
+            if alarms[i].due_ms <= now {
+                if (try alarms.remove(i)) is .Ok(alarm) { events.push_back(.Timer { id: alarm.id }) }
+            } else {
+                i += 1
+            }
+        }
+        if control.try_recv() is .Ok(_) { events.push_back(.Check) }
+        if events.len() == 0 { read_socket(mut sockets, mut events) }
+    }
+}
+
+priv fn is_open(sockets: Vec<Socket>, id: u64) -> bool {
+    for open in sockets {
+        if open.id == id { return true }
+    }
+    false
+}
+
+priv fn send_frame(mut sockets: Vec<Socket>, id: u64, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for open in mut sockets {
+        if open.id == id {
+            // A connection that cannot be written is found lost by the next read.
+            match try open.conn.send_text(text, deadline(WRITE_MS)) {
+                .Ok(_) | .Err(_) => ()
+            }
+        }
+    }
+}
+
+priv fn read_socket(mut sockets: Vec<Socket>, mut events: std.VecDeque<webui.live.Event>)
+    needs { net.Pause, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if sockets.is_empty() {
+        net.Pause.sleep(10)
+        return
+    }
+    let lost: Option<u64> = .None
+    for open in mut sockets {
+        match move try open.conn.next_event(deadline(READ_MS)) {
+            .Ok(read) => match read {
+                .Some(.Message(.Text(text))) => events.push_back(.Frame { link: open.id, text: text.clone() })
+                .Some(.Closed(_)) | .None => lost = .Some(open.id)
+                _ => ()
+            }
+            .Err(.Transport(.Timeout)) => ()
+            .Err(_) => lost = .Some(open.id)
+        }
+    }
+    if lost is .Some(id) {
+        drop_socket(mut sockets)
+        events.push_back(.Closed { link: id })
+    }
+}
+
+priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
+
+priv fn connect(id: u64) -> Socket
+    needs { account.Session, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { net.Problem } {
+    let server = account.Session.server()?
+    let path = "/ws/socket.io/?EIO=4&transport=websocket"
+    let url = if server.starts_with("https:") {
+        "wss:${server[6..]}$path"
+    } else if server.starts_with("http://127.0.0.1:") || server.starts_with("http://127.0.0.1/") {
+        "ws:${server[5..]}$path"
+    } else {
+        // Cleartext never leaves this machine.
+        fail net.Problem.Unreachable { unsent: true }
+    }
+    try {
+        provide { http.DnsLookup } { Socket { id, conn: call.open(url)? } }
+    } catch {
+        _ => fail net.Problem.Unreachable { unsent: false },
+    }
+}
+
+priv fn drop_socket(mut sockets: Vec<Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while (try sockets.pop_linear()) is .Ok(open) {
+        let Socket { conn, .. } = move open
+        conn.abort()
+    }
+}
+
+priv fn close_sockets(move sockets: Vec<Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    sockets.drain_with({ move open =>
+        let Socket { conn, .. } = move open
+        conn.abort()
+    })
+}
+
+/// Signs in, until the approval, a refusal or the end of `attempt`.
+pub fn run_sign_in(attempt: u64, address: str, guard: std.sync.Shared<std.sync.Mutex<Guard>>, tell: std.sync.Sink<RelayEvent>)
+    needs { net.Http, net.Time, net.Ids, account.Secrets, account.Store, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide {
+        account.Callback.Live, app.Wanted(guard.share(), attempt), app.Saving(guard.share(), attempt, tell.share()),
+    } {
+        try {
+            let pending = account.begin(address, "RELAIS", "dans RELAIS")?
+            if account.Waiting.goes_on() {
+                say(tell, .SignInWaiting { attempt, url: pending.url.clone() })
+                let _ = pending.wait()?
+            }
+        } catch {
+            failure => say(tell, .SignInRefused { attempt, failure }),
+        }
+    }
+}
+
+/// Revokes a session that was left.
+pub fn run_revoke(move session: account.Stored) needs { net.Http, net.Time, net.Ids } {
+    // Nothing is to be done for a server that does not confirm.
+    let _ = account.revoke(session)
+}
+
+priv fn drop_guard(move guard: std.sync.Shared<std.sync.Mutex<Guard>>) { std.sync.Shared.release_mutex(move guard) }
+
+priv fn drop_tell(move tell: std.sync.Sink<RelayEvent>) { std.sync.Sink.release(move tell) }
+
+/// The session of one generation: it forgets itself when the server no longer accepts it.
+layer app.Guarded(move guard: std.sync.Shared<std.sync.Mutex<Guard>>, of: u64, move tell: std.sync.Sink<RelayEvent>):
+    account.Store needs { account.Store } {
+    defer drop_guard(move guard)
+    defer drop_tell(move tell)
+
+    fn load() -> Option<account.Stored> fails { account.NotKept } {
+        let read = std.sync.Shared.with_mutex(guard, { mut g =>
+            if g.generation == of { try account.Store.load() } else { Result<Option<account.Stored>, account.NotKept>.Ok(.None) }
+        })
+        match move read {
+            .Ok(found) => found.clone()
+            .Err(problem) => fail problem
+        }
+    }
+
+    fn save(value: account.Stored) fails { account.NotKept } {
+        let kept = std.sync.Shared.with_mutex(guard, { mut g =>
+            if g.generation == of { try account.Store.save(value.clone()) } else { Result<(), account.NotKept>.Ok(()) }
+        })
+        if kept is .Err(problem) { fail problem }
+    }
+
+    fn clear() {
+        let cleared = std.sync.Shared.with_mutex(guard, { mut g =>
+            if g.generation == of { account.Store.clear() }
+            g.generation == of
+        })
+        if cleared { say(tell, .Expired { generation: of }) }
+    }
+}
+
+layer app.Wanted(move guard: std.sync.Shared<std.sync.Mutex<Guard>>, attempt: u64): account.Waiting {
+    defer drop_guard(move guard)
+
+    fn goes_on() -> bool {
+        std.sync.Shared.with_mutex(guard, { mut g => g.attempt == attempt })
+    }
+}
+
+/// The store of a sign-in: a cancelled one keeps nothing, and a kept session starts a new generation.
+layer app.Saving(move guard: std.sync.Shared<std.sync.Mutex<Guard>>, attempt: u64, move tell: std.sync.Sink<RelayEvent>):
+    account.Store needs { account.Store } {
+    defer drop_guard(move guard)
+    defer drop_tell(move tell)
+
+    fn load() -> Option<account.Stored> fails { account.NotKept } { account.Store.load()? }
+
+    fn save(value: account.Stored) fails { account.NotKept } {
+        let kept = std.sync.Shared.with_mutex(guard, { mut g => keep_new(mut g, attempt, value, tell) })
+        if !kept { fail account.NotKept {} }
+    }
+
+    fn clear() { account.Store.clear() }
+}
+
+/// Under the lock: a session kept for the sign-in under way starts a new generation.
+priv fn keep_new(mut g: Guard, attempt: u64, value: account.Stored, tell: std.sync.Sink<RelayEvent>) -> bool needs { account.Store } {
+    if g.attempt != attempt { return false }
+    let previous: Option<account.Stored> = match move try account.Store.load() {
+        .Ok(found) => found.clone()
+        .Err(_) => .None
+    }
+    if (try account.Store.save(value)) is .Err(_) { return false }
+    g.generation += 1
+    // Told here: a cancellation that comes now does not lose a saved session.
+    say(tell, .SignedIn { attempt, generation: g.generation, session: value.clone(), previous })
+    true
+}
+
+/// The model of a new conversation: the chosen one, else the default one found once for the account.
+layer app.Choice: call.talk.ModelChoice needs { webui.Web, core.Prefs } {
+    let found: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(Option.None)
+
+    fn model() -> str fails { net.Problem } {
+        if core.Prefs.text("model") is .Some(chosen) { return chosen.clone() }
+        if found.with({ mut f => f.clone() }) is .Some(known) { return known.clone() }
+        let .Some(default) = webui.models(true)?.chosen else {
+            // The account has no model that a call can use.
+            fail net.Problem.Broken {}
+        }
+        found.with({ mut f => f = .Some(default.clone()) })
+        default.clone()
+    }
+}

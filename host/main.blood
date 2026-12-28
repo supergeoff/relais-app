@@ -1,0 +1,54 @@
+/// The library of the APK. The view of `ui.android` calls it on its own thread.
+namespace host
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view"; }
+
+@export("JNI_OnLoad")
+pub fn on_load(vm: u64, _reserved: u64) -> i32 needs { Bridge } { Bridge.register(vm) }
+
+struct View { engine: u64 = 0, screen: screens.Screen = screens.Screen.new() }
+
+@export("blood_android_open")
+pub fn open(_snapshot: [u8]) -> u64 { std.hot.box_new<View>(View {}) }
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_take<View>(handle) is .Some(_) }
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, _reduce_motion: bool, text: [u8]) -> u32 needs { ui.WindowHost } {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    if kind == ui.android.EV_EXTERNAL {
+        if a == app.VIEW_HELLO { s.engine = std.bytes.load_u64_le(text, 0) }
+        if s.engine != 0 {
+            let (model, dark) = app.shown(s.engine)
+            if move model is .Some(shown) { s.screen.show(move shown, dark) }
+        }
+    }
+    let reply = s.screen.event(handle, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }, text)
+    for action in s.screen.asked { app.post(s.engine, .Act { action: action.clone() }) }
+    s.screen.asked = []
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    reply
+}
+
+/// The engine keeps what must come back: the view has nothing of its own to save.
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    let len = s.screen.editor(mut out)
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    len
+}
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    let len = s.screen.reader(mut out)
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    len
+}
+
+pub fn main() {}

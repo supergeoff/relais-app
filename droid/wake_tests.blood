@@ -1,0 +1,107 @@
+namespace droid
+
+/// A `Wake` on a fake phone, with what it did since it was made.
+priv fn woken(orders: Vec<core.Watch>) -> (Vec<WakeAsk>, Vec<str>) needs { Java, StorePhone } {
+    let wake = Wake.new()
+    StorePhone.forget()
+    let asks = wake.apply(orders)
+    (asks, StorePhone.log())
+}
+
+/// The objects that `member` was called on, in the order of the calls.
+priv fn on(member: str) -> Vec<str> needs { StorePhone } {
+    let out: Vec<str> = []
+    for line in StorePhone.targets() {
+        let parts = line.split(" ")
+        if parts[0] == member { out.push(parts[1].clone()) }
+    }
+    out
+}
+
+test "A-129 three partial locks, not counted, kept, each held with a limit and released itself" {
+    provide { Java.StoreFake } {
+        let wake = Wake.new()
+        let made = StorePhone.log()
+        for tag in ["relais:event", "relais:delay", "relais:check"] { assert made.contains("PowerManager.newWakeLock 1,$tag") }
+        assert made.contains("PowerManager$$WakeLock.setReferenceCounted false")
+        // Made in this order: event, delay, check.
+        let locks = on("PowerManager$$WakeLock.setReferenceCounted")
+        assert locks.len() == 3 && locks[0] != locks[1] && locks[1] != locks[2] && locks[0] != locks[2]
+        for (lock, at) in [(core.Lock.Event, 0u64), (core.Lock.Delay, 1), (core.Lock.Check, 2)] {
+            StorePhone.forget()
+            assert wake.apply([.Hold { lock, ms: 45000 }]).is_empty()
+            assert StorePhone.log() == ["PowerManager$$WakeLock.acquire 45000"]
+            assert on("PowerManager$$WakeLock.acquire") == [locks[at].clone()]
+            StorePhone.forget()
+            let _ = wake.apply([.Release { lock }])
+            assert StorePhone.log() == ["PowerManager$$WakeLock.isHeld "]
+            assert on("PowerManager$$WakeLock.isHeld") == [locks[at].clone()]
+        }
+        StorePhone.reply("PowerManager$$WakeLock.isHeld", .Bool { v: true })
+        StorePhone.forget()
+        wake.close()
+        assert on("PowerManager$$WakeLock.release") == locks
+        let released: Vec<str> = []
+        for line in StorePhone.log() { if line.starts_with("release #") { released.push(line.split("#")[1].clone()) } }
+        assert released == locks
+    }
+}
+
+test "A-133 A-137 an inexact alarm of 15 minutes to AlarmReceiver, set or cancelled" {
+    provide { Java.StoreFake } {
+        StorePhone.reply("SystemClock.elapsedRealtime", .Long { v: 1000 })
+        let (_, set) = woken([.Alarm { on: true }])
+        assert set.contains("AlarmManager.setAndAllowWhileIdle 2,901000,#${set_pending(set)}")
+        let (_, cancelled) = woken([.Alarm { on: false }])
+        assert cancelled[cancelled.len() - 1].starts_with("AlarmManager.cancel #")
+    }
+}
+
+/// The pending intent given to the alarm, read back from the line that set it.
+priv fn set_pending(log: Vec<str>) -> str {
+    let parts = log[log.len() - 1].split("#")
+    parts[parts.len() - 1].clone()
+}
+
+test "A-134 A-135 what the engine must do is given back" {
+    provide { Java.StoreFake } {
+        let (asks, log) = woken([.CheckLive, .NetworkBack])
+        assert asks == [.CheckLive, .NetworkBack]
+        assert log.is_empty()
+    }
+}
+
+priv fn heard_on(sdk: i32) -> Vec<str> {
+    provide { Java.StoreFake } {
+        StorePhone.reply("Build$$VERSION.SDK_INT", .Int { v: sdk })
+        let (_, log) = woken([.Listen { on: true }])
+        log
+    }
+}
+
+test "A-136 the screen receiver is not exported from Android 13 on, and the default network is heard" {
+    let recent = heard_on(33)
+    assert recent.contains("new Receiver 100")
+    assert recent.contains("new IntentFilter android.intent.action.SCREEN_ON")
+    assert recent.contains("new Network 100")
+    let registered: Vec<str> = []
+    for line in recent { if line.starts_with("Context.registerReceiver ") { registered.push(line.clone()) } }
+    assert registered.len() == 1 && registered[0].ends_with(",4")
+    let old = heard_on(32)
+    for line in old { if line.starts_with("Context.registerReceiver ") { assert !line.ends_with(",4") } }
+}
+
+test "A-136 A-137 stopping unregisters both and releases what was kept, once" {
+    provide { Java.StoreFake } {
+        let (_, log) = woken([.Listen { on: true }, .Listen { on: false }, .Listen { on: false }])
+        let kept: u64 = 0
+        let released: u64 = 0
+        let unregistered: u64 = 0
+        for line in log {
+            if line.starts_with("keep ") { kept += 1 }
+            if line.starts_with("release ") { released += 1 }
+            if line.starts_with("Context.unregisterReceiver ") || line.starts_with("ConnectivityManager.unregisterNetworkCallback ") { unregistered += 1 }
+        }
+        assert kept == 2 && released == 2 && unregistered == 2
+    }
+}
