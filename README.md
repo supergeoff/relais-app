@@ -16,12 +16,21 @@ Le badge doit avoir le firmware de son firmware en version 1.0.0 ou plus récent
 
 ## Contenu du dépôt
 
+L'application est écrite en [Blood](https://github.com/anomalyco/blood), version 0.0.25.
+
 | Dossier | Contenu |
 | --- | --- |
-| `app` | L'application Android. |
-| `relay` | La bibliothèque Kotlin qui mène les appels avec Open WebUI, sans Android. L'application et le programme du Mac l'utilisent. |
-| `mac` | Le programme qui exécute `relay` sur le Mac pour le simulateur du badge ([mode d'emploi](mac/README.md)). |
-| `docs` | La maquette de l'application. |
+| `link`, `net`, `account`, `webui`, `call`, `phone` | Le noyau, sans Android : messages du badge, connexion au serveur, appel vocal, alertes. |
+| `core` | Les règles de l'application, sans Android : réglages, choix de la sortie du son, textes, veille. |
+| `droid` | Tous les appels à Android : Bluetooth, son, notifications, coffre, préférences. |
+| `jni` | Le pont entre Blood et Java, copié du dépôt de Blood et complété. |
+| `screens` | Les écrans. |
+| `app` | Le moteur, le service et les pages, avec le manifeste et les ressources. |
+| `host` | Les fonctions qu'Android appelle, et la vue. |
+| `robo` | Les tests de l'application au-dessus de Robolectric. |
+| `tools` | La construction de l'APK, sa signature et la vérification complète. |
+| `bench` | La comparaison avec la version 2.3 : scénarios, enregistrements, faux serveur. |
+| `docs` | La maquette et le dossier du passage à Blood. |
 
 ## Vie privée
 
@@ -44,15 +53,18 @@ Télécharger `relais-<version>.apk` depuis la [page des releases](../../release
 
 ## Compiler
 
-Le projet demande un JDK 17 et le SDK Android 35, indiqué par la variable `ANDROID_HOME`.
+Il faut Blood 0.0.25, un JDK 17, le SDK Android 35 (`ANDROID_HOME`), le NDK 27.2.12479018 (`ANDROID_NDK_HOME`), et les commandes `git`, `zip`, `curl` et `openssl`.
 
 ```sh
-./gradlew testDebugUnitTest lintDebug assembleDebug
+blood test                            # tests
+blood run tools.main -- apk           # tests, contrôle statique, puis APK signé
+blood run tools.main -- robolectric   # tests au-dessus d'Android simulé
+blood run bench.main -- replay        # comparaison avec la version 2.3
 ```
 
-L'APK est produit dans `app/build/outputs/apk/debug/`.
+L'APK est produit dans `build/relais.apk`, pour les téléphones arm64. Il est signé avec `~/.android/debug.keystore`, ou avec la clé que nomme `RELAIS_KEYSTORE`. Quand `RELAIS_SIGN_ON` nomme une machine, l'APK y est envoyé pour être signé avec sa clé, qui ne la quitte pas.
 
-Depuis le Mac, `scripts/apk.sh` lance la même commande sur la devbox, avec les fichiers du dossier même s'ils ne sont pas commités, puis rapporte l'APK au même endroit. Le script demande un accès SSH à l'hôte `devbox`, où le SDK est dans `~/Android/Sdk` et le JDK est fourni par `mise`.
+Depuis le Mac, `blood run tools.main -- remote apk` lance la même commande sur la devbox, avec les fichiers du dossier même s'ils ne sont pas commités, puis rapporte l'APK au même endroit. La commande demande un accès SSH à l'hôte `devbox`, où Blood est installé, où le SDK et le NDK sont dans `~/Android/Sdk` et où le JDK est fourni par `mise`.
 
 ## Police
 
@@ -60,4 +72,4 @@ L'interface utilise Figtree, sous [licence OFL](licenses/OFL-Figtree.txt).
 
 ## Licence
 
-RELAIS est distribuée sous GPLv3, voir [LICENSE](LICENSE). Elle embarque OkHttp, Okio, les bibliothèques standard et de coroutines de Kotlin et kotlinx.serialization, sous licence Apache 2.0.
+RELAIS est distribuée sous GPLv3, voir [LICENSE](LICENSE). Elle embarque des paquets de Blood, sous [licence MIT](licenses/MIT-Blood.txt), dont les [emprunts à des tiers](licenses/Blood-tiers.md) sont listés à part.
