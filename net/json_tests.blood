@@ -76,3 +76,10 @@ test "256 levels of nesting are read" {
     assert read_json(nested(60)) is .Some(_)
     assert read_json(nested(256)) is .Some(_)
 }
+
+test "a shown reading keeps the text of every bare word" {
+    let value = read_json_shown(r#"{"p":/etc/x,"d":2026-12-28,"n":NaN,"b":True,"m":05,"t":true,"z":null,"x":1.50}"#) ?? .Null
+    assert std.json.encode(value) == r#"{"p":"/etc/x","d":"2026-12-28","n":"NaN","b":"True","m":"05","t":true,"z":null,"x":1.50}"#
+    assert read_json_shown("{title:\"T\"}") is .None
+    assert read_json_shown("{title :\"T\"}") is .None
+}

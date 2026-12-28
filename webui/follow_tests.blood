@@ -173,3 +173,16 @@ test "R-148 R-149 the 15 s count the reading and the request: past them, nothing
         assert Memory.is_stopped("2")
     }
 }
+
+test "R-148 answers that show the stop at the deadline count for nothing" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(C, [running("Be"), finished("Be")])
+        on(STOP, ["{}"])
+        let .Some(stop) = cancel("c")? else {
+            assert false
+            return
+        }
+        Server.slow(C, 15_000)
+        assert !stop.settled()?
+    }
+}

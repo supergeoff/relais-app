@@ -836,7 +836,7 @@ pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Prob
 }
 
 /// Whether the server shows them finished. Until `deadline_ms`, it is asked again after 500 ms. A lost reading
-/// is a plain false; a refusal of the server fails, and the caller takes it as a "no" too.
+/// is a plain false, as are answers that arrive at `deadline_ms` or later; a refusal of the server fails, and the caller takes it as a "no" too.
 pub fn Cancelling.settled(c: Cancelling) -> bool needs { Web } fails { net.Problem } {
     try {
         let existing = chat(c.chat_id)?
@@ -844,7 +844,7 @@ pub fn Cancelling.settled(c: Cancelling) -> bool needs { Web } fails { net.Probl
         for id in c.targets {
             if flag(field(field(chat_messages(existing), id), "done")) != .Some(true) { all_done = false }
         }
-        all_done
+        all_done && net.Time.now().ticks_ms < c.deadline_ms
     } catch {
         net.Problem.Unreachable {} => false,
         problem => fail problem,

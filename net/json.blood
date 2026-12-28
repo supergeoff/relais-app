@@ -6,7 +6,13 @@ namespace net
 /// characters, and a bare word stands where a value does: `true` and `false` in any case are booleans, a number
 /// such as `+3` or `05` keeps its value, and any other word is `null`, as it is no string to the caller. An
 /// unpaired surrogate reads as `?`, as the JVM writes it. At least 256 levels of nesting are read.
-pub fn read_json(text: str) -> Option<std.json.Value> {
+pub fn read_json(text: str) -> Option<std.json.Value> { read(text, false) }
+
+/// As [read_json], for what is only shown to the person: a bare word that is not strict JSON, such as `True`,
+/// `05` or a date, is the string of its own text, so that nothing is approved without being seen.
+pub fn read_json_shown(text: str) -> Option<std.json.Value> { read(text, true) }
+
+fn read(text: str, shown: bool) -> Option<std.json.Value> {
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < text.len() {
@@ -19,7 +25,8 @@ pub fn read_json(text: str) -> Option<std.json.Value> {
         } else {
             let end = at + 1
             while end < text.len() && text.byte(end) != '"' && !delimits(text.byte(end)) { end += 1 }
-            push_word(mut out, text[at..end].clone())
+            // A bare key stays as it is, to be refused.
+            push_word(mut out, text[at..end].clone(), shown && !is_key(text, end))
             at = end
         }
     }
@@ -28,6 +35,12 @@ pub fn read_json(text: str) -> Option<std.json.Value> {
     } catch {
         std.json.Bad {} => Option.None,
     }
+}
+
+fn is_key(text: str, from: u64) -> bool {
+    let at = from
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t' || text.byte(at) == '\r' || text.byte(at) == '\n') { at += 1 }
+    at < text.len() && text.byte(at) == ':'
 }
 
 fn delimits(byte: u8) -> bool {
@@ -102,7 +115,7 @@ fn is_hex(byte: u8) -> bool {
     (lower >= '0' && lower <= '9') || (lower >= 'a' && lower <= 'f')
 }
 
-fn push_word(mut out: std.bytes.Bytes, word: str) {
+fn push_word(mut out: std.bytes.Bytes, word: str, shown: bool) {
     for i in 0..word.len() {
         // kotlinx refuses these outside a string: they stay as they are.
         if word.byte(i) < 32 || word.byte(i) == '\\' {
@@ -110,7 +123,13 @@ fn push_word(mut out: std.bytes.Bytes, word: str) {
             return
         }
     }
-    if std.text.eq_ignore_ascii_case(word, "true") {
+    if shown {
+        if word == "true" || word == "false" || word == "null" || number(word) == .Some(word.clone()) {
+            out.push_str(word)
+        } else {
+            std.json.push_str(mut out, word)
+        }
+    } else if std.text.eq_ignore_ascii_case(word, "true") {
         out.push_str("true")
     } else if std.text.eq_ignore_ascii_case(word, "false") {
         out.push_str("false")

@@ -275,7 +275,12 @@ test "R-169 R-171 arguments written as Python does, or with a raw line break, ar
     }
     assert request.ask == .Questions { list: [Question { id: "q", header: "", text: "Deux\nlignes", options: [], other: false }] }
     let permission = pending(asking("c", "pending", "{\"to\":\"a\nb\",\"ok\":True,\"cc\":None,\"n\":05}", "send_mail"))
-    assert arguments_of(permission) == "send_mail(to=a\nb, ok=true, cc=null, n=5)"
+    assert arguments_of(permission) == "send_mail(to=a\nb, ok=True, cc=None, n=05)"
+}
+
+test "R-169 every bare word of a permission is shown as it was written" {
+    let written = "{\\\"path\\\":/etc/x,\\\"when\\\":2026-12-28,\\\"n\\\":NaN,\\\"ok\\\":True,\\\"m\\\":05}"
+    assert shown_as("\"$written\"") == "n(path=/etc/x, when=2026-12-28, n=NaN, ok=True, m=05)"
 }
 
 test "R-170 an unreadable question on the current message leaves an older request visible" {
