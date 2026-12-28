@@ -1,0 +1,5 @@
+/// The pages of the application: they read the model and ask for actions, nothing else.
+namespace screens
+
+/// Draws the whole screen: the header, the page and the sheet over it.
+pub fn draw(model: core.ScreenModel, mut v: ui.View<core.Action>) {} // STUB

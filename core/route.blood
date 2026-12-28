@@ -1,0 +1,61 @@
+/// Where the sound goes. The types of device and the audio modes are the numbers of Android.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Phone, Earphones, Watch }
+
+@derive(Eq)
+pub struct Output { pub id: i32, pub kind: Kind, pub address: str, pub name: str, pub bluetooth: bool = false }
+
+@derive(Eq)
+pub enum Route {
+    Silent
+    On { output: Output }
+    /// Said by the badge, over its link.
+    Badge
+}
+
+/// An audio output as Android lists it. `watch`: its Bluetooth class says it is a wrist watch.
+@derive(Eq)
+pub struct Device { pub id: i32, pub kind: i32, pub address: str, pub name: str, pub watch: bool }
+
+pub fn is_bluetooth(kind: i32) -> bool { false } // STUB
+/// Whether a sound is made on the phone, which then needs a device.
+pub fn uses_phone(answer: Answer, beep: Beep) -> bool { false } // STUB
+/// The route of the answer. `badge`: the badge is linked and can be spoken to; otherwise it only shows.
+pub fn route(answer: Answer, chosen: Option<Chosen>, outputs: Vec<Output>, badge: bool) -> Route { .Silent } // STUB
+/// The device picked, or the phone without one. Silent when the picked one is absent.
+pub fn device_route(chosen: Option<Chosen>, outputs: Vec<Output>) -> Route { .Silent } // STUB
+/// Sorted by id, so that a device plugged later never takes the place of an earlier one.
+pub fn outputs(devices: Vec<Device>) -> Vec<Output> { [] } // STUB
+/// Whether these are the same, across two listings or the routing of a track.
+pub fn same_device(a: Device, b: Device) -> bool { false } // STUB
+
+/// How long a new track may take to be routed to the device asked for.
+pub const ROUTE_WAIT_MS: i64 = 500
+@derive(Copy, Eq, Show)
+pub enum Routing { Wait, Confirmed, Failed }
+/// Whether a track may be given the voice. `on_target` is missing while its routing is not known.
+pub fn routing(confirmed: bool, on_target: Option<bool>, elapsed_ms: i64) -> Routing { .Wait } // STUB
+/// Samples of the voice heard, when `lead` samples of silence were written before it.
+pub fn heard(head: i64, lead: i64) -> i64 { 0 } // STUB
+pub fn may_open(audio_mode: i32, focus: i32) -> bool { false } // STUB
+/// Whether the device in use is gone. `noisy`: Android warns that the sound is about to move to the speaker.
+pub fn lost(current: Route, removed: Vec<i32>, noisy: bool) -> bool { false } // STUB
+
+/// What a change of route asks for, in order.
+@derive(Eq)
+pub enum Reroute { Tell { silent: bool }, Use { route: Route } }
+/// A lost device silences the phone before anything else. A new route is told before it is used.
+pub fn reroute(current: Route, next: Route, lost: bool) -> Vec<Reroute> { [] } // STUB
+
+/// The rate of the chimes of `res/raw`, PCM 16 bit mono little endian.
+pub const CHIME_RATE: i64 = 16000
+/// The samples of a chime file, as played on the phone.
+pub fn chime_samples(raw: [u8]) -> Vec<i16> { [] } // STUB
+/// The output of the chimes, or nothing. An absent device is never replaced by another.
+pub fn beep_output(beep: Beep, chosen: Option<Chosen>, outputs: Vec<Output>, audio_mode: i32) -> Option<Output> { .None } // STUB
+/// Whether a chime under way ends at once.
+pub fn chime_stops(on_target: Option<bool>, audio_mode: i32) -> bool { false } // STUB
+/// When this frame was or will be presented, from a timestamp of the track.
+pub fn presented_at(frame: i64, frame_position: i64, nano_time: i64, rate: i64) -> i64 { 0 } // STUB

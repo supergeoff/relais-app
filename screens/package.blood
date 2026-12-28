@@ -1,0 +1,8 @@
+/// The pages of the application, drawn with `ui`.
+Package {
+    name: "screens"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

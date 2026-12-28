@@ -1,0 +1,24 @@
+/// The badge as an output of the voice.
+namespace core
+
+/// What a line sends to the badge.
+@derive(Eq)
+pub enum ToBadge {
+    Say { frame: Vec<u8> }
+    /// The line of this stream is closed: what waits of it is dropped, then `stop` is sent, if any.
+    Hush { stream: u32, stop: Option<Vec<u8>> }
+}
+
+/// One voice said by the badge. Nothing comes back from it: what it played is told by the clock. The times are
+/// monotonic nanoseconds. What must leave is added to `out`.
+pub struct BadgeLine { priv dead: bool }
+
+pub fn BadgeLine.new(stream: u32, first_seq: i32) -> BadgeLine { BadgeLine { dead: false } } // STUB
+/// Bytes that [BadgeLine.write] takes now.
+pub fn BadgeLine.free(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) -> i64 fails { call.LineLost } { fail call.LineLost {} } // STUB
+/// Samples played since the opening.
+pub fn BadgeLine.position(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) -> i64 fails { call.LineLost } { fail call.LineLost {} } // STUB
+pub fn BadgeLine.write(mut l: BadgeLine, pcm24k: [u8], now_ns: i64, mut out: Vec<ToBadge>) {} // STUB
+/// Silences the line for good: its reader then leaves it.
+pub fn BadgeLine.kill(mut l: BadgeLine) {} // STUB
+pub fn BadgeLine.close(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) {} // STUB

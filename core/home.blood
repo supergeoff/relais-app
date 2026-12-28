@@ -1,0 +1,93 @@
+/// The words of the pages.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Page { Home, Badge, Account, Conversation, Diagnostic, Help }
+pub fn Page.title(p: Page) -> str { "" } // STUB
+/// The name kept by Android through a restart: `HOME`, `BADGE`…
+pub fn Page.saved_name(p: Page) -> str { "" } // STUB
+pub fn Page.from_saved(name: Option<str>) -> Page { .Home } // STUB
+
+/// The list of choices open over a page.
+@derive(Copy, Eq, Show)
+pub enum Sheet { Model, Device }
+pub fn Sheet.saved_name(s: Sheet) -> str { "" } // STUB
+pub fn Sheet.from_saved(name: Option<str>) -> Option<Sheet> { .None } // STUB
+
+/// What the button of a message does.
+@derive(Copy, Eq, Show)
+pub enum Fix { Associate, TryCall, Bluetooth, Notifications, Battery }
+pub fn Fix.label(f: Fix) -> str { "" } // STUB
+
+@derive(Eq)
+pub struct NoticeText { pub text: str, pub tone: Tone, pub fix: Option<Fix> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum Step { SignIn, WaitBrowser, Pair, Ready }
+
+/// What the home page shows.
+@derive(Eq)
+pub struct Home {
+    pub pill: Pill
+    pub notice: Option<NoticeText>
+    pub step: Step
+    pub badge: str
+    pub account: str
+    pub conversation: str
+}
+
+/// A moment and the local time: `offset_s` is that of the moment shown, from UTC.
+pub shareable service Zone {
+    fn offset_s(wall_ms: i64) -> i64;
+}
+
+pub fn associating(status: LinkStatus, settings: Settings) -> bool { false } // STUB
+pub fn home(account: Account, status: LinkStatus, settings: Settings, version: Option<str>, health: Health, now_ms: i64) -> Home needs { Zone } { Home { pill: Pill { word: "", tone: .Neutral }, notice: .None, step: .Ready, badge: "", account: "", conversation: "" } } // STUB
+/// On the page of the account, under the version of the server.
+pub fn version_detail(version: Option<str>, settings: Settings) -> Option<str> { .None } // STUB
+/// On the page of the conversation: the badge was chosen to say the answer and cannot yet.
+pub fn voice_notice(answer: Answer, has_badge: bool, without_voice: bool) -> Option<NoticeText> { .None } // STUB
+/// What is said of the badge itself, on the home page and on its own.
+pub fn badge_notice(status: LinkStatus, settings: Settings) -> Option<NoticeText> { .None } // STUB
+/// The first setting to correct.
+pub fn health_notice(health: Health) -> Option<NoticeText> { .None } // STUB
+/// The line of the help page on the home page.
+pub fn health_summary(health: Health) -> str { "" } // STUB
+
+/// What Android said of one permission.
+@derive(Eq)
+pub struct Permission { pub name: str, pub granted: bool, pub asked_earlier: bool, pub asks_again: bool }
+/// The permissions that Android was asked for earlier and no longer asks about, to be read before asking.
+pub fn silent_before(asked: Vec<Permission>) -> Vec<str> { [] } // STUB
+/// Whether a permission of `among` was refused without Android asking: only the settings of the app can then
+/// allow it.
+pub fn refused_for_good(asked: Vec<Permission>, among: Vec<str>, silent_before: Vec<str>) -> bool { false } // STUB
+/// Between the tap on « Se connecter » and the browser, or what went wrong.
+pub fn connecting(wanted: bool, account: Account, error: Option<str>) -> bool { false } // STUB
+/// What to ask for before a trial of a call.
+pub fn trial_permissions(microphone: bool, notifications: bool, notifications_asked: bool, sdk: i32) -> Vec<str> { [] } // STUB
+/// The lines of the home page that open another one.
+pub fn home_lines(step: Step, has_badge: bool) -> Vec<Page> { [] } // STUB
+/// What is announced of the trial. Nothing while the microphone is open: it would hear it.
+pub fn spoken_state(trial: TrialState) -> Option<str> { .None } // STUB
+/// What the sign-in has to say, once it has not succeeded.
+pub fn sign_in_message(account: Account, error: Option<str>, no_browser: bool) -> Option<str> { .None } // STUB
+
+@derive(Eq)
+pub struct DeviceChoice { pub device: Chosen, pub detail: str, pub selected: bool }
+/// The devices of the list, the phone apart. The chosen one stays there while it is away.
+pub fn device_choices(chosen: Option<Chosen>, outputs: Vec<Output>) -> Vec<DeviceChoice> { [] } // STUB
+/// The messages that were not there before, which alone are announced.
+pub fn new_messages(before: Vec<str>, now: Vec<str>) -> Vec<str> { [] } // STUB
+/// Whether a button at the end of a line goes under its text.
+pub fn stacked(font_scale: f32) -> bool { false } // STUB
+/// Why the last thing asked of the badge failed, unless something more urgent is said.
+pub fn problem_notice(notice: Option<NoticeText>, problem: Option<str>) -> Option<NoticeText> { .None } // STUB
+/// Under the switch of the link.
+pub fn badge_detail(settings: Settings, status: LinkStatus, now_ms: i64) -> str needs { Zone } { "" } // STUB
+/// The address of the server without what every address has.
+pub fn host(server: str) -> str { "" } // STUB
+pub const ACCOUNT_MODEL: str = "Celui de mon compte"
+pub fn last_error_text(error: Option<Said>, now_ms: i64) -> str needs { Zone } { "" } // STUB
+/// A delay in seconds, with one decimal, as `1,3 s`.
+pub fn seconds(ms: i64) -> str { "" } // STUB

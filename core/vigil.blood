@@ -1,0 +1,32 @@
+/// When the phone must stay awake, or look at the connection again, while the signals of the server are
+/// followed. The caller keeps it under a lock.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Lock { Event, Delay, Check }
+
+@derive(Copy, Eq, Show)
+pub enum Watch {
+    /// Holds this wake lock for a time, which replaces the one before.
+    Hold { lock: Lock, ms: i64 }
+    Release { lock: Lock }
+    /// Listens to the screen and the network, or no longer.
+    Listen { on: bool }
+    /// Sets the alarm of 15 minutes, or cancels it.
+    Alarm { on: bool }
+    CheckLive
+    NetworkBack
+}
+
+pub const ALARM_MS: i64 = 900000
+
+pub struct Vigil { priv running: bool }
+pub fn Vigil.new() -> Vigil { Vigil { running: false } } // STUB
+pub fn Vigil.live(mut v: Vigil, on: bool, mut out: Vec<Watch>) {} // STUB
+/// On the thread that reads the server, before the event goes on.
+pub fn Vigil.event(mut v: Vigil, happened: webui.live.Signal, now_ms: i64, mut out: Vec<Watch>) {} // STUB
+pub fn Vigil.delays(mut v: Vigil, count: i64, mut out: Vec<Watch>) {} // STUB
+pub fn Vigil.check(mut v: Vigil, mut out: Vec<Watch>) {} // STUB
+pub fn Vigil.alarmed(mut v: Vigil, mut out: Vec<Watch>) {} // STUB
+/// A network is there. The first one told is the one that a joined connection already uses.
+pub fn Vigil.available(mut v: Vigil, joined: bool, mut out: Vec<Watch>) {} // STUB

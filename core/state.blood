@@ -1,0 +1,66 @@
+/// The states that the application shows, and what the service must do for them.
+namespace core
+
+@derive(Eq)
+pub enum Account {
+    None
+    /// The approval page at this address waits for an answer.
+    Waiting { url: str }
+    /// The name is empty while the server could not tell it.
+    In { name: str, server: str }
+    Expired
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkStatus { Off, NoBadge, Searching, Connecting, Pairing, Waiting, Linked, Repair, BluetoothOff, UpdateBadge, UpdateApp }
+
+@derive(Eq)
+pub enum LinkTest { Idle, Running, Done { delay_ms: i64 }, Failed { text: str } }
+
+/// The settings of the phone that the app can read.
+@derive(Copy, Eq, Show)
+pub struct Health { pub bluetooth: bool, pub notifications: bool, pub battery: bool }
+
+/// What a colour says, always with a word beside it.
+@derive(Copy, Eq, Show)
+pub enum Tone { Neutral, Success, Warning, Danger }
+
+/// The short word of a status and its colour.
+@derive(Eq)
+pub struct Pill { pub word: str, pub tone: Tone }
+
+pub fn pill(status: LinkStatus) -> Pill { Pill { word: "", tone: .Neutral } } // STUB
+
+pub const PAIRING_TEXT: str = "Tape le code à six chiffres affiché sur le badge."
+pub const UNPAIR_BY_HAND: str = "Retire le badge dans les réglages Bluetooth d'Android."
+pub const REPAIR_TEXT: str = "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau."
+pub const PERMISSION_TEXT: str = "Autorise les appareils à proximité."
+pub const BLUETOOTH_TEXT: str = "Active le Bluetooth."
+pub const REFUSED_TEXT: str = "Android a refusé de démarrer la liaison."
+
+/// What the permanent notification says.
+pub fn notice_text(status: LinkStatus, account: Account, trying: bool, calling: bool) -> str { "" } // STUB
+/// Whether there is a badge to reach, as the user wants it.
+pub fn wants_link(settings: Settings) -> bool { false } // STUB
+/// What the settings alone say, without a connection.
+pub fn idle_status(settings: Settings) -> LinkStatus { .Off } // STUB
+/// [idle_status], where a badge that the app may not reach is not said to be awaited.
+pub fn shown_status(settings: Settings, allowed: bool) -> LinkStatus { .Off } // STUB
+/// Why a test of the link cannot succeed now.
+pub fn test_refusal(settings: Settings, allowed: bool, bluetooth_on: bool) -> Option<str> { .None } // STUB
+/// Whether the service must run. Without the permission, the badge alone is no reason to.
+pub fn needed(settings: Settings, account: Account, trial: TrialState, voicing: bool) -> bool { false } // STUB
+pub fn wanted(settings: Settings, account: Account, trial: TrialState, voicing: bool, associating: bool, allowed: bool) -> bool { false } // STUB
+
+/// The words of a notification. The text is missing for an approval that a call asked for.
+@derive(Eq)
+pub struct Wording { pub title: str, pub text: Option<str> }
+/// The chat of an alert, which names its notification.
+pub fn chat_of(url: str) -> str { "" } // STUB
+pub fn wording(told: Option<phone.alerts.Told>) -> Wording { Wording { title: "", text: .None } } // STUB
+/// Whether the account has just expired: a restart or a cancelled sign-in does not say it again.
+pub fn sign_in_rings(last: Option<Account>, now: Account) -> bool { false } // STUB
+/// Why a sign-in failed, as said to the user.
+pub fn sign_in_error(failure: account.SignInFailed) -> str { "" } // STUB
+/// An update stops the app: the service is then started again, as at boot.
+pub fn restarts(action: Option<str>) -> bool { false } // STUB

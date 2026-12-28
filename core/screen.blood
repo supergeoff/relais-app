@@ -1,0 +1,74 @@
+/// What the screen shows and what it asks for.
+namespace core
+
+/// Everything a page shows.
+@derive(Eq)
+pub struct ScreenModel {
+    pub page: Page
+    pub sheet: Option<Sheet>
+    pub home: Home
+    pub account: Account
+    pub status: LinkStatus
+    pub problem: Option<str>
+    pub sign_in_error: Option<str>
+    pub connecting: bool
+    pub pairing_notice: Option<NoticeText>
+    pub version: Option<str>
+    pub version_detail: Option<str>
+    pub health: Health
+    pub server: Option<str>
+    /// What is written in the field of the address.
+    pub address: str
+    pub has_badge: bool
+    pub needs_repair: bool
+    pub badge_without_voice: bool
+    pub associating: bool
+    pub link_on: bool
+    pub link_detail: str
+    pub battery: Option<i64>
+    pub beep: Beep
+    pub answer: Answer
+    pub model: Option<str>
+    pub device: Option<Chosen>
+    pub idle_seconds: i64
+    pub trial: TrialState
+    /// The last levels of the microphone, 16 at most, from 0 to 100.
+    pub levels: Vec<i64>
+    pub link_test: LinkTest
+    pub last_error: str
+    pub models: Models
+    /// The outputs apart from the phone.
+    pub outputs: Vec<Output>
+    pub font_scale: f32
+}
+
+/// The list of the models.
+@derive(Eq)
+pub enum Models { Loading, Failed, Listed { ids: Vec<str> } }
+
+/// What the pages ask for.
+@derive(Eq)
+pub enum Action {
+    Open { page: Page }
+    Sheet { sheet: Option<Sheet> }
+    Typed { address: str }
+    SignIn
+    CancelSignIn
+    ReopenBrowser
+    SignOut
+    Associate
+    CancelAssociation
+    Forget
+    KeepLink { on: bool }
+    Model { model: Option<str> }
+    Answer { answer: Answer }
+    Device { device: Option<Chosen> }
+    Idle { seconds: i64 }
+    Beep { beep: Beep }
+    Fix { fix: Fix }
+    StartTrial
+    SendTrial
+    CloseTrial
+    TryLink
+    AppSettings
+}

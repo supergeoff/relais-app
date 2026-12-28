@@ -1,0 +1,65 @@
+/// A call tried with the microphone of the phone in place of the badge. It makes a real conversation. This is
+/// the class `MicTrial` of the original, as a state machine: each trial has a number, and what comes from an
+/// older one is ignored.
+namespace core
+
+/// 40 ms of PCM 16 bit mono at 16 kHz.
+pub const MIC_CHUNK: u64 = 1280
+
+@derive(Eq)
+pub enum TrialState {
+    Idle
+    /// The peak of the last chunk, from 0 to 100.
+    Talking { level: i64 }
+    Thinking
+    /// The model waits for an approval in Open WebUI.
+    Waiting
+    /// The times run from the end of the phrase.
+    Done { said: str, said_ms: i64, answer: str, answer_ms: i64 }
+    Failed { text: str }
+}
+pub fn TrialState.running(t: TrialState) -> bool { false } // STUB
+
+pub enum TrialEvent {
+    Start
+    Send
+    /// The screen is left: the microphone is never left open, but what is asked goes on to its answer.
+    Pause
+    Close
+    /// The answer to `TrialEffect.Borrow`: the link given, or nothing while the badge is there.
+    Borrowed { run: u64, link: Option<u64> }
+    /// The microphone could not be opened. `denied`: without the permission.
+    MicFailed { run: u64, denied: bool }
+    /// What the microphone heard.
+    Sound { run: u64, pcm: Vec<u8> }
+    /// The microphone is closed, whoever asked for it.
+    MicClosed { run: u64 }
+    FromPhone { run: u64, message: link.FromPhone }
+    /// A badge woke and took the place of the trial.
+    Replaced { run: u64 }
+    Timer { id: u64 }
+}
+
+pub enum TrialEffect {
+    /// Asks for the place of the badge, with a new session.
+    Borrow { run: u64 }
+    /// Opens the microphone on its own thread, which reads until [TrialEffect.CloseMic].
+    OpenMic { run: u64 }
+    CloseMic { run: u64 }
+    Receive { link: u64, message: link.ToPhone }
+    Audio { link: u64, turn: u32, pcm16k: Vec<u8> }
+    Leave { link: u64 }
+    /// Why the trial failed, with the words of the page: it is also the last error.
+    Failed { text: str }
+    After { ms: i64, id: u64 }
+}
+
+pub struct Trial {
+    pub state: TrialState
+    /// The voice of an answered trial plays, or is about to: the app must stay alive for it.
+    pub voicing: bool
+}
+pub fn Trial.new() -> Trial { Trial { state: .Idle, voicing: false } } // STUB
+pub fn Trial.step(mut t: Trial, move event: TrialEvent, now_ms: i64, mut out: Vec<TrialEffect>) {} // STUB
+/// What the badge writes for each failure.
+pub fn words(failure: link.Failure) -> str { "" } // STUB

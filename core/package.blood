@@ -1,0 +1,12 @@
+/// The rules of the application, without Android.
+Package {
+    name: "core"
+    deps: [
+        Dep { name: "net" }
+        Dep { name: "link" }
+        Dep { name: "account" }
+        Dep { name: "webui" }
+        Dep { name: "call" }
+        Dep { name: "phone" }
+    ]
+}
