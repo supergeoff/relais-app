@@ -3,7 +3,7 @@ namespace webui.live
 
 /// The delays that the opening announces, added. None when they cannot be read.
 priv fn silence_allowed(open: str) -> Option<i64> {
-    let json = parsed(open[1..])?
+    let json = net.read_json(open[1..])?
     .Some(delay(json, "pingInterval")?.wrapping_add(delay(json, "pingTimeout")?))
 }
 
@@ -26,7 +26,7 @@ priv fn delay(json: std.json.Value, name: str) -> Option<i64> {
 priv fn arguments(frame: str) -> Option<std.json.Value> {
     let at: u64 = 2
     while at < frame.len() && frame.byte(at) >= '0' && frame.byte(at) <= '9' { at += 1 }
-    let json = parsed(frame[at..])?
+    let json = net.read_json(frame[at..])?
     if json is .List { .. } { .Some(json) } else { .None }
 }
 
@@ -38,6 +38,7 @@ priv fn accepted(frame: str) -> Option<bool> {
     .Some(std.buf.get(items, 0) is .Object { .. })
 }
 
+/// An event whose name is not quoted, as in `42[events,{…}]`, is ignored: a bare word is no string here.
 priv fn changed(frame: str) -> Option<Signal> {
     let json = arguments(frame)?
     let .List { items } = json else { return .None }
@@ -119,54 +120,5 @@ priv fn word(text: str) -> Option<bool> {
         .Some(false)
     } else {
         .None
-    }
-}
-
-/// kotlinx takes any unquoted word as a value, such as the `NaN` that a Python server writes: the words that
-/// are not JSON become `null`, which reads the same here.
-priv fn parsed(text: str) -> Option<std.json.Value> {
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 0
-    while at < text.len() {
-        let end = at + 1
-        if text.byte(at) == '"' {
-            while end < text.len() && text.byte(end) != '"' {
-                end += if text.byte(end) == '\\' { 2 } else { 1 }
-            }
-            end = std.num.min(end + 1, text.len())
-            out.push_str(text[at..end])
-        } else if delimits(text.byte(at)) {
-            out.push_str(text[at..end])
-        } else {
-            while end < text.len() && text.byte(end) != '"' && !delimits(text.byte(end)) { end += 1 }
-            out.push_str(literal(text[at..end]))
-        }
-        at = end
-    }
-    strict(out.view_of())
-}
-
-priv fn delimits(byte: u8) -> bool {
-    match byte {
-        ' ' | '\t' | '\r' | '\n' | ',' | ':' | '{' | '}' | '[' | ']' => true
-        _ => false
-    }
-}
-
-priv fn literal(token: str) -> view str {
-    if word(token) is .Some(value) {
-        if value { "true" } else { "false" }
-    } else if strict(std.bytes.of_str(token).view_of()).is_some() {
-        token
-    } else {
-        "null"
-    }
-}
-
-priv fn strict(bytes: [u8]) -> Option<std.json.Value> {
-    try {
-        Option.Some(std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)?)
-    } catch {
-        std.json.Bad {} => Option.None
     }
 }

@@ -1,0 +1,202 @@
+/// The voice link against a server on the loopback that speaks the frames by hand.
+namespace call
+
+priv const READY: str = "{\"type\":\"bridge.ready\",\"model\":\"m\",\"voice\":\"v\",\"sample_rate\":24000}"
+
+/// How the false server treats its only connection.
+@derive(Copy)
+enum Manner {
+    /// Ready, one pong for one command, then it waits for the close of the client.
+    Serves
+    /// Ready, then a close frame with this code.
+    Closes { code: u16 }
+    /// Ready, then the connection is cut without a close frame.
+    Cuts
+    Redirects
+}
+
+fn frame(mut reply: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut reply, true, opcode, payload, .None)
+}
+
+/// Serves one connection. Returns what it saw: the request line, a header that would carry the token, then
+/// each frame.
+fn serve(listener: std.os.Fd, manner: Manner) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed, std.tasks.Cancelled } {
+    let dl = http.read_deadline(std.sys.Clock.now(), 5000u64)
+    let fd = loop {
+        match (try std.sys.Net.accept(listener)) {
+            .Ok(found) => break found
+            .Err(_) => std.tasks.sleep(std.time.millis(1))?
+        }
+    }
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(dl)
+    let seen = ""
+    let key = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096u64, dl)? else { return "eof" }
+        if line.is_empty() { break }
+        if line.starts_with("GET ") || line.starts_with("Authorization") { seen.push("$line|") }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..].clone() }
+    }
+    let reply = std.bytes.Bytes.new()
+    if manner is .Redirects {
+        reply.push_str("HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n")
+        sock.write_all(reply.view_of(), dl)?
+        return seen
+    }
+    reply.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    reply.push_str(http.websocket_accept_key(key))
+    reply.push_str("\r\n\r\n")
+    sock.write_all(reply.view_of(), dl)?
+    let rx = std.bytes.Bytes.new()
+    let count: u64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        if sock.read(mut chunk, 4096u64, dl)? == 0 { return seen }
+        rx.push_bytes(chunk.view_of())
+        loop {
+            let .Frame { frame: got, consumed } = http.ws_decode_frame(rx.view_of(), 65536u64) else { break }
+            rx.consume(consumed)
+            let out = std.bytes.Bytes.new()
+            if got.opcode == 8 {
+                let code = (got.payload[0].to_u16() << 8) | got.payload[1].to_u16()
+                seen.push("close $code|")
+                frame(mut out, 8, got.payload.view_of())
+                let _: Option<()> = try sock.write_all(out.view_of(), dl)
+                return seen
+            }
+            seen.push("${std.text.from_utf8_lossy(got.payload.view_of())}|")
+            count += 1
+            if count == 1 {
+                frame(mut out, 1, std.bytes.of_str(READY))
+                if manner is .Closes { code } { frame(mut out, 8, [(code >> 8).to_u8(), (code & 0xff).to_u8()]) }
+                sock.write_all(out.view_of(), dl)?
+                if manner is .Cuts { return seen }
+            } else {
+                frame(mut out, 1, b"{\"type\":\"bridge.pong\"}")
+                sock.write_all(out.view_of(), dl)?
+            }
+        }
+    }
+}
+
+fn served(listener: std.os.Fd, manner: Manner) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try { serve(listener, manner)? } catch {
+        std.tasks.Cancelled { .. } => "server cancelled",
+        std.sys.IoError { .. } => "server io error",
+        std.io.TooLong { .. } => "server header line too long",
+        std.Malformed { .. } => "server malformed header",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } => "server tls error",
+    }
+}
+
+struct Run { said: str, seen: str }
+
+fn shown(said: Said) -> str {
+    match said {
+        .Ready { ready } => "ready ${ready.model} ${ready.voice}|"
+        .Message { event } => "message ${event.encode()}|"
+        .Lost { cause } => match cause {
+            .Bridge { code, loss, .. } => "lost ${code ?? 0} ${if loss == .Network { "network" } else if loss == .Refused { "refused" } else { "protocol" }}|"
+            _ => "lost|"
+        }
+    }
+}
+
+/// Runs one link against the false server. The link is closed by us once a pong came.
+fn exchange(manner: Manner) -> Run
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let seen = ""
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
+    let log: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+    scope {
+        let server = fork { served(listener, manner) }
+        let auth = Auth { server: "http://127.0.0.1:$port", token: "secret", model_id: "model-1" }
+        run_link(auth, commands, { said =>
+            let line = shown(said)
+            std.sync.Shared.with_mutex(log, { mut text => text.push(line) })
+            if said is .Ready { .. } && manner is .Serves { let _ = commands.try_send(.Ping) }
+            if said is .Message { .. } { commands.close() }
+        })
+        match move std.tasks.Task.join(move server) {
+            .Ok(found) => seen = move found
+            .Err(_) => seen = "server failed"
+        }
+    }
+    std.sync.Channel.release(move commands)
+    let said = std.sync.Shared.with_mutex(log, { text => text.clone() })
+    std.sync.Shared.release_mutex(move log)
+    Run { said, seen }
+}
+
+test "R-193 R-194 R-197 R-208 the token travels in the first message only and we close with 1000" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let run = exchange(.Serves)?
+        assert run.said == "ready m v|message {\"type\":\"bridge.pong\"}|"
+        assert run.seen == "GET /api/v1/audio/realtime HTTP/1.1|{\"type\":\"auth\",\"token\":\"secret\",\"model_id\":\"model-1\"}|{\"type\":\"bridge.ping\"}|close 1000|"
+    }
+}
+
+test "R-205 a closing by the server is answered and told with its code" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let run = exchange(.Closes { code: 1011 })?
+        assert run.said == "ready m v|lost 1011 network|"
+        assert run.seen.contains("close ")
+    }
+}
+
+test "R-205 R-206 a cut connection is a network loss without a code" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert exchange(.Cuts)?.said == "ready m v|lost 0 network|"
+    }
+}
+
+test "R-206 a redirect is not followed: it is a refusal with its status" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let run = exchange(.Redirects)?
+        assert run.said == "lost 302 refused|"
+        assert run.seen == "GET /api/v1/audio/realtime HTTP/1.1|"
+    }
+}
+
+test "R-206 a server that cannot be reached, or cleartext elsewhere, is a network loss" {
+    let servers: Vec<str> = ["http://127.0.0.1:1", "http://example.invalid"]
+    for server in servers {
+        let log: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        provide {
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+            std.sys.Dns.Live,
+        } {
+            let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
+            let auth = Auth { server: server.clone(), token: "t", model_id: "m" }
+            run_link(auth, commands, { said =>
+                let line = shown(said)
+                std.sync.Shared.with_mutex(log, { mut text => text.push(line) })
+            })
+            std.sync.Channel.release(move commands)
+        }
+        assert std.sync.Shared.with_mutex(log, { text => text.clone() }) == "lost 0 network|"
+        std.sync.Shared.release_mutex(move log)
+    }
+}

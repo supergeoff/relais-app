@@ -23,6 +23,8 @@ struct World {
     bodies: Vec<str> = []
     /// Keys whose next request is refused.
     refused: Vec<str> = []
+    /// How long a request of each key takes.
+    slow: Map<str, i64> = Map.new()
     elapsed: i64 = 0
     offline_until: i64 = 0
     ids: u64 = 0
@@ -35,6 +37,7 @@ shareable service Server {
     /// The replies of one "METHOD /path", in order; the last one stays.
     fn plan(key: str, move steps: Vec<Step>);
     fn refuse_once(key: str);
+    fn slow(key: str, ms: i64);
     fn cut_until(ms: i64);
     fn expire();
     fn lives_in(zone: str, offset_s: i64);
@@ -104,6 +107,10 @@ layer Server.Fake: net.Http, net.Time, net.Pause, net.Ids, account.Session, Serv
 
     fn refuse_once(key: str) { std.sync.Shared.with_mutex(world, { mut w => w.refused.push(key.clone()) }) }
 
+    fn slow(key: str, ms: i64) {
+        std.sync.Shared.with_mutex(world, { mut w => w.slow.insert(key.clone(), ms) })
+    }
+
     fn cut_until(ms: i64) { std.sync.Shared.with_mutex(world, { mut w => w.offline_until = ms }) }
 
     fn expire() { std.sync.Shared.with_mutex(world, { mut w => w.expired = true }) }
@@ -167,6 +174,7 @@ fn serve(mut w: World, request: net.Request) -> Step {
         .Some(body) => body.clone(),
         .None => "",
     })
+    w.elapsed += w.slow.lookup(key) ?? 0
     if w.elapsed < w.offline_until { return .Lost }
     for i in 0..w.routes.len() {
         if w.routes[i].key != key { continue }
@@ -193,7 +201,7 @@ fn on(key: str, texts: Vec<str>) needs { Server } {
 }
 
 fn json(text: str) -> std.json.Value {
-    let .Some(value) = parsed(text) else {
+    let .Some(value) = net.read_json(text) else {
         assert false
         return .Null
     }

@@ -44,7 +44,10 @@ pub fn pcm_of(command: std.json.Value) -> Option<Vec<u8>> {
 }
 
 /// The server closes the call after any error it does not mark as harmless.
-fn is_fatal(e: std.json.Value) -> bool { compact(get(e, "fatal")) != "false" }
+fn is_fatal(e: std.json.Value) -> bool {
+    // As `JsonObject.isFatal` of the original: the string "false" is not fatal either.
+    std.text.lower(content(get(e, "fatal"))) != "false"
+}
 
 pub fn FakeRealtime.emit(mut r: FakeRealtime, e: std.json.Value) {
     let kind = value(e, "type")

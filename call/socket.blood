@@ -1,0 +1,147 @@
+/// The voice link over its WebSocket, in a task of its own.
+namespace call
+
+/// The server already knows this `User-Agent`, which OkHttp 5.3.2 sends.
+priv const USER_AGENT: str = "okhttp/5.3.2"
+priv const PATH: str = "/api/v1/audio/realtime"
+priv const CONNECT_MS: u64 = 10000
+priv const WRITE_MS: u64 = 10000
+/// How long a read waits before the commands are looked at again.
+priv const READ_MS: u64 = 10
+/// A block of sound may be large, and the original set no limit.
+priv const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
+
+fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
+
+/// The WebSocket address of the server, or nothing for cleartext that would leave this machine.
+fn socket_url(server: str) -> Option<str> {
+    if server.starts_with("https:") { return .Some("wss:${server[6..]}$PATH") }
+    if server.starts_with("http://127.0.0.1:") || server.starts_with("http://127.0.0.1/") {
+        return .Some("ws:${server[5..]}$PATH")
+    }
+    .None
+}
+
+/// What a failed opening means: a reply other than 101 is a refusal, with its status.
+fn opening_cause(error: http.WsConnError) -> Cause {
+    match error {
+        .Protocol(problem) => match problem {
+            .BadUpgrade { status, .. } =>
+                if status == 101 {
+                    lost(.Protocol)
+                } else {
+                    .Bridge { code: .Some(status.to_i64()), refusal: .None, loss: .Refused }
+                }
+            _ => lost(.Protocol)
+        }
+        .Transport(_) => lost(.Network)
+    }
+}
+
+fn reading_cause(error: http.WsConnError) -> Cause {
+    match error {
+        .Protocol(_) => lost(.Protocol)
+        .Transport(_) => lost(.Network)
+    }
+}
+
+fn close_cause(closed: http.WsClosed) -> Cause {
+    let code: Option<i64> = match closed {
+        .Clean(close) => match close {
+            .NoStatus => .Some(1005)
+            .Status { code, .. } => .Some(code.to_i64())
+        }
+        .Abnormal => .None
+    }
+    .Bridge { code, refusal: .None, loss: .Network }
+}
+
+/// Opens one voice link and keeps it until it is lost or `commands` is closed. What the server says is given
+/// to `said`, in its order; `.Lost` is the last thing said. Closing `commands` once the call is ready closes
+/// the link with code 1000; before that, the link is just cut and nothing is said.
+pub fn run_link(auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(url) = socket_url(auth.server) else {
+        said(.Lost { cause: lost(.Network) })
+        return
+    }
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
+    let config = http.WsDialConfig {
+        allow_insecure: url.starts_with("ws:"),
+        allow_private_ips: true,
+        connect_timeout_ms: CONNECT_MS,
+        client: limits,
+    }
+    provide { http.DnsLookup } {
+        try {
+            let conn = http.WsConn.connect(url, [("User-Agent", USER_AGENT)], .None, config)?
+            carry(move conn, auth, commands, said)
+        } catch {
+            error => if !commands.is_closed() { said(.Lost { cause: opening_cause(error) }) },
+        }
+    }
+}
+
+/// The life of an open socket.
+fn carry(move conn: http.WsConn, auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let outcome: Result<bool, Cause> = try {
+        Result<bool, Cause>.Ok(pump(mut conn, auth, commands, said)?)
+    } catch {
+        cause => Result<bool, Cause>.Err(cause),
+    }
+    match outcome {
+        .Ok(ready) => if ready { conn.close(.Status { code: 1000, reason: "" }, WRITE_MS) } else { conn.abort() }
+        .Err(cause) => {
+            if !commands.is_closed() { said(.Lost { cause }) }
+            conn.close(.Status { code: 1000, reason: "" }, 1000)
+        }
+    }
+}
+
+/// Carries commands and what is said until `commands` is closed. True when the server was ready by then.
+fn pump(mut conn: http.WsConn, auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ()) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Cause } {
+    let listener = Listener.new()
+    let ready = false
+    if !commands.is_closed() { send(mut conn, auth.first_message())? }
+    loop {
+        // The caller has no command to send before the server is ready.
+        loop {
+            match commands.try_recv() {
+                .Ok(command) => send(mut conn, command.to_json())?
+                .Err(.Empty) => break
+                .Err(.Closed) => return ready
+            }
+        }
+        let read: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(after_ms(READ_MS))
+        let event: Option<http.WsEvent> = match move read {
+            .Ok(found) => found.clone()
+            .Err(.Transport(.Timeout)) => continue
+            .Err(error) => fail reading_cause(error)
+        }
+        let .Some(found) = event else { fail lost(.Network) }
+        match found {
+            .Message(.Text(text)) => {
+                if listener.received(text) is .Some(heard) {
+                    match heard {
+                        .Lost { cause } => fail cause
+                        .Ready { ready: opened } => {
+                            ready = true
+                            said(.Ready { ready: Ready { model: opened.model.clone(), voice: opened.voice.clone() } })
+                        }
+                        .Message { event: message } => said(.Message { event: message.clone() })
+                    }
+                }
+            }
+            .Closed(closed) => fail close_cause(closed)
+            _ => {}
+        }
+    }
+}
+
+fn send(mut conn: http.WsConn, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Cause } {
+    let sent: Result<(), http.WsConnError> = try conn.send_text(text, after_ms(WRITE_MS))
+    if sent is .Err(error) { fail reading_cause(error) }
+}

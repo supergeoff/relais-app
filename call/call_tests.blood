@@ -1,0 +1,961 @@
+/// The port of `CallTest` and `InterruptTest`: the call over a false host, in virtual time.
+namespace call
+
+@derive(Copy)
+priv struct Timer { at: i64, id: u64 }
+
+/// What the host owes the call for one opening.
+@derive(Copy)
+priv struct Opening { link: u64, refusal: Option<Cause> }
+
+/// A call whose effects are kept. A link is ready at once, unless `gated` or one of `refusals` remains.
+priv struct Rig {
+    call: Call
+    now: i64 = 0
+    gated: bool = false
+    refusals: Vec<Cause> = []
+    timers: Vec<Timer> = []
+    due: Vec<Opening> = []
+    opened_at: Vec<i64> = []
+    links: Vec<u64> = []
+    closed: Vec<u64> = []
+    /// Every command, as the server receives it.
+    sent: Vec<str> = []
+    voice: Vec<Vec<u8>> = []
+    events: Vec<CallEvent> = []
+    taken: Vec<(u64, Take)> = []
+}
+
+fn rig() -> Rig { Rig { call: Call.new() } }
+
+fn Rig.at(r: Rig) -> net.Now { net.Now { wall_ms: r.now, ticks_ms: r.now } }
+
+fn Rig.apply(mut r: Rig, effects: Vec<Effect>) {
+    for effect in effects {
+        match effect {
+            .Open { link } => {
+                r.opened_at.push(r.now)
+                r.links.push(link)
+                let refusal: Option<Cause> = .None
+                if !r.refusals.is_empty() {
+                    r.refusals.reverse()
+                    refusal = (try r.refusals.pop()).ok()
+                    r.refusals.reverse()
+                }
+                r.due.push(Opening { link, refusal })
+            }
+            .Send { command, .. } => {
+                if command is .Append { pcm24k } { r.voice.push(pcm24k.clone()) }
+                r.sent.push(command.to_json())
+            }
+            .Close { link } => r.closed.push(link)
+            .After { ms, id } => r.timers.push(Timer { at: r.now + ms, id })
+            .Tell { event } => r.events.push(event.clone())
+            .Taken { ticket, take } => r.taken.push((ticket, take.clone()))
+        }
+    }
+}
+
+/// Answers the openings that are due.
+fn Rig.run(mut r: Rig) {
+    while !r.gated && !r.due.is_empty() {
+        let opening: Opening = std.mem.replace(mut r.due[0], Opening { link: 0, refusal: .None })
+        r.due.retain({ o => o.link != 0 })
+        let out: Vec<Effect> = []
+        match opening.refusal {
+            .Some(cause) => r.call.step(.Refused { link: opening.link, cause }, r.at(), mut out)
+            .None => r.call.step(.Ready { link: opening.link, ready: Ready { model: "m", voice: "v" } }, r.at(), mut out)
+        }
+        r.apply(out)
+    }
+}
+
+fn Rig.pass(mut r: Rig, millis: i64) {
+    let until = r.now + millis
+    r.run()
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..r.timers.len() {
+            if r.timers[i].at <= until && (next is .None || r.timers[i].at < r.timers[next ?? 0].at) { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        let at = r.timers[i].at
+        let id = r.timers[i].id
+        r.timers.retain({ t => t.id != id })
+        r.now = at
+        let out: Vec<Effect> = []
+        r.call.step(.Timer { id }, r.at(), mut out)
+        r.apply(out)
+        r.run()
+    }
+    r.now = until
+}
+
+fn Rig.last_link(r: Rig) -> u64 { r.links[r.links.len() - 1] }
+
+/// The server says this.
+fn Rig.server(mut r: Rig, json: str) {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json)
+    let event: std.json.Value = match move parsed {
+        .Ok(value) => move value
+        .Err(_) => .Null
+    }
+    assert event.is_object()
+    let out: Vec<Effect> = []
+    r.call.step(.Message { link: r.last_link(), event }, r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.started(mut r: Rig, id: str) { r.server("{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"$id\"}") }
+
+fn Rig.stopped(mut r: Rig, id: str) { r.server("{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"$id\"}") }
+
+fn Rig.transcribed(mut r: Rig, id: str, text: str) {
+    r.server("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"$id\",\"transcript\":\"$text\"}")
+}
+
+fn Rig.failed_transcription(mut r: Rig, id: str) {
+    r.server("{\"type\":\"conversation.item.input_audio_transcription.failed\",\"item_id\":\"$id\"}")
+}
+
+fn Rig.hear(mut r: Rig, id: str, text: str) {
+    r.started(id)
+    r.stopped(id)
+    r.transcribed(id, text)
+}
+
+fn Rig.created(mut r: Rig, id: str, item: str) {
+    r.server("{\"type\":\"response.created\",\"response\":{\"id\":\"$id\",\"metadata\":{\"input_item_id\":\"$item\"}}}")
+}
+
+/// `millis` of sound of a response, then its transcript.
+fn Rig.speak(mut r: Rig, id: str, millis: u64) {
+    let delta = std.enc.base64_str(Vec.filled(millis * 48, 0u8).view_of(), .Standard)
+    r.server("{\"type\":\"response.output_audio.delta\",\"response_id\":\"$id\",\"item_id\":\"s-$id\",\"content_index\":0,\"delta\":\"$delta\"}")
+    r.server("{\"type\":\"response.output_audio_transcript.done\",\"response_id\":\"$id\",\"item_id\":\"s-$id\",\"transcript\":\"answer\"}")
+}
+
+fn Rig.done(mut r: Rig, id: str) {
+    r.server("{\"type\":\"response.done\",\"response\":{\"id\":\"$id\",\"status\":\"completed\"}}")
+}
+
+fn Rig.function(mut r: Rig, id: str, name: str, call_id: str, arguments: str) {
+    r.server("{\"type\":\"response.output_item.done\",\"response_id\":\"$id\",\"item\":{\"type\":\"function_call\",\"status\":\"completed\",\"name\":\"$name\",\"call_id\":\"$call_id\",\"arguments\":\"$arguments\"}}")
+}
+
+fn Rig.delegate(mut r: Rig, id: str, call_id: str) {
+    r.function(id, "generate_chat_completion", call_id, "{\\\"request\\\":\\\"look it up\\\",\\\"other\\\":1}")
+}
+
+fn Rig.lose(mut r: Rig, cause: Cause) {
+    let out: Vec<Effect> = []
+    r.call.step(.Lost { link: r.last_link(), cause }, r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.start(mut r: Rig) -> i64 {
+    let out: Vec<Effect> = []
+    let before = r.call.start_take(r.at(), mut out)
+    r.apply(out)
+    before
+}
+
+/// `millis` of microphone, every byte `value`.
+fn Rig.say(mut r: Rig, millis: u64, value: u8) {
+    let out: Vec<Effect> = []
+    r.call.audio(Vec.filled(millis * 32, value).view_of(), r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.talk(mut r: Rig, millis: u64) {
+    let _ = r.start()
+    r.say(millis, 1)
+    r.run()
+}
+
+fn Rig.end(mut r: Rig) -> u64 {
+    let out: Vec<Effect> = []
+    let ticket = r.call.end_take(r.at(), mut out)
+    r.apply(out)
+    ticket
+}
+
+fn Rig.result_of(r: Rig, ticket: u64) -> Option<Take> {
+    for found in r.taken {
+        if found.0 == ticket { return .Some(found.1.clone()) }
+    }
+    .None
+}
+
+fn understood_as(text: str, id: str) -> Take { .Understood { text: text.clone(), last_item_id: id.clone() } }
+
+/// A take of one segment, transcribed at once.
+fn Rig.understood(mut r: Rig, id: str, text: str) {
+    r.talk(200)
+    r.hear(id, text)
+    let ticket = r.end()
+    r.pass(800)
+    assert r.result_of(ticket) == .Some(understood_as(text, id))
+}
+
+fn Rig.respond(mut r: Rig, id: str) -> bool {
+    let out: Vec<Effect> = []
+    let answer = r.call.respond(id, r.at(), mut out)
+    r.apply(out)
+    answer
+}
+
+fn Rig.result(mut r: Rig, call_id: str, answer: str, speak: bool) {
+    let out: Vec<Effect> = []
+    r.call.result(call_id, "completed", answer, speak, r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.idle(mut r: Rig, id: str) {
+    let out: Vec<Effect> = []
+    r.call.playback_idle(id, r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.mute(mut r: Rig, id: str, samples: i64) { r.call.mute(.Some(id.clone()), samples, r.at()) }
+
+fn Rig.interrupt(mut r: Rig) {
+    let out: Vec<Effect> = []
+    r.call.interrupt(r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.announce(mut r: Rig, status: str) {
+    let out: Vec<Effect> = []
+    r.call.announce(status, r.at(), mut out)
+    r.apply(out)
+}
+
+fn Rig.discard(mut r: Rig) -> bool {
+    let out: Vec<Effect> = []
+    let closed = r.call.discard(r.at(), mut out)
+    r.apply(out)
+    closed
+}
+
+fn Rig.close(mut r: Rig) {
+    let out: Vec<Effect> = []
+    r.call.close(r.at(), mut out)
+    r.apply(out)
+}
+
+/// The types of the commands other than sound and pings.
+fn Rig.kinds(r: Rig) -> Vec<str> {
+    let out: Vec<str> = []
+    for command in r.sent {
+        let kind: view str = command[9..]
+        let name = kind[..kind.find("\"") ?? 0].clone()
+        if name != "input_audio_buffer.append" && name != "bridge.ping" { out.push(name) }
+    }
+    out
+}
+
+fn Rig.count(r: Rig, command: str) -> u64 {
+    let n: u64 = 0
+    for sent in r.sent {
+        if sent.contains(command) { n += 1 }
+    }
+    n
+}
+
+fn Rig.voice_bytes(r: Rig, value: u8) -> u64 {
+    let n: u64 = 0
+    for block in r.voice {
+        for byte in block {
+            if byte == value { n += 1 }
+        }
+    }
+    n
+}
+
+/// Blocks of 200 ms of silence.
+fn Rig.silences(r: Rig) -> u64 {
+    let n: u64 = 0
+    for block in r.voice {
+        if block.len() == 9600 && block[0] == 0 && block[9599] == 0 { n += 1 }
+    }
+    n
+}
+
+fn Rig.closes(r: Rig) -> Vec<Option<Cause>> {
+    let out: Vec<Option<Cause>> = []
+    for event in r.events {
+        if event is .Closed { cause } { out.push(cause) }
+    }
+    out
+}
+
+fn Rig.has(r: Rig, wanted: CallEvent) -> bool {
+    for event in r.events {
+        if event == wanted { return true }
+    }
+    false
+}
+
+fn network() -> Option<Cause> { .Some(.Bridge { code: .None, refusal: .None, loss: .Network }) }
+
+fn timeout() -> Option<Cause> { .Some(.Bridge { code: .None, refusal: .None, loss: .Timeout }) }
+
+fn protocol() -> Option<Cause> { .Some(.Bridge { code: .None, refusal: .None, loss: .Protocol }) }
+
+test "R-209 R-214 R-216 voice spoken before the call is ready is kept and sent in blocks of 40 ms" {
+    let r = rig()
+    r.gated = true
+    r.talk(1000)
+    assert r.voice.is_empty()
+    r.gated = false
+    r.run()
+    assert r.voice.len() == 24
+    for block in r.voice { assert block.len() == 1920 }
+    r.hear("a", "x")
+    let _ = r.end()
+    r.pass(800)
+    assert r.voice[24].len() == 1918
+    r.talk(200)
+    assert r.links.len() == 1
+}
+
+test "R-215 a block of an odd size is ignored" {
+    let r = rig()
+    r.talk(200)
+    let out: Vec<Effect> = []
+    r.call.audio([1u8, 2u8, 3u8], r.at(), mut out)
+    assert out.is_empty()
+}
+
+test "R-216 voice kept before ready is bounded and a partial take is not used" {
+    let r = rig()
+    r.gated = true
+    r.talk(31000)
+    r.gated = false
+    r.run()
+    let kept: u64 = 0
+    for block in r.voice { kept += block.len() }
+    assert kept == 30 * 48000
+    r.hear("a", "the beginning")
+    let ticket = r.end()
+    r.pass(800)
+    assert r.result_of(ticket) == .Some(.Unavailable)
+}
+
+test "R-217 R-219 on a slow opening the second take waits for the result of the first" {
+    let r = rig()
+    r.gated = true
+    let _ = r.start()
+    r.say(200, 1)
+    let first = r.end()
+    let _ = r.start()
+    r.say(200, 2)
+    let second = r.end()
+    r.gated = false
+    r.run()
+    assert r.voice_bytes(2) == 0
+    r.hear("a", "first")
+    r.pass(400)
+    assert r.silences() == 10
+    assert r.voice_bytes(2) == 0
+    r.pass(400)
+    assert r.result_of(first) == .Some(understood_as("first", "a"))
+    assert r.voice_bytes(2) > 0
+    r.hear("b", "second")
+    r.pass(800)
+    assert r.result_of(second) == .Some(understood_as("second", "b"))
+}
+
+test "R-218 R-219 2 s of silence leave at once and the take ends after 800 ms" {
+    let r = rig()
+    r.talk(200)
+    r.hear("a", "hello")
+    let ticket = r.end()
+    assert r.silences() == 10
+    r.pass(700)
+    assert r.result_of(ticket) == .None
+    r.pass(100)
+    assert r.result_of(ticket) is .Some(_)
+    r.pass(2000)
+    assert r.silences() == 10
+}
+
+test "R-218 R-225 while a segment stays open silence goes on at the real pace, 3 s at most" {
+    let r = rig()
+    r.talk(200)
+    r.started("a")
+    let ticket = r.end()
+    r.pass(200)
+    assert r.silences() == 11
+    r.pass(200)
+    assert r.silences() == 12
+    r.pass(5000)
+    assert r.silences() == 15
+    r.transcribed("a", "at last")
+    assert r.result_of(ticket) is .Some(.Understood { .. })
+}
+
+test "R-219 a segment detected after send is part of the take" {
+    let r = rig()
+    r.talk(200)
+    let ticket = r.end()
+    r.pass(600)
+    r.started("a")
+    r.pass(600)
+    r.stopped("a")
+    r.transcribed("a", "late words")
+    r.pass(50)
+    assert r.result_of(ticket) == .None
+    r.pass(100)
+    assert r.result_of(ticket) == .Some(understood_as("late words", "a"))
+}
+
+test "R-220 R-223 nothing heard is not understood after one second and a half" {
+    let r = rig()
+    r.talk(200)
+    let ticket = r.end()
+    r.pass(1400)
+    assert r.result_of(ticket) == .None
+    r.pass(100)
+    assert r.result_of(ticket) == .Some(.NotUnderstood)
+}
+
+test "R-221 R-240 a transcription that takes more than 15 s closes the call" {
+    let r = rig()
+    r.talk(200)
+    r.hear("a", "half")
+    r.started("b")
+    let ticket = r.end()
+    r.pass(14900)
+    assert r.result_of(ticket) == .None
+    r.pass(100)
+    assert r.result_of(ticket) == .Some(.Unavailable)
+    assert r.closes() == [timeout()]
+    assert r.closed.len() == 1
+}
+
+test "R-222 segments are joined in the order of the microphone" {
+    let r = rig()
+    r.talk(200)
+    r.started("a")
+    r.stopped("a")
+    r.started("b")
+    r.stopped("b")
+    r.transcribed("b", "  the second half\u{a0}")
+    let ticket = r.end()
+    r.pass(1000)
+    assert r.result_of(ticket) == .None
+    r.transcribed("a", "the first half")
+    assert r.result_of(ticket) == .Some(understood_as("the first half the second half", "b"))
+    assert r.kinds().is_empty()
+}
+
+test "R-223 empty and failed segments" {
+    let r = rig()
+    r.talk(200)
+    r.hear("a", "")
+    let empty = r.end()
+    r.pass(800)
+    assert r.result_of(empty) == .Some(.NotUnderstood)
+    r.talk(200)
+    r.started("b")
+    r.stopped("b")
+    r.failed_transcription("b")
+    let failed = r.end()
+    r.pass(800)
+    assert r.result_of(failed) == .Some(.NotUnderstood)
+    r.talk(200)
+    r.hear("c", "half")
+    r.started("d")
+    r.failed_transcription("d")
+    let partial = r.end()
+    r.pass(800)
+    assert r.result_of(partial) == .Some(.Unavailable)
+}
+
+test "R-224 a segment started after the take gets silence and ends the call if it stays open" {
+    let r = rig()
+    r.understood("a", "one")
+    let before = r.silences()
+    r.started("late")
+    r.pass(150)
+    assert r.silences() == before + 10
+    r.pass(2750)
+    assert r.silences() == before + 15
+    assert r.closes().is_empty()
+    r.pass(200)
+    assert r.closes() == [timeout()]
+    assert r.silences() == before + 15
+}
+
+test "R-224 the voice of a new take waits for the end of a late segment" {
+    let r = rig()
+    r.understood("a", "one")
+    r.started("late")
+    let _ = r.start()
+    r.say(200, 2)
+    r.pass(500)
+    assert r.voice_bytes(2) == 0
+    r.stopped("late")
+    assert r.voice_bytes(2) > 0
+    r.transcribed("late", "noise")
+    r.hear("b", "two")
+    let ticket = r.end()
+    r.pass(800)
+    assert r.result_of(ticket) == .Some(understood_as("two", "b"))
+}
+
+test "R-217 R-224 a take held behind an open segment gets no silence of its own" {
+    let r = rig()
+    r.talk(200)
+    r.started("a")
+    let _ = r.end()
+    let _ = r.start()
+    r.say(200, 2)
+    let second = r.end()
+    r.pass(5000)
+    assert r.silences() == 15
+    assert r.result_of(second) == .None
+}
+
+test "R-225 R-226 a ping leaves every 10 s and a silent server ends the call after 45" {
+    let r = rig()
+    r.talk(200)
+    for _ in 0..6 {
+        r.pass(10000)
+        r.server("{\"type\":\"bridge.pong\"}")
+    }
+    assert r.count("bridge.ping") == 6
+    assert r.closes().is_empty()
+    r.pass(45000)
+    assert r.closes().is_empty()
+    r.pass(100)
+    assert r.closes() == [network()]
+}
+
+test "R-227 responses are asked one at a time and the next waits for the end of the sound" {
+    let r = rig()
+    r.understood("a", "one")
+    r.understood("b", "two")
+    assert r.respond("a")
+    assert r.respond("b")
+    assert r.kinds() == ["bridge.respond"]
+    r.created("r1", "a")
+    r.speak("r1", 10)
+    r.done("r1")
+    assert r.kinds().len() == 1
+    r.idle("r1")
+    assert r.kinds().len() == 2
+    assert r.has(.ResponseStarted { response_id: "r1", item_id: .Some("a"), call_id: .None, requested: true })
+}
+
+test "R-227 a response nobody asked for blocks the queue until it ends" {
+    let r = rig()
+    r.understood("a", "one")
+    r.server("{\"type\":\"response.created\",\"response\":{\"id\":\"auto\"}}")
+    assert r.respond("a")
+    assert r.kinds().is_empty()
+    r.done("auto")
+    assert r.kinds() == ["bridge.respond"]
+    assert r.has(.ResponseStarted { response_id: "auto", item_id: .None, call_id: .None, requested: false })
+}
+
+test "R-227 no response is asked while a take is open or awaits its result, or a segment is transcribed" {
+    let r = rig()
+    r.understood("a", "one")
+    r.talk(200)
+    assert r.respond("a")
+    let ticket = r.end()
+    r.pass(500)
+    assert r.kinds().is_empty()
+    r.pass(1000)
+    assert r.result_of(ticket) == .Some(.NotUnderstood)
+    assert r.kinds() == ["bridge.respond"]
+    r.created("r1", "a")
+    r.done("r1")
+    r.understood("b", "two")
+    r.started("noise")
+    assert r.respond("b")
+    assert r.count("bridge.respond") == 1
+    r.stopped("noise")
+    r.transcribed("noise", "")
+    assert r.count("bridge.respond") == 2
+}
+
+test "R-228 two requests for one take send one, the newest replaces the unsent ones" {
+    let r = rig()
+    r.understood("a", "one")
+    r.understood("b", "two")
+    r.understood("c", "three")
+    assert r.respond("a")
+    assert r.respond("a")
+    assert r.respond("b")
+    assert r.respond("c")
+    r.created("r1", "a")
+    r.done("r1")
+    assert r.count("bridge.respond") == 2
+    assert r.count("\"item_id\":\"c\"") == 1
+}
+
+test "R-228 respond says no for an unknown take or a closed call" {
+    let r = rig()
+    r.understood("a", "one")
+    assert r.call.knows("a")
+    assert !r.respond("never")
+    r.close()
+    assert !r.respond("a")
+    assert !r.call.knows("a")
+}
+
+test "R-213 R-229 the conversation is sent first when ready, then only when it changed, within its bounds" {
+    let r = rig()
+    let long: str = ""
+    for _ in 0..40000 { long.push("x") }
+    r.call.context = [webui.Line { role: "user", content: long }, webui.Line { role: "assistant", content: "earlier" }]
+    r.gated = true
+    r.talk(200)
+    r.gated = false
+    r.run()
+    assert r.sent[0].starts_with("{\"type\":\"bridge.context\"")
+    // 32 000 characters of the long line, and the short one.
+    assert r.sent[0].len() > 32000 && r.sent[0].len() < 32200
+    r.hear("a", "one")
+    let _ = r.end()
+    r.pass(800)
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.done("r1")
+    r.understood("b", "two")
+    r.call.context.push(webui.Line { role: "user", content: "later" })
+    assert r.respond("b")
+    assert r.kinds() == ["bridge.context", "bridge.respond", "bridge.context", "bridge.respond"]
+}
+
+test "R-229 the context keeps 100 lines and 64 000 characters" {
+    let r = rig()
+    for i in 0..101 { r.call.context.push(webui.Line { role: "user", content: "line$i" }) }
+    r.talk(200)
+    assert !r.sent[0].contains("\"line0\"")
+    assert r.sent[0].contains("\"line1\"")
+    let wide: str = ""
+    for _ in 0..32000 { wide.push("y") }
+    let other = rig()
+    other.call.context = [webui.Line { role: "user", content: "gone" }, webui.Line { role: "user", content: wide.clone() }, webui.Line { role: "user", content: wide }]
+    other.talk(200)
+    assert !other.sent[0].contains("gone")
+}
+
+test "R-230 a delegated result is cut, sent once and spoken after the response" {
+    let r = rig()
+    r.understood("a", "question")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.delegate("r1", "call-1")
+    assert r.has(.FunctionRequested { response_id: "r1", call_id: "call-1", item_id: .Some("a"), request: "look it up" })
+    let long: str = ""
+    for _ in 0..100001 { long.push("z") }
+    r.result("call-1", long, true)
+    r.result("call-1", "twice", true)
+    assert r.kinds() == ["bridge.respond", "bridge.result"]
+    assert r.sent[r.sent.len() - 1].len() > 100000 && r.sent[r.sent.len() - 1].len() < 100100
+    r.done("r1")
+    assert r.sent[r.sent.len() - 1] == "{\"type\":\"bridge.respond\",\"call_id\":\"call-1\"}"
+}
+
+test "R-230 a result replaces the announcement still waiting, and one not to be spoken asks nothing" {
+    let r = rig()
+    r.understood("a", "question")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.delegate("r1", "call-1")
+    r.announce("approval")
+    r.result("call-1", "done", false)
+    r.done("r1")
+    assert r.kinds() == ["bridge.respond", "bridge.result"]
+}
+
+test "R-231 R-232 R-233 mute then interrupt cancels and truncates at the heard position" {
+    let r = rig()
+    r.understood("a", "words")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.speak("r1", 500)
+    r.mute("r1", 4800)
+    r.mute("r1", 9600)
+    assert r.kinds() == ["bridge.respond"]
+    r.interrupt()
+    assert r.sent[r.sent.len() - 2] == "{\"type\":\"response.cancel\",\"response_id\":\"r1\"}"
+    assert r.sent[r.sent.len() - 1] == "{\"type\":\"conversation.item.truncate\",\"item_id\":\"s-r1\",\"content_index\":0,\"audio_end_ms\":200}"
+    assert r.has(.Interrupted { response_id: "r1" })
+    let before = r.events.len()
+    let delta = std.enc.base64_str([0u8, 0u8], .Standard)
+    r.server("{\"type\":\"response.output_audio.delta\",\"response_id\":\"r1\",\"item_id\":\"s-r1\",\"delta\":\"$delta\"}")
+    // Only the reception of the event is told: its sound is dropped.
+    assert r.events.len() == before + 1
+}
+
+test "R-233 the position is never beyond the sound received, and an old mute truncates nothing" {
+    let r = rig()
+    r.understood("a", "words")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.speak("r1", 100)
+    r.done("r1")
+    r.mute("r1", 1000000)
+    r.interrupt()
+    assert r.kinds() == ["bridge.respond", "conversation.item.truncate"]
+    assert r.sent[r.sent.len() - 1].contains("\"audio_end_ms\":100}")
+    r.understood("b", "more")
+    assert r.respond("b")
+    r.created("r2", "b")
+    r.speak("r2", 100)
+    r.mute("r2", 100)
+    r.pass(1001)
+    r.interrupt()
+    assert r.count("response.cancel") == 1
+    assert r.count("conversation.item.truncate") == 1
+}
+
+test "R-232 a cancellation waits for the response to be created" {
+    let r = rig()
+    r.understood("a", "words")
+    assert r.respond("a")
+    r.interrupt()
+    assert r.kinds() == ["bridge.respond"]
+    r.created("r1", "a")
+    assert r.kinds() == ["bridge.respond", "response.cancel"]
+}
+
+test "R-234 an announcement is asked once and never truncated" {
+    let r = rig()
+    r.understood("a", "words")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.announce("approval")
+    r.announce("approval")
+    r.done("r1")
+    assert r.count("bridge.status") == 1
+    r.server("{\"type\":\"response.created\",\"response\":{\"id\":\"s1\"}}")
+    r.speak("s1", 100)
+    r.mute("s1", 100)
+    r.interrupt()
+    assert r.kinds() == ["bridge.respond", "bridge.status", "response.cancel"]
+}
+
+test "R-235 an interruption drops what waits to be said but not the answer to a take" {
+    let r = rig()
+    r.understood("a", "question")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.delegate("r1", "call-1")
+    r.done("r1")
+    r.talk(200)
+    r.result("call-1", "done", true)
+    r.announce("working")
+    assert r.respond("a")
+    r.interrupt()
+    r.hear("b", "noise")
+    let _ = r.end()
+    r.pass(800)
+    assert r.kinds() == ["bridge.respond", "bridge.result"]
+    r.created("x", "a")
+    r.done("x")
+    assert r.respond("b")
+    r.interrupt()
+    r.created("r2", "b")
+    assert r.count("\"item_id\":\"b\"") == 1
+}
+
+test "R-236 a gesture is unavailable, and alone it is followed by a request to go on" {
+    let r = rig()
+    r.understood("a", "wave")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.function("r1", "play_animation", "gesture-1", "{}")
+    r.done("r1")
+    assert r.kinds() == ["bridge.respond", "bridge.animation.result", "bridge.animation.respond"]
+    assert r.count("\"status\":\"unavailable\"") == 1
+    assert r.has(.ResponseDone { response_id: "r1", status: "completed", continues: true })
+}
+
+test "R-237 R-239 arguments without a request are a protocol loss" {
+    let r = rig()
+    r.talk(200)
+    r.function("r1", "generate_chat_completion", "c", "{}")
+    assert r.closes() == [protocol()]
+}
+
+test "R-238 discard behind a sent take forgets only the new one" {
+    let r = rig()
+    r.talk(200)
+    r.started("a")
+    r.stopped("a")
+    let first = r.end()
+    let _ = r.start()
+    r.say(200, 2)
+    let second = r.end()
+    assert !r.discard()
+    assert r.result_of(second) == .Some(.Unavailable)
+    assert r.closed.is_empty()
+    r.transcribed("a", "first")
+    r.pass(1000)
+    assert r.result_of(first) is .Some(.Understood { .. })
+    assert r.voice_bytes(2) == 0
+}
+
+test "R-238 discard without an earlier take closes the call and the next one is new" {
+    let r = rig()
+    r.talk(200)
+    r.started("a")
+    let ticket = r.end()
+    assert r.discard()
+    assert r.result_of(ticket) == .Some(.Unavailable)
+    assert r.closes() == [.None]
+    assert r.closed == [r.links[0]]
+    r.talk(200)
+    assert r.links.len() == 2
+}
+
+test "R-238 discard during the opening sends nothing" {
+    let r = rig()
+    r.gated = true
+    r.talk(200)
+    assert r.discard()
+    r.gated = false
+    r.run()
+    assert r.sent.is_empty()
+    assert r.closed.len() == 1
+}
+
+test "R-239 an incomplete event is a protocol loss and an unknown type is ignored" {
+    let r = rig()
+    r.talk(200)
+    r.server("{\"type\":\"something.new\"}")
+    assert r.closes().is_empty()
+    assert r.has(.Received { kind: "something.new" })
+    r.server("{\"type\":\"input_audio_buffer.speech_started\"}")
+    assert r.closes() == [protocol()]
+    let odd: Vec<str> = [
+        "{}",
+        "{\"type\":\"response.created\",\"response\":3}",
+        "{\"type\":\"response.output_audio.delta\",\"response_id\":\"r\",\"item_id\":\"i\",\"delta\":\"!!\"}",
+    ]
+    for event in odd {
+        let other = rig()
+        other.talk(200)
+        other.server(event)
+        assert other.closes() == [protocol()]
+    }
+}
+
+test "R-240 a lost connection ends the take, after what was heard of a response" {
+    let r = rig()
+    r.understood("a", "words")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.server("{\"type\":\"response.output_audio_transcript.delta\",\"response_id\":\"r1\",\"item_id\":\"i\",\"delta\":\"Half \"}")
+    r.server("{\"type\":\"response.output_audio_transcript.delta\",\"response_id\":\"r1\",\"item_id\":\"i\",\"delta\":\"a\"}")
+    r.talk(200)
+    r.lose(.Bridge { code: .Some(1006), refusal: .None, loss: .Network })
+    let ticket = r.end()
+    assert r.result_of(ticket) == .Some(.Unavailable)
+    assert r.has(.Said { response_id: "r1", item_id: "i", text: "Half a" })
+    assert r.events[r.events.len() - 1] == .Closed { cause: .Some(.Bridge { code: .Some(1006), refusal: .None, loss: .Network }) }
+    assert r.call.closings == 1
+    assert r.start() == 1
+}
+
+test "R-240 a cut transcript is still reported" {
+    let r = rig()
+    r.understood("a", "words")
+    assert r.respond("a")
+    r.created("r1", "a")
+    r.server("{\"type\":\"response.output_audio_transcript.delta\",\"response_id\":\"r1\",\"item_id\":\"i\",\"delta\":\"Half a\"}")
+    r.done("r1")
+    assert r.has(.Said { response_id: "r1", item_id: "i", text: "Half a" })
+}
+
+test "R-203 R-204 only a fatal error closes the call, and it keeps its category" {
+    let soft: Vec<str> = ["false", "\"false\""]
+    for fatal in soft {
+        let r = rig()
+        r.talk(200)
+        r.server("{\"type\":\"bridge.error\",\"fatal\":$fatal}")
+        assert r.has(.Warning)
+        assert r.closes().is_empty()
+    }
+    let sentences: Vec<(str, Refusal)> = [
+        ("Voice provider rejected a request", .RequestRefused),
+        ("Call authorization expired", .Expired),
+        ("Call session expired. Start a new call.", .Expired),
+        ("Call permission revoked", .Expired),
+        ("Voice provider connection closed", .ProviderLost),
+        ("something else", .Other),
+    ]
+    for sentence in sentences {
+        let r = rig()
+        r.talk(200)
+        r.server("{\"type\":\"bridge.error\",\"message\":\"${sentence.0}\"}")
+        assert r.closes() == [.Some(.Bridge { code: .None, refusal: .Some(sentence.1), loss: .Refused })]
+    }
+}
+
+test "R-210 R-212 a refused call is tried three times in 6 s, each try asking to open again" {
+    let r = rig()
+    let lost_network: Cause = .Bridge { code: .None, refusal: .None, loss: .Network }
+    r.refusals = [lost_network, lost_network, lost_network]
+    r.talk(200)
+    let ticket = r.end()
+    r.pass(10000)
+    assert r.opened_at == [0, 2000, 6000]
+    assert r.links[0] != r.links[1] && r.links[1] != r.links[2]
+    assert r.result_of(ticket) == .Some(.Unavailable)
+    assert r.closed == r.links
+    assert r.closes() == [network()]
+}
+
+test "R-211 an expired session and a lasting refusal are not tried again" {
+    let causes: Vec<Cause> = [
+        .Net { problem: .SessionExpired },
+        .SeveralModels,
+        .Bridge { code: .None, refusal: .Some(.Disabled), loss: .Refused },
+        .Bridge { code: .None, refusal: .Some(.NotAllowed), loss: .Refused },
+        .Bridge { code: .None, refusal: .Some(.Model), loss: .Refused },
+        .Bridge { code: .None, refusal: .Some(.Setup), loss: .Refused },
+    ]
+    for cause in causes {
+        let r = rig()
+        r.refusals = [cause]
+        r.talk(200)
+        r.pass(10000)
+        assert r.links.len() == 1
+        assert r.closes() == [.Some(cause)]
+    }
+}
+
+test "R-210 the opening takes 25 s at most" {
+    let r = rig()
+    r.gated = true
+    r.talk(200)
+    r.pass(24900)
+    assert r.closes().is_empty()
+    r.pass(100)
+    assert r.closes() == [timeout()]
+    assert r.closed == r.links
+}
+
+test "R-210 the retries share the same 25 s and the last refusal is the cause" {
+    let r = rig()
+    let lost_network: Cause = .Bridge { code: .None, refusal: .None, loss: .Network }
+    r.refusals = [lost_network, lost_network]
+    r.talk(200)
+    r.pass(2000)
+    r.gated = true
+    r.pass(22900)
+    assert r.closes().is_empty()
+    r.pass(100)
+    assert r.links.len() == 3
+    assert r.closes() == [network()]
+    assert r.closed == r.links
+}

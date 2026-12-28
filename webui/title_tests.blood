@@ -85,3 +85,14 @@ test "R-151 R-154 a title chosen meanwhile is kept and every failure stays quiet
         assert Server.count(C) == 1
     }
 }
+
+test "R-153 the system model may write its JSON as Python does, or with a raw line break" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        assert titled_as("{'title': 'Ciel', 'emoji': None}") == "\"Ciel\""
+        assert titled_as("{\"title\": \"Deux\nlignes\"}") == r#""Deux\nlignes""#
+        untitled("{}", "{'title': 'Ciel'}")
+        on(TAGS, [wrote("{'tags': ['a', None, 'b\nc', True]}")])
+        title("c", "m", "Why?")
+        assert Server.bodies(TAG) == [r#"{"name":"a"}"#, r#"{"name":"b\nc"}"#]
+    }
+}

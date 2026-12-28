@@ -1,0 +1,163 @@
+/// Reads JSON as leniently as kotlinx does, which the original used for everything that the server, the
+/// account's settings or a model wrote.
+namespace net
+
+/// The value of a text, or nothing. Beyond strict JSON, a string may hold raw line breaks and control
+/// characters, and a bare word stands where a value does: `true` and `false` in any case are booleans, a number
+/// such as `+3` or `05` keeps its value, and any other word is `null`, as it is no string to the caller. An
+/// unpaired surrogate reads as `?`, as the JVM writes it. At least 256 levels of nesting are read.
+pub fn read_json(text: str) -> Option<std.json.Value> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '"' {
+            at = copy_string(mut out, text, at)
+        } else if delimits(byte) {
+            out.push_byte(byte)
+            at += 1
+        } else {
+            let end = at + 1
+            while end < text.len() && text.byte(end) != '"' && !delimits(text.byte(end)) { end += 1 }
+            push_word(mut out, text[at..end].clone())
+            at = end
+        }
+    }
+    try {
+        Option.Some(std.json.decode_value_bytes(out.view_of(), std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad {} => Option.None,
+    }
+}
+
+fn delimits(byte: u8) -> bool {
+    match byte {
+        ' ' | '\t' | '\r' | '\n' | ',' | ':' | '{' | '}' | '[' | ']' => true,
+        _ => false,
+    }
+}
+
+/// Copies the string that opens at `from` with its raw control characters escaped. Returns where it ends.
+/// Anything else that is wrong is left for the strict reader to refuse.
+fn copy_string(mut out: std.bytes.Bytes, text: str, from: u64) -> u64 {
+    out.push_byte('"')
+    let at = from + 1
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '"' {
+            out.push_byte('"')
+            return at + 1
+        }
+        if byte == '\\' {
+            at = copy_escape(mut out, text, at)
+        } else {
+            if byte < 32 {
+                out.push_str("\\u00")
+                out.push_byte(if byte < 16 { '0' } else { '1' })
+                out.push_byte("0123456789abcdef".byte((byte % 16).to_u64()))
+            } else {
+                out.push_byte(byte)
+            }
+            at += 1
+        }
+    }
+    at
+}
+
+fn copy_escape(mut out: std.bytes.Bytes, text: str, at: u64) -> u64 {
+    if surrogate(text, at) is .Some(high) {
+        if high && surrogate(text, at + 6) == .Some(false) {
+            for i in at..at + 12 { out.push_byte(text.byte(i)) }
+            return at + 12
+        }
+        out.push_byte('?')
+        return at + 6
+    }
+    out.push_byte('\\')
+    // A character of several bytes is left to the next step.
+    if at + 1 >= text.len() || text.byte(at + 1) >= 128 { return at + 1 }
+    out.push_byte(text.byte(at + 1))
+    at + 2
+}
+
+/// Whether the `\uXXXX` at `at` is half of a pair: true for the first half, false for the second.
+fn surrogate(text: str, at: u64) -> Option<bool> {
+    if at + 6 > text.len() || text.byte(at) != '\\' || text.byte(at + 1) != 'u' { return .None }
+    if std.text.ascii_lower(text.byte(at + 2)) != 'd' { return .None }
+    for i in at + 3..at + 6 {
+        if !is_hex(text.byte(i)) { return .None }
+    }
+    let second = std.text.ascii_lower(text.byte(at + 3))
+    if second == '8' || second == '9' || second == 'a' || second == 'b' {
+        Option.Some(true)
+    } else if second >= 'c' {
+        Option.Some(false)
+    } else {
+        Option.None
+    }
+}
+
+fn is_hex(byte: u8) -> bool {
+    let lower = std.text.ascii_lower(byte)
+    (lower >= '0' && lower <= '9') || (lower >= 'a' && lower <= 'f')
+}
+
+fn push_word(mut out: std.bytes.Bytes, word: str) {
+    for i in 0..word.len() {
+        // kotlinx refuses these outside a string: they stay as they are.
+        if word.byte(i) < 32 || word.byte(i) == '\\' {
+            out.push_str(word)
+            return
+        }
+    }
+    if std.text.eq_ignore_ascii_case(word, "true") {
+        out.push_str("true")
+    } else if std.text.eq_ignore_ascii_case(word, "false") {
+        out.push_str("false")
+    } else {
+        match number(word) {
+            .Some(value) => out.push_str(value),
+            .None => out.push_str("null"),
+        }
+    }
+}
+
+/// The JSON form of a number written with a sign, leading zeros or a bare point. A JSON number stays as it is.
+fn number(word: str) -> Option<str> {
+    let at: u64 = 0
+    let out: str = ""
+    if word.starts_with("-") { out.push("-") }
+    if word.starts_with("-") || word.starts_with("+") { at = 1 }
+    let whole = digits(word, at)
+    at += whole.len()
+    let fraction: str = ""
+    if at < word.len() && word.byte(at) == '.' {
+        fraction = digits(word, at + 1)
+        at += 1 + fraction.len()
+    }
+    if whole.is_empty() && fraction.is_empty() { return .None }
+    let zeros: u64 = 0
+    while zeros + 1 < whole.len() && whole.byte(zeros) == '0' { zeros += 1 }
+    if whole.is_empty() { out.push("0") } else { out.push(whole[zeros..]) }
+    if !fraction.is_empty() {
+        out.push(".")
+        out.push(fraction)
+    }
+    if at < word.len() && std.text.ascii_lower(word.byte(at)) == 'e' {
+        let from = at
+        at += 1
+        if at < word.len() && (word.byte(at) == '+' || word.byte(at) == '-') { at += 1 }
+        let power = digits(word, at)
+        if power.is_empty() { return .None }
+        at += power.len()
+        out.push(word[from..at])
+    }
+    if at == word.len() { Option.Some(out) } else { Option.None }
+}
+
+/// The ASCII digits of `word` from `from`.
+fn digits(word: str, from: u64) -> str {
+    let end = from
+    while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end += 1 }
+    if end > from { word[from..end].clone() } else { "" }
+}

@@ -11,7 +11,13 @@ struct CallHost {
     /// The last item of each take that was understood, with its text.
     takes: Map<str, str> = Map.new()
     context: Vec<webui.Line> = []
+    /// The line of each take result not yet written, by ticket.
+    taken: Map<u64, str> = Map.new()
 }
+
+/// Timers of the driver itself: the original resumes who awaits a take once the events already queued are
+/// handled.
+priv const TAKEN_TIMER: u64 = 1u64 << 40
 
 fn event_line(e: call.CallEvent) -> str {
     match e {
@@ -41,6 +47,8 @@ fn event_line(e: call.CallEvent) -> str {
 fn CallHost.note(mut h: CallHost, w: Wires, line: str) { h.events.push("${now_at(w)} $line") }
 
 fn CallHost.act(mut h: CallHost, w: Wires, mut r: Rig, effects: Vec<call.Effect>) {
+    // Whether an event was told before in this action: its listener then resumes first.
+    let told = false
     for effect in effects {
         match effect {
             .Open { link } => {
@@ -55,8 +63,11 @@ fn CallHost.act(mut h: CallHost, w: Wires, mut r: Rig, effects: Vec<call.Effect>
             .Send { link, command } => h.voice.send(w, mut r, link, command)
             .Close { link } => h.voice.close(link)
             .After { ms, id } => r.post(w, ms, .Out { out: .Timer { id } })
-            .Tell { event } => h.note(w, event_line(event))
-            .Taken { take, .. } => {
+            .Tell { event } => {
+                told = true
+                h.note(w, event_line(event))
+            }
+            .Taken { ticket, take } => {
                 let shown = match take {
                     .Understood { text, last_item_id } => {
                         h.takes.insert(last_item_id.clone(), text.clone())
@@ -65,7 +76,12 @@ fn CallHost.act(mut h: CallHost, w: Wires, mut r: Rig, effects: Vec<call.Effect>
                     .NotUnderstood => "not_understood"
                     .Unavailable => "unavailable"
                 }
-                h.note(w, "take=$shown")
+                if told {
+                    h.taken.insert(ticket, "take=$shown")
+                    r.post(w, 0, .Out { out: .Timer { id: TAKEN_TIMER + ticket } })
+                } else {
+                    h.note(w, "take=$shown")
+                }
             }
         }
     }
@@ -80,7 +96,12 @@ fn CallHost.step(mut h: CallHost, w: Wires, mut r: Rig, move event: call.Event) 
 
 fn CallHost.handle(mut h: CallHost, w: Wires, mut r: Rig, move out: Out) needs { net.Time } {
     match move out {
-        .Timer { id } => h.step(w, mut r, .Timer { id })
+        .Timer { id } =>
+            if id >= TAKEN_TIMER {
+                h.note(w, (h.taken.lookup(id - TAKEN_TIMER) ?? "").clone())
+            } else {
+                h.step(w, mut r, .Timer { id })
+            }
         .Ready { link } => {
             h.step(w, mut r, .Ready { link, ready: call.Ready { model: "voice-model", voice: "voice" } })
             h.voice.answered(w, mut r, link, true)

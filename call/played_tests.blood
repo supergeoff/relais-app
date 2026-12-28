@@ -1,0 +1,70 @@
+/// The speaker that the conversation sees.
+namespace call
+
+struct Out { played: i64 = 0, sound: Vec<str> = [] }
+
+fn drop_out(move out: std.sync.Shared<std.sync.Mutex<Out>>) { std.sync.Shared.release_mutex(move out) }
+
+layer Speaker.Fake(move out: std.sync.Shared<std.sync.Mutex<Out>>): Speaker {
+    defer drop_out(move out)
+    fn play(pcm24k: Vec<u8>) {
+        let line = "play ${pcm24k.len()}"
+        std.sync.Shared.with_mutex(out, { mut o => o.sound.push(line) })
+    }
+    fn stop() { std.sync.Shared.with_mutex(out, { mut o => o.sound.push("stop") }) }
+    fn played_samples() -> i64 { std.sync.Shared.with_mutex(out, { o => o.played }) }
+    fn available() -> bool { true }
+}
+
+fn started(id: str, item: str) -> CallEvent {
+    .ResponseStarted { response_id: id.clone(), item_id: .Some(item.clone()), call_id: .None, requested: true }
+}
+
+fn audio(id: str, bytes: u64) -> CallEvent {
+    .Audio { response_id: id.clone(), item_id: "i", content_index: 0, pcm: Vec.filled(bytes, 0u8) }
+}
+
+test "in discreet mode the voice counts as heard without being played" {
+    let out: std.sync.Shared<std.sync.Mutex<Out>> = std.sync.Shared.new_mutex(Out { played: 10 })
+    provide { Speaker.Fake(out.share()) } {
+        let sound = Sound.new()
+        sound.play(Vec.filled(200, 0u8))
+        assert sound.set_discreet(true)
+        assert !sound.set_discreet(true)
+        assert sound.played_samples() == 110
+        assert sound.idles == 1
+        let _ = sound.heard(audio("r", 40))
+        sound.play(Vec.filled(40, 0u8))
+        assert sound.played_samples() == 130
+        // What started silently stays so.
+        assert !sound.set_discreet(false)
+        sound.play(Vec.filled(40, 0u8))
+        assert sound.played_samples() == 150
+        sound.stop()
+    }
+    assert std.sync.Shared.with_mutex(out, { o => o.sound.clone() }) == ["play 200", "stop", "stop"]
+    drop_out(move out)
+}
+
+test "the memory keeps the answer to the last take, not what was said before delegating" {
+    let out: std.sync.Shared<std.sync.Mutex<Out>> = std.sync.Shared.new_mutex(Out {})
+    provide { Speaker.Fake(out.share()) } {
+        let sound = Sound.new()
+        sound.expect("a")
+        assert !sound.heard(started("r1", "a"))
+        assert sound.heard(audio("r1", 4))
+        assert !sound.heard(audio("r1", 4))
+        assert !sound.heard(audio("other", 4))
+        assert sound.heard(.FunctionRequested { response_id: "r1", call_id: "c", item_id: .Some("a"), request: "x" })
+        assert !sound.remembers()
+        let _ = sound.heard(.ResponseStarted { response_id: "r2", item_id: .None, call_id: .Some("c"), requested: true })
+        assert sound.heard(audio("r2", 8))
+        assert sound.remembers()
+        sound.set_discreet(true)
+        assert sound.replay() == 4
+        sound.forget()
+        assert !sound.remembers()
+    }
+    assert std.sync.Shared.with_mutex(out, { o => o.sound.clone() }) == ["stop", "play 8"]
+    drop_out(move out)
+}

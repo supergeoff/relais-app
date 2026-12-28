@@ -267,6 +267,23 @@ test "R-170 an unreadable or empty question is passed over and the search goes o
     }
 }
 
+test "R-169 R-171 arguments written as Python does, or with a raw line break, are read" {
+    let question = "{\"allow_other\":False,\"questions\":[{\"id\":\"q\",\"question\":\"Deux\nlignes\"}]}"
+    let .Some(request) = pending(asking("c", "pending", question, "ask_user")) else {
+        assert false
+        return
+    }
+    assert request.ask == .Questions { list: [Question { id: "q", header: "", text: "Deux\nlignes", options: [], other: false }] }
+    let permission = pending(asking("c", "pending", "{\"to\":\"a\nb\",\"ok\":True,\"cc\":None,\"n\":05}", "send_mail"))
+    assert arguments_of(permission) == "send_mail(to=a\nb, ok=true, cc=null, n=5)"
+}
+
+test "R-170 an unreadable question on the current message leaves an older request visible" {
+    let readable = message_with("a", "", "ca", "")
+    let broken = "\"b\":{\"id\":\"b\",\"parentId\":\"a\",\"role\":\"assistant\",\"output\":[${asking("q", "pending", "{broken", "ask_user")}]}"
+    assert waiting_call(pending_of("$readable,$broken", "b", "")) == "a/ca"
+}
+
 fn message_with(id: str, parent: str, call_id: str, more: str) -> str {
     let calls = if call_id.is_empty() { "" } else { plain(call_id, "pending") }
     "\"$id\":{\"id\":\"$id\",\"parentId\":\"$parent\",\"role\":\"assistant\",$more\"output\":[$calls]}"

@@ -86,16 +86,15 @@ fn follow(env: std.sync.Shared<std.sync.Mutex<Env>>, chat_id: str, message_id: s
     }
 }
 
-/// A stop, then the wait for the server to show it, 15 s at most since it began. Only a session that is
+/// A stop, then the wait for the server to show it, until the deadline of the stop. Only a session that is
 /// over is not a plain "no", as in the original.
 fn cancel(chat_id: str) -> bool needs { webui.Web } fails { net.Problem } {
-    let start = net.Time.now().ticks_ms
     try {
         let .Some(stop) = webui.cancel(chat_id)? else { return false }
         loop {
             if stop.settled()? { break true }
             net.Pause.sleep(500)
-            if net.Time.now().ticks_ms - start >= 15000 { break false }
+            if net.Time.now().ticks_ms >= stop.deadline_ms { break false }
         }
     } catch {
         net.Problem.SessionExpired => fail net.Problem.SessionExpired

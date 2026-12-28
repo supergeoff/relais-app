@@ -1,24 +1,129 @@
 /// The speaker that the conversation sees: the class `Sound` of `Phone.kt`.
 namespace call
 
+/// Five minutes of PCM 16 bit mono at 24 kHz.
+priv const MEMORY: u64 = 5 * 60 * 48000
+
 /// In discreet mode the voice counts as heard without being played. It keeps the sound of the voice that
 /// answers the last take, for `replay`: neither what the voice says before delegating, nor an announcement.
 pub struct Sound {
     pub discreet: bool
     /// The sounds counted as heard at once since the last look: each is told as an end of the queue.
     pub idles: i64
+    /// The speaker may have been used by an earlier phone.
+    priv handed: i64
+    priv skipped: i64
+    /// The response whose sound is arriving, and the last one that started in discreet mode.
+    priv current: Option<str>
+    priv silent: Option<str>
+    /// The input item and the delegation of the take, then the response that answers it.
+    priv item: Option<str>
+    priv call_id: Option<str>
+    priv target: Option<str>
+    priv memory: Vec<u8>
 }
 
-pub fn Sound.new() -> Sound needs { Speaker } { Sound { discreet: false, idles: 0 } } // STUB
-pub fn Sound.play(mut s: Sound, move pcm24k: Vec<u8>) needs { Speaker } {} // STUB
-pub fn Sound.stop(mut s: Sound) needs { Speaker } {} // STUB
-pub fn Sound.played_samples(s: Sound) -> i64 needs { Speaker } { 0 } // STUB
+pub fn Sound.new() -> Sound needs { Speaker } {
+    Sound {
+        discreet: false,
+        idles: 0,
+        handed: Speaker.played_samples(),
+        skipped: 0,
+        current: .None,
+        silent: .None,
+        item: .None,
+        call_id: .None,
+        target: .None,
+        memory: [],
+    }
+}
+
+pub fn Sound.play(mut s: Sound, move pcm24k: Vec<u8>) needs { Speaker } {
+    let samples = (pcm24k.len() / 2).to_i64()
+    s.handed += samples
+    if s.discreet { s.silent = s.current.clone() }
+    // What started silently stays so, even with earphones plugged meanwhile.
+    if s.discreet || (s.current is .Some(_) && s.current == s.silent) {
+        s.skipped += samples
+        s.idles += 1
+    } else {
+        Speaker.play(pcm24k)
+    }
+}
+
+pub fn Sound.stop(mut s: Sound) needs { Speaker } {
+    Speaker.stop()
+    s.handed = s.played_samples()
+}
+
+pub fn Sound.played_samples(s: Sound) -> i64 needs { Speaker } { Speaker.played_samples() + s.skipped }
+
 /// What waits to be heard counts as heard at once. True when this silenced the speaker.
-pub fn Sound.set_discreet(mut s: Sound, on: bool) -> bool needs { Speaker } { false } // STUB
-pub fn Sound.expect(mut s: Sound, item_id: str) {} // STUB
+pub fn Sound.set_discreet(mut s: Sound, on: bool) -> bool needs { Speaker } {
+    let silenced = on && !s.discreet
+    if silenced {
+        s.silent = s.current.clone()
+        Speaker.stop()
+        s.skipped = std.num.max(s.skipped, s.handed - Speaker.played_samples())
+        s.idles += 1
+    }
+    s.discreet = on
+    silenced
+}
+
+pub fn Sound.expect(mut s: Sound, item_id: str) { s.item = .Some(item_id.clone()) }
+
 /// Learns an event of the call before the conversation does. True when what can be said again may have changed.
-pub fn Sound.heard(mut s: Sound, event: CallEvent) -> bool { false } // STUB
-pub fn Sound.forget(mut s: Sound) {} // STUB
-pub fn Sound.remembers(s: Sound) -> bool { false } // STUB
+pub fn Sound.heard(mut s: Sound, event: CallEvent) -> bool {
+    match event {
+        .ResponseStarted { response_id, item_id, call_id, .. } => {
+            let answers = match call_id {
+                .Some(_) => call_id == s.call_id
+                .None => item_id is .Some(_) && item_id == s.item
+            }
+            if answers {
+                s.target = .Some(response_id.clone())
+                s.memory.clear()
+            }
+            false
+        }
+        .FunctionRequested { response_id, call_id, item_id, .. } => {
+            // What this response said before delegating is no answer.
+            if item_id is .Some(_) && item_id == s.item {
+                s.call_id = .Some(call_id.clone())
+                if s.target == .Some(response_id.clone()) {
+                    s.target = .None
+                    s.memory.clear()
+                }
+            }
+            true
+        }
+        .Audio { response_id, pcm, .. } => s.record(response_id, pcm)
+        _ => false
+    }
+}
+
+/// True when it is the first sound in memory.
+fn Sound.record(mut s: Sound, id: str, pcm: Vec<u8>) -> bool {
+    s.current = .Some(id.clone())
+    if s.target != .Some(id.clone()) { return false }
+    let empty = s.memory.is_empty()
+    s.memory.push_bytes(pcm.view_of()[0..std.num.min(pcm.len(), MEMORY - s.memory.len())])
+    empty
+}
+
+pub fn Sound.forget(mut s: Sound) {
+    s.item = .None
+    s.call_id = .None
+    s.target = .None
+    s.memory.clear()
+}
+
+pub fn Sound.remembers(s: Sound) -> bool { !s.memory.is_empty() }
+
 /// Plays the memory, even in discreet mode. Returns [Sound.played_samples] at its end.
-pub fn Sound.replay(mut s: Sound) -> i64 needs { Speaker } { 0 } // STUB
+pub fn Sound.replay(mut s: Sound) -> i64 needs { Speaker } {
+    s.handed += (s.memory.len() / 2).to_i64()
+    Speaker.play(s.memory)
+    s.handed
+}

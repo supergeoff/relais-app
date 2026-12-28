@@ -1,0 +1,85 @@
+namespace call
+
+fn cause_of(said: Option<Said>) -> Option<Cause> {
+    if said is .Some(.Lost { cause }) { return .Some(cause) }
+    .None
+}
+
+fn refused_with(refusal: Refusal) -> Option<Cause> { .Some(.Bridge { code: .None, refusal: .Some(refusal), loss: .Refused }) }
+
+test "R-194 the first message holds the token and the ids" {
+    let auth = Auth { server: "https://h", token: "secret-token", model_id: "model-1" }
+    assert auth.first_message() == "{\"type\":\"auth\",\"token\":\"secret-token\",\"model_id\":\"model-1\"}"
+    let full = Auth { server: "https://h", token: "t", model_id: "m", chat_id: .Some("c"), machine_id: .Some("é\"") }
+    assert full.first_message() == "{\"type\":\"auth\",\"token\":\"t\",\"model_id\":\"m\",\"chat_id\":\"c\",\"machine_id\":\"é\\\"\"}"
+}
+
+test "R-197 R-198 R-199 R-200 each command has exactly its fields" {
+    let cases: Vec<(Command, str)> = [
+        (.Append { pcm24k: [1u8, 2u8] }, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"AQI=\"}"),
+        (.Ping, "{\"type\":\"bridge.ping\"}"),
+        (.Cancel { response_id: "r" }, "{\"type\":\"response.cancel\",\"response_id\":\"r\"}"),
+        (.Truncate { item_id: "i", content_index: 1, audio_end_ms: 200 },
+            "{\"type\":\"conversation.item.truncate\",\"item_id\":\"i\",\"content_index\":1,\"audio_end_ms\":200}"),
+        (.Context { messages: [webui.Line { role: "user", content: "a\nb" }, webui.Line { role: "assistant", content: "c" }] },
+            "{\"type\":\"bridge.context\",\"messages\":[{\"role\":\"user\",\"content\":\"a\\nb\"},{\"role\":\"assistant\",\"content\":\"c\"}]}"),
+        (.RespondInput { item_id: "i" }, "{\"type\":\"bridge.respond\",\"item_id\":\"i\"}"),
+        (.RespondResult { call_id: "c" }, "{\"type\":\"bridge.respond\",\"call_id\":\"c\"}"),
+        (.Result { call_id: "c", status: "completed", answer: "a" },
+            "{\"type\":\"bridge.result\",\"call_id\":\"c\",\"status\":\"completed\",\"answer\":\"a\"}"),
+        (.Status { status: "approval" }, "{\"type\":\"bridge.status\",\"status\":\"approval\"}"),
+        (.AnimationResult { call_id: "c", status: "unavailable" },
+            "{\"type\":\"bridge.animation.result\",\"call_id\":\"c\",\"status\":\"unavailable\"}"),
+        (.AnimationRespond { response_id: "r" }, "{\"type\":\"bridge.animation.respond\",\"response_id\":\"r\"}"),
+    ]
+    for case in cases { assert case.0.to_json() == case.1 }
+}
+
+test "R-195 R-196 ready is bridge.ready at 24 kHz and other types before it are ignored" {
+    let l = Listener.new()
+    assert l.received("{\"type\":\"session.created\"}") is .None
+    let said = l.received("{\"type\":\"bridge.ready\",\"model\":\"mm\",\"voice\":\"vv\",\"sample_rate\":24000}")
+    assert said is .Some(.Ready { ready }) && ready == Ready { model: "mm", voice: "vv" }
+    assert l.received("{\"type\":\"bridge.error\"}") is .Some(.Message { .. })
+
+    let wrong = Listener.new()
+    assert cause_of(wrong.received("{\"type\":\"bridge.ready\",\"sample_rate\":16000}"))
+        == .Some(.Bridge { code: .None, refusal: .None, loss: .Protocol })
+    assert wrong.received("{\"type\":\"bridge.ready\",\"sample_rate\":24000}") is .None
+}
+
+test "R-207 a message that is not a JSON object is a protocol loss" {
+    let texts: Vec<str> = ["not json", "[1]", "3"]
+    for text in texts {
+        let l = Listener.new()
+        assert cause_of(l.received(text)) == .Some(.Bridge { code: .None, refusal: .None, loss: .Protocol })
+        assert l.received("{}") is .None
+    }
+}
+
+test "R-201 R-202 a refusal at the opening is read from its sentence" {
+    let cases: Vec<(str, Option<Cause>)> = [
+        ("Authentication expired or invalid", .Some(.Net { problem: .SessionExpired })),
+        ("Voice provider connection closed", refused_with(.ProviderLost)),
+        ("Voice calls are disabled", refused_with(.Disabled)),
+        ("You do not have permission", refused_with(.NotAllowed)),
+        ("No model access", refused_with(.Model)),
+        ("Select a chat model", refused_with(.Model)),
+        ("Configure a voice", refused_with(.Setup)),
+        ("The PROVIDER is missing", refused_with(.Setup)),
+        ("anything", refused_with(.Other)),
+    ]
+    for case in cases {
+        let l = Listener.new()
+        assert cause_of(l.received("{\"type\":\"bridge.error\",\"message\":\"${case.0}\"}")) == case.1
+    }
+}
+
+test "only a loss of the network is told as such" {
+    assert failure_of(.SeveralModels) == .ModelFailed
+    assert failure_of(.Net { problem: .SessionExpired }) == .SessionExpired
+    assert failure_of(.Net { problem: .Unreachable { unsent: true } }) == .NoNetwork
+    assert failure_of(.Net { problem: .Server { status: 500 } }) == .VoiceUnavailable
+    assert failure_of(.Bridge { code: .None, refusal: .None, loss: .Network }) == .NoNetwork
+    assert failure_of(.Bridge { code: .None, refusal: .None, loss: .Timeout }) == .VoiceUnavailable
+}

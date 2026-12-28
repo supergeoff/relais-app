@@ -1,0 +1,78 @@
+namespace net
+
+fn read_as(text: str) -> str {
+    match read_json(text) {
+        .Some(value) => std.json.encode(value),
+        .None => "ERR",
+    }
+}
+
+test "strict JSON keeps the order of its keys and the text of its numbers" {
+    assert read_as(r#"{"title":"T","n":1e400,"m":-0,"o":1.50,"p":1E+5}"#) == r#"{"title":"T","n":1e400,"m":-0,"o":1.50,"p":1E+5}"#
+    assert read_as(r#"{"title":"T\/x\u00e9","title":"B","":1}"#) == r#"{"title":"T/xé","title":"B","":1}"#
+    assert read_as(r#"{"title":"T\ud83d\ude00"}"#) == r#"{"title":"T😀"}"#
+}
+
+test "raw line breaks and control characters stand in a string" {
+    assert read_as("{\"title\":\"Deux\nlignes\"}") == r#"{"title":"Deux\nlignes"}"#
+    assert read_as("{\"title\":\"a\tb\"}") == r#"{"title":"a\tb"}"#
+    assert read_as("{\"title\":\"a\u{1}\u{1f}b\"}") == r#"{"title":"a\u0001\u001fb"}"#
+    assert read_as("{\"title\":\"a\u{7f}</script>é\u{2028}\"}") == "{\"title\":\"a\u{7f}</script>é\u{2028}\"}"
+    assert read_as("{\"title\":\"T\\u000a \n fin\"}") == r#"{"title":"T\n \n fin"}"#
+}
+
+test "half a surrogate pair reads as a question mark" {
+    assert read_as(r#"{"title":"T\ud83d"}"#) == r#"{"title":"T?"}"#
+    assert read_as(r#"{"title":"\ud83dx\ude00"}"#) == r#"{"title":"?x?"}"#
+}
+
+test "a bare word is a boolean, a number or null" {
+    assert read_as(r#"{"a":True,"b":FALSE,"c":False,"d":None,"e":undefined,"f":NaN}"#) == r#"{"a":true,"b":false,"c":false,"d":null,"e":null,"f":null}"#
+    assert read_as("[Bonjour,2026-12-28,0x1F,a/b,%,'x',.,-]") == "[null,null,null,null,null,null,null,null]"
+    assert read_as("[01,+1,+3,05,-007,00,.5,1.,+.5e2,1e]") == "[1,1,3,5,-7,0,0.5,1,0.5e2,null]"
+    assert read_as(r#"{ "title" : "T" , "tags" : [ a , b ] }"#) == r#"{"title":"T","tags":[null,null]}"#
+    for root in ["OK", "<html>", "null", "-"] {
+        assert read_as(root) == "null"
+    }
+}
+
+test "what kotlinx refuses stays refused" {
+    for text in [
+        r#"{"title":"T",}"#,
+        r#"{"title":"T","tags":["a",]}"#,
+        r#"{title:"T"}"#,
+        "{title:T}",
+        r#"{"title":"T" "x":1}"#,
+        r#"{"title":"T\d"}"#,
+        "{\"title\":\"T\\\nx\"}",
+        r#"{"title":"T\é"}"#,
+        r#"{"title":"T"}}"#,
+        r#"{"title":"T"} {"title":"U"}"#,
+        r#"{{"title":"T"}}"#,
+        r#"{"title":"T" /* c */}"#,
+        r#"{"n":12 34}"#,
+        r#"{"n":tr"ue}"#,
+        r#"{"a":[1 2]}"#,
+        r#"{"n":}"#,
+        r#"{"n":\x}"#,
+        "{\"n\":a\u{1}}",
+        "\"a",
+        "",
+        "OK then",
+    ] {
+        assert read_as(text) == "ERR"
+    }
+}
+
+fn nested(levels: u64) -> str {
+    let out: str = r#"{"x":"#
+    for _ in 1..levels { out.push("[") }
+    for _ in 1..levels { out.push("]") }
+    out.push("}")
+    out
+}
+
+test "256 levels of nesting are read" {
+    assert read_json(nested(60)) is .Some(_)
+    assert read_json(nested(256)) is .Some(_)
+}

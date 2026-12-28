@@ -30,7 +30,32 @@ pub enum Command {
     AnimationRespond { response_id: str }
 }
 
-pub fn Command.to_json(c: Command) -> str { "" } // STUB
+fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+pub fn Command.to_json(c: Command) -> str {
+    match c {
+        .Append { pcm24k } =>
+            "{\"type\":\"input_audio_buffer.append\",\"audio\":${quoted(std.enc.base64_str(pcm24k.view_of(), .Standard))}}"
+        .Ping => "{\"type\":\"bridge.ping\"}"
+        .Cancel { response_id } => "{\"type\":\"response.cancel\",\"response_id\":${quoted(response_id)}}"
+        .Truncate { item_id, content_index, audio_end_ms } =>
+            "{\"type\":\"conversation.item.truncate\",\"item_id\":${quoted(item_id)},\"content_index\":$content_index,\"audio_end_ms\":$audio_end_ms}"
+        .Context { messages } => {
+            let lines: Vec<str> = []
+            for line in messages { lines.push("{\"role\":${quoted(line.role)},\"content\":${quoted(line.content)}}") }
+            "{\"type\":\"bridge.context\",\"messages\":[${std.text.join(lines, ",")}]}"
+        }
+        .RespondInput { item_id } => "{\"type\":\"bridge.respond\",\"item_id\":${quoted(item_id)}}"
+        .RespondResult { call_id } => "{\"type\":\"bridge.respond\",\"call_id\":${quoted(call_id)}}"
+        .Result { call_id, status, answer } =>
+            "{\"type\":\"bridge.result\",\"call_id\":${quoted(call_id)},\"status\":${quoted(status)},\"answer\":${quoted(answer)}}"
+        .Status { status } => "{\"type\":\"bridge.status\",\"status\":${quoted(status)}}"
+        .AnimationResult { call_id, status } =>
+            "{\"type\":\"bridge.animation.result\",\"call_id\":${quoted(call_id)},\"status\":${quoted(status)}}"
+        .AnimationRespond { response_id } =>
+            "{\"type\":\"bridge.animation.respond\",\"response_id\":${quoted(response_id)}}"
+    }
+}
 
 /// Why the server refused a call. Its own words are not kept.
 @derive(Copy, Eq, Show)
@@ -52,8 +77,23 @@ pub enum Cause {
     Broken
 }
 
+fn lost(loss: Loss) -> Cause { .Bridge { code: .None, refusal: .None, loss } }
+
+fn refused(refusal: Refusal) -> Cause { .Bridge { code: .None, refusal: .Some(refusal), loss: .Refused } }
+
 /// What a lost call means for the badge: only a loss of the network is told as such.
-pub fn failure_of(cause: Cause) -> link.Failure { .VoiceUnavailable } // STUB
+pub fn failure_of(cause: Cause) -> link.Failure {
+    match cause {
+        .SeveralModels => .ModelFailed
+        .Net { problem } => match problem {
+            .SessionExpired => .SessionExpired
+            .Unreachable { .. } => .NoNetwork
+            .Server { .. } | .Broken => .VoiceUnavailable
+        }
+        .Bridge { loss, .. } => if loss == .Network { .NoNetwork } else { .VoiceUnavailable }
+        .Broken => .VoiceUnavailable
+    }
+}
 
 /// What the voice link says to the call.
 pub enum Said {
@@ -64,10 +104,87 @@ pub enum Said {
 }
 
 /// The reading of the voice link, without its socket.
-pub struct Listener { priv ready: bool }
+@derive(Copy)
+pub struct Listener {
+    priv ready: bool
+    priv over: bool
+}
 
-pub fn Listener.new() -> Listener { Listener { ready: false } }
+pub fn Listener.new() -> Listener { Listener { ready: false, over: false } }
+
 /// The first message to send once the socket is open.
-pub fn Auth.first_message(a: Auth) -> str { "" } // STUB
+pub fn Auth.first_message(a: Auth) -> str {
+    let out = "{\"type\":\"auth\",\"token\":${quoted(a.token)},\"model_id\":${quoted(a.model_id)}"
+    if a.chat_id is .Some(id) { out.push(",\"chat_id\":${quoted(id)}") }
+    if a.machine_id is .Some(id) { out.push(",\"machine_id\":${quoted(id)}") }
+    out.push("}")
+    out
+}
+
+/// The text of a member that is a string.
+fn string_of(event: std.json.Value, name: str) -> Option<str> {
+    if event.get_view(name) is .Some(.Str { value }) { return .Some(value.clone()) }
+    .None
+}
+
+/// A member that reads as an integer, written as a number or as a string.
+fn long_of(event: std.json.Value, name: str) -> Option<i64> {
+    let .Some(value) = event.get_view(name) else { return .None }
+    let text: str = match value {
+        .Number { value: number } => number.text.clone()
+        .Str { value: written } => written.clone()
+        _ => return .None
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    parsed
+}
+
+/// The server's own refusals are fixed sentences (`routers/audio/realtime.py`).
+fn refusal_at_opening(message: str) -> Cause {
+    if message.starts_with("Authentication") { return .Net { problem: .SessionExpired } }
+    if message == "Voice provider connection closed" { return refused(.ProviderLost) }
+    if message.contains("disabled") { return refused(.Disabled) }
+    if message.contains("permission") { return refused(.NotAllowed) }
+    if message.contains("model access") || message.contains("chat model") { return refused(.Model) }
+    if message.contains("Configure") || std.text.lower(message).contains("provider") { return refused(.Setup) }
+    refused(.Other)
+}
+
+/// The server's sentences for an error that ends a call under way.
+fn refusal_during_call(message: str) -> Refusal {
+    if message == "Voice provider rejected a request" { return .RequestRefused }
+    if message.starts_with("Call authorization") || message.starts_with("Call permission")
+        || message.starts_with("Call session expired") {
+        return .Expired
+    }
+    if message == "Voice provider connection closed" { return .ProviderLost }
+    .Other
+}
+
 /// Nothing for a message that changes nothing. After `.Lost`, nothing more is read.
-pub fn Listener.received(mut l: Listener, text: str) -> Option<Said> { .None } // STUB
+pub fn Listener.received(mut l: Listener, text: str) -> Option<Said> {
+    if l.over { return .None }
+    let event: std.json.Value = match (try std.json.Value.parse(text)) {
+        .Ok(value) => move value
+        .Err(_) => .Null
+    }
+    if !event.is_object() {
+        l.over = true
+        return .Some(.Lost { cause: lost(.Protocol) })
+    }
+    if l.ready { return .Some(.Message { event }) }
+    let kind = string_of(event, "type") ?? ""
+    if kind == "bridge.ready" {
+        if (long_of(event, "sample_rate") ?? 0) != 24000 {
+            l.over = true
+            return .Some(.Lost { cause: lost(.Protocol) })
+        }
+        l.ready = true
+        return .Some(.Ready { ready: Ready { model: string_of(event, "model") ?? "", voice: string_of(event, "voice") ?? "" } })
+    }
+    if kind == "bridge.error" {
+        l.over = true
+        return .Some(.Lost { cause: refusal_at_opening(string_of(event, "message") ?? "") })
+    }
+    .None
+}

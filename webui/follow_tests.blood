@@ -81,12 +81,11 @@ test "R-147 an approval is told and the follow-up goes on" {
 
 /// A stop, then the wait for the server to show it, as the callers of `cancel` do.
 fn stopped() -> bool needs { Web } fails { net.Problem } {
-    let start = net.Time.now().ticks_ms
     let .Some(stop) = cancel("c")? else { return false }
     loop {
         if stop.settled()? { break true }
         net.Pause.sleep(500)
-        if net.Time.now().ticks_ms - start >= 15000 { break false }
+        if net.Time.now().ticks_ms >= stop.deadline_ms { break false }
     }
 }
 
@@ -145,6 +144,32 @@ test "R-149 a refused stop does not mark the answer as stopped" {
         // A second stop that is refused keeps the mark of the first.
         Server.plan(STOP, [status(500)])
         assert cancel("c")? is .None
+        assert Memory.is_stopped("2")
+    }
+}
+
+test "R-148 R-149 the 15 s count the reading and the request: past them, nothing is marked" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(C, [running("Be")])
+        on(STOP, ["{}"])
+        Server.slow(C, 15_000)
+        assert cancel("c")? is .None
+        assert Server.count(STOP) == 0
+        assert !Memory.is_stopped("2")
+
+        Server.slow(C, 10_000)
+        Server.slow(STOP, 5_000)
+        assert cancel("c")? is .None
+        assert Server.count(STOP) == 1
+        assert !Memory.is_stopped("2")
+
+        Server.slow(STOP, 4_999)
+        let from = Server.elapsed()
+        let .Some(stop) = cancel("c")? else {
+            assert false
+            return
+        }
+        assert stop.deadline_ms == from + 15_000
         assert Memory.is_stopped("2")
     }
 }

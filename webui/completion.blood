@@ -124,7 +124,7 @@ fn stop_tokens(stop: std.json.Value) -> Option<std.json.Value> {
 /// Escapes such as `\n` are typed as text in the settings.
 fn unescaped(token: str) -> str {
     let quoted = token.replace("\"", "\\\"")
-    match parsed("\"$quoted\"") {
+    match net.read_json("\"$quoted\"") {
         .Some(value) => value.as_str() ?? token.clone(),
         .None => token.clone(),
     }

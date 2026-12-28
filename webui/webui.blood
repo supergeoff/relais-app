@@ -105,13 +105,19 @@ pub struct Polled {
 }
 
 /// A stop asked to the server, which is not over until its answers show it.
-pub struct Cancelling { pub chat_id: str, pub targets: Vec<str> }
+pub struct Cancelling {
+    pub chat_id: str
+    pub targets: Vec<str>
+    /// When to give up, in `net.Now.ticks_ms`: 15 s after [cancel] began.
+    pub deadline_ms: i64
+}
 
 pub const NEW_TITLE: str = "New Chat"
 
 const POLL_MS: i64 = 700
 const SLOW_POLL_MS: i64 = 2_000
 const PATIENCE_MS: i64 = 30_000
+const CANCEL_MS: i64 = 15_000
 
 /// One request: a `GET` without body, else a `POST`.
 fn exchange(path: str, body: Option<std.json.Value>) -> std.json.Value needs { Web } fails { net.Problem } {
@@ -125,7 +131,7 @@ fn exchange(path: str, body: Option<std.json.Value>) -> std.json.Value needs { W
     }
     let reply = account.send(net.Request { method, url, bearer: .Some(token), body: sent })?
     if reply.status != 200 { fail net.Problem.Server { status: reply.status } }
-    let .Some(json) = parsed(reply.text) else { fail net.Problem.Server { status: reply.status } }
+    let .Some(json) = net.read_json(reply.text) else { fail net.Problem.Server { status: reply.status } }
     json
 }
 
@@ -802,15 +808,24 @@ pub fn Follow.poll(move f: Follow) -> Polled needs { Web } fails { net.Problem }
     Polled { follow: move next, progress, again_ms }
 }
 
-/// Asks the server to stop the answers of the chat. Nothing when it refused: then no answer is marked as
-/// stopped.
+/// Asks the server to stop the answers of the chat. Nothing when it refused, or when reading the chat and
+/// asking took 15 s: then no answer is marked as stopped.
 pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Problem } {
+    let deadline_ms = net.Time.now().ticks_ms + CANCEL_MS
     let added: Vec<str> = []
     try {
         let targets = expected_answers(chat(chat_id)?)
-        added = Memory.stop(targets)
-        let _ = write("${chat_path(chat_id)}/runs/cancel", empty_object())?
-        Option.Some(Cancelling { chat_id: chat_id.clone(), targets })
+        let stop: Option<Cancelling> = .None
+        if net.Time.now().ticks_ms < deadline_ms {
+            added = Memory.stop(targets)
+            let _ = write("${chat_path(chat_id)}/runs/cancel", empty_object())?
+            if net.Time.now().ticks_ms < deadline_ms {
+                stop = .Some(Cancelling { chat_id: chat_id.clone(), targets, deadline_ms })
+            } else {
+                Memory.unstop(added)
+            }
+        }
+        stop
     } catch {
         problem => {
             Memory.unstop(added)
@@ -820,7 +835,8 @@ pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Prob
     }
 }
 
-/// Whether the server shows them finished. It is asked again after 500 ms, 15 s at most since [cancel] began.
+/// Whether the server shows them finished. Until `deadline_ms`, it is asked again after 500 ms. A lost reading
+/// is a plain false; a refusal of the server fails, and the caller takes it as a "no" too.
 pub fn Cancelling.settled(c: Cancelling) -> bool needs { Web } fails { net.Problem } {
     try {
         let existing = chat(c.chat_id)?
@@ -893,7 +909,7 @@ fn generate(task: str, request: std.json.Value) -> std.json.Value needs { Web } 
             if answer.byte(i) == '}' { to = i }
         }
         if to == from { return empty_object() }
-        object_of(parsed(answer[from..to + 1].clone()) ?? .Null)
+        object_of(net.read_json(answer[from..to + 1].clone()) ?? .Null)
     } catch {
         std.NotFound {} => empty_object(),
     }

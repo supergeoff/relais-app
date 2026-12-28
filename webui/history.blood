@@ -421,7 +421,7 @@ fn ask_of(call: std.json.Value) -> Option<Ask> {
         arguments = .Some(empty_object())
     } else {
         let read = match written {
-            .Some(s) => parsed(s),
+            .Some(s) => net.read_json(s),
             .None => Option.Some(sent.clone()),
         }
         if read is .Some(value) {

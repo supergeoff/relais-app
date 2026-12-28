@@ -1,26 +1,6 @@
 /// Writes the JSON objects sent to the server, and reads texts as Kotlin does.
 namespace webui
 
-/// The JSON value of a text, or nothing. As kotlinx, one bare word such as `ok` is a value too: it holds
-/// nothing that is read here.
-priv fn parsed(text: str) -> Option<std.json.Value> {
-    let bytes = std.bytes.of_str(text)
-    try {
-        Option.Some(std.json.decode_value_bytes(bytes.view_of(), std.json.MAX_VALUE_DEPTH)?)
-    } catch {
-        std.json.Bad {} => if is_word(text) { Option.Some(std.json.Value.Null {}) } else { Option.None },
-    }
-}
-
-fn is_word(text: str) -> bool {
-    let word = trimmed(text)
-    if word.is_empty() { return false }
-    for c in word.chars() {
-        if c <= 32 || c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || c == '"' { return false }
-    }
-    true
-}
-
 priv fn compact(v: std.json.Value) -> str { std.json.encode(v) }
 
 priv fn string_value(s: str) -> std.json.Value { .Str { value: s.clone() } }

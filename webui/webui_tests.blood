@@ -497,6 +497,19 @@ test "R-135 R-137 R-139 the account's tools, the interpreter without machine, th
     }
 }
 
+test "R-134 the machine of the chat is left out without tool servers or terminal" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let content = "\"models\":[\"m\"],\"machine_id\":\"box\","
+        plain_account()
+        on(ASK, ["{}"])
+        let _ = request_for(content)?
+        assert sent(ASK, "machine_id") == "null"
+        account_of("{}", r#"{"id":"m","info":{"meta":{"capabilities":{"terminal":false}}}}"#, SERVERS, "{}")
+        let _ = request_for(content)?
+        assert sent(ASK, "machine_id") == "null"
+    }
+}
+
 test "R-131 the system prompt is the chat's parameter or the account's, stream the model's first" {
     provide { Server.Fake, Memory.Live("en-US") } {
         plain_account()
