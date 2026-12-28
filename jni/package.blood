@@ -3,6 +3,6 @@ Package {
     name: "jni"
     deps: []
     ffi: Ffi {
-        symbols: ["@indirect"]
+        symbols: ["@indirect", "pthread_key_create", "pthread_setspecific"]
     }
 }

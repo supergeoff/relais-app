@@ -247,7 +247,7 @@ pub fn Context.read(env: u64, app: u64) -> Context needs { std.Unsafe, jni.JniCa
     try { read_context(env, app)? } catch { e => lost(e) }
 }
 priv fn read_context(env: u64, app: u64) -> Context needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
-    let table = jni.Table.read(env)?
+    let table = jni.Table.read(env)?.detaching()?
     let (loader, kept) = {
         let e = jni.JniEnv.from_raw(env, table)
         let object = jni.JObject.from_raw(app)

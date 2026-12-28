@@ -1,0 +1,966 @@
+/// The relay with its tasks, against a server on the loopback. The names are those of `EngineTest.kt`.
+namespace app
+
+const SESSION: str = "0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90"
+/// How long a test waits for what must happen.
+const PATIENCE_MS: i64 = 15000
+
+/// One connection of the signals.
+@derive(Copy)
+struct LiveSide {
+    previous_ended: Option<bool>
+    joined: bool = false
+    ended: bool = false
+}
+
+/// Open WebUI and its sign-in, as far as the engine alone needs them.
+struct Fake {
+    requests: u64 = 0
+    redirects: Vec<str> = []
+    states: Vec<str> = []
+    revoked: Vec<str> = []
+    lives: Vec<LiveSide> = []
+    sign_ins: u64 = 0
+    refuses_joins: bool = false
+    refresh_status: u64 = 200
+    /// The sign-in is then cancelled while its code is exchanged.
+    cancels_at_exchange: bool = false
+    /// Chats that the last connection is told to wait.
+    blocked: Vec<str> = []
+    stop: bool = false
+}
+
+/// The text of a member of the request.
+fn member(body: str, name: str) -> str {
+    let marked = body.split("\"$name\":\"")
+    if marked.len() < 2 { return "" }
+    marked[1].split("\"")[0].clone()
+}
+
+fn pending_chat(id: str) -> str {
+    let call = r#"{"type":"function_call","call_id":"t","name":"x","arguments":"{}","status":"pending"}"#
+    "{\"id\":\"$id\",\"title\":\"T\",\"updated_at\":4000000000,\"chat\":{\"title\":\"T\",\"history\":{\"currentId\":\"a\",\"messages\":{\"a\":{\"id\":\"a\",\"role\":\"assistant\",\"content\":\"\",\"done\":false,\"output\":[$call]}}}}}"
+}
+
+fn route(method: str, path: str, body: str, fake: std.sync.Shared<std.sync.Mutex<Fake>>,
+    guard: std.sync.Shared<std.sync.Mutex<Guard>>) -> (u64, str) {
+    if path == "/api/v1/auths/sessions/requests" {
+        std.sync.Shared.with_mutex(fake, { mut f =>
+            f.redirects.push(member(body, "redirect_uri"))
+            f.states.push(member(body, "state"))
+        })
+        return (200, "{\"session_id\":\"$SESSION\"}")
+    }
+    if path == "/api/v1/auths/sessions/exchange" {
+        let (n, cancels) = std.sync.Shared.with_mutex(fake, { mut f =>
+            f.sign_ins += 1
+            (f.sign_ins, f.cancels_at_exchange)
+        })
+        if cancels { std.sync.Shared.with_mutex(guard, { mut g => g.attempt += 1 }) }
+        return (200, "{\"session_id\":\"session-$n\",\"token\":\"access-$n\",\"expires_at\":4102444800,\"refresh_token\":\"refresh-$n\"}")
+    }
+    if path == "/api/v1/auths/sessions/refresh" {
+        return (std.sync.Shared.with_mutex(fake, { mut f => f.refresh_status }), "{}")
+    }
+    if method == "DELETE" {
+        std.sync.Shared.with_mutex(fake, { mut f => f.revoked.push(path["/api/v1/auths/sessions/".len()..].clone()) })
+        return (200, "{}")
+    }
+    if path == "/api/v1/auths/" { return (200, r#"{"name":"Ann"}"#) }
+    if path == "/api/version" { return (200, r#"{"version":"0.14.3"}"#) }
+    if path == "/api/models" { return (200, r#"{"data":[{"id":"m"},{"id":"n"}]}"#) }
+    if path == "/api/config" || path == "/api/v1/users/user/settings" { return (200, "{}") }
+    if path == "/api/v1/activity/waiting" { return (200, r#"{"items":[]}"#) }
+    if path == "/api/v1/chats/" { return (200, "[]") }
+    if path == "/api/v1/chats/waits" { return (200, pending_chat("waits")) }
+    (404, "{}")
+}
+
+fn send_text(mut sock: http.Socket, text: str, dl: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, true, 1, std.bytes.of_str(text).view_of(), .None)
+    // A client that left is found by the next read.
+    let _: Option<()> = try sock.write_all(out.view_of(), dl)
+}
+
+/// The signals: every join is accepted, unless the fake refuses them.
+fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let side = std.sync.Shared.with_mutex(fake, { mut f =>
+        let previous_ended: Option<bool> = if f.lives.is_empty() { .None } else { .Some(f.lives[f.lives.len() - 1].ended) }
+        f.lives.push(LiveSide { previous_ended })
+        f.lives.len() - 1
+    })
+    let far = http.read_deadline(std.sys.Clock.now(), 60000)
+    send_text(mut sock, r#"0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#, far)
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let (stop, blocked) = std.sync.Shared.with_mutex(fake, { mut f =>
+            let blocked: Vec<str> = if side + 1 == f.lives.len() { std.mem.replace(mut f.blocked, []) } else { [] }
+            (f.stop, blocked)
+        })
+        if stop { break }
+        for chat in blocked {
+            send_text(mut sock, "42[\"events\",{\"chat_id\":\"$chat\",\"data\":{\"type\":\"chat:active\",\"data\":{\"pending_approval\":true}}}]", far)
+        }
+        let chunk = std.bytes.Bytes.new()
+        let soon = http.read_deadline(std.sys.Clock.now(), 10)
+        let got: u64 = 0
+        let quiet = false
+        try {
+            got = sock.read(mut chunk, 4096, soon)?
+        } catch {
+            std.sys.IoError { kind, .. } => quiet = kind is .TimedOut,
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+                | tls.Error.Io { .. } => quiet = false,
+        }
+        if quiet { continue }
+        if got == 0 { break }
+        rx.push_bytes(chunk.view_of())
+        let closed = false
+        loop {
+            let .Frame { frame, consumed } = http.ws_decode_frame(rx.view_of(), 65536) else { break }
+            rx.consume(consumed)
+            if frame.opcode == 8 {
+                closed = true
+                break
+            }
+            let text = std.text.from_utf8_lossy(frame.payload.view_of())
+            if text.starts_with("40") { send_text(mut sock, r#"40{"sid":"s"}"#, far) }
+            if text.starts_with("42") {
+                let rest = text[2..].clone()
+                let ack = rest.split("[")[0].clone()
+                if !std.sync.Shared.with_mutex(fake, { mut f => f.refuses_joins }) {
+                    send_text(mut sock, "43$ack[{\"id\":\"u\"}]", far)
+                    std.sync.Shared.with_mutex(fake, { mut f => f.lives[side].joined = true })
+                }
+            }
+        }
+        if closed { break }
+    }
+    std.sync.Shared.with_mutex(fake, { mut f => f.lives[side].ended = true })
+}
+
+fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, guard: std.sync.Shared<std.sync.Mutex<Guard>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let dl = http.read_deadline(std.sys.Clock.now(), 5000)
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(dl)
+    let .Some(first) = sock.read_line_str(65536, dl)? else { return }
+    let length: u64 = 0
+    let key = ""
+    loop {
+        let .Some(line) = sock.read_line_str(65536, dl)? else { return }
+        if line.is_empty() { break }
+        let lower = line.lower()
+        if lower.starts_with("content-length: ") { length = std.num.parse_u64(line[16..]) ?? 0 }
+        if lower.starts_with("sec-websocket-key: ") { key = line[19..].clone() }
+    }
+    let body = std.bytes.Bytes.new()
+    while body.len() < length {
+        if sock.read(mut body, length - body.len(), dl)? == 0 { return }
+    }
+    let words = first.split(" ")
+    let path = words[1].split("?")[0].clone()
+    std.sync.Shared.with_mutex(fake, { mut f => f.requests += 1 })
+    let out = std.bytes.Bytes.new()
+    if path == "/ws/socket.io/" {
+        out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+        out.push_str(http.websocket_accept_key(key))
+        out.push_str("\r\n\r\n")
+        sock.write_all(out.view_of(), dl)?
+        signals(mut sock, fake)
+        return
+    }
+    let (status, reply) = route(words[0], path, std.text.from_utf8_lossy(body.view_of()), fake, guard)
+    out.push_str("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply")
+    sock.write_all(out.view_of(), dl)?
+}
+
+fn serve_fake(listener: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, guard: std.sync.Shared<std.sync.Mutex<Guard>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !std.sync.Shared.with_mutex(fake, { mut f => f.stop }) {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                // A client that cuts is part of the tests.
+                let _: Option<()> = try serve_one(move fd, fake, guard)
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+/// What a runner of the test runs, as the loop of the application does.
+enum Order {
+    Worker { generation: u64, jobs: std.sync.Channel<Work> }
+    SignIn { attempt: u64, address: str }
+    Revoke { session: account.Stored }
+}
+
+struct Jobs { generation: u64, sink: std.sync.Sink<Work> }
+
+@derive(Copy)
+struct Alarm2 { due_ms: i64, generation: u64, id: u64 }
+
+/// The loop of the application.
+linear struct Loop {
+    relay: Relay
+    jobs: Vec<Jobs>
+    alarms: Vec<Alarm2> = []
+    notices: str = ""
+    badge: str = ""
+    sounds: Vec<bool> = []
+    models: Vec<str> = []
+}
+
+/// What the test and its runners share.
+struct Scene {
+    address: str
+    device: std.sync.Shared<std.sync.Mutex<Device>>
+    fake: std.sync.Shared<std.sync.Mutex<Fake>>
+    guard: std.sync.Shared<std.sync.Mutex<Guard>>
+    events: std.sync.Channel<RelayEvent>
+    orders: std.sync.Channel<Order>
+    turn: std.sync.Shared<std.sync.Mutex<bool>>
+}
+
+fn run_orders(scene: Scene, tell: std.sync.Sink<RelayEvent>)
+    needs { net.Http, net.Time, net.Ids, account.Secrets, account.Store, core.Prefs, std.tasks.Tasks, std.sys.Net,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    loop {
+        let order = try { scene.orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move order {
+            .Worker { generation, jobs } => {
+                let wiring = Wiring { guard: scene.guard.share(), tell: tell.share(), turn: scene.turn.share(), language: "fr-FR" }
+                run_worker(generation, move jobs, move wiring)
+            }
+            .SignIn { attempt, address } => run_sign_in(attempt, address, scene.guard, tell)
+            .Revoke { session } => run_revoke(move session)
+        }
+    }
+}
+
+fn give(scene: Scene, move order: Order) {
+    match move scene.orders.send(move order) {
+        .Ok(_) => ()
+        .Err(refused) => match move refused {
+            .Full { item } => drop_order(move item)
+            .Closed { item } => drop_order(move item)
+        }
+    }
+}
+
+fn drop_order(move order: Order) {
+    match move order {
+        .Worker { jobs, .. } => std.sync.Channel.release(move jobs)
+        .SignIn { .. } | .Revoke { .. } => ()
+    }
+}
+
+fn apply(mut l: Loop, scene: Scene, move out: Vec<RelayEffect>) needs { net.Time } {
+    for effect in move out {
+        match move effect {
+            .Start { generation } => {
+                let jobs: std.sync.Channel<Work> = std.sync.Channel.unbounded()
+                l.jobs.push_linear(Jobs { generation, sink: jobs.sink() })
+                give(scene, .Worker { generation, jobs })
+            }
+            .Work { generation, work } => for to in l.jobs {
+                if to.generation == generation {
+                    match to.sink.send(work.clone()) {
+                        .Ok(_) | .Err(_) => ()
+                    }
+                }
+            }
+            .SignIn { attempt, address } => give(scene, .SignIn { attempt, address })
+            .Revoke { session } => give(scene, .Revoke { session })
+            .After { generation, ms, id } => l.alarms.push(Alarm2 { due_ms: net.Time.now().ticks_ms + ms, generation, id })
+            .Notice { notice } => match notice {
+                .Alert { url, .. } => l.notices.push("alert $url ")
+                .Gone { url } => l.notices.push("gone $url ")
+                .Cleared => ()
+            }
+            .Badge { message, .. } => {
+                l.badge.push("${link.encode(message)} ")
+            }
+            .Models { models } => if models is .Ok(found) { l.models = found.clone() }
+            _ => ()
+        }
+    }
+}
+
+fn step_loop(mut l: Loop, scene: Scene, move event: RelayEvent) needs { RelayAround } {
+    let out: Vec<RelayEffect> = []
+    l.relay.step(move event, net.Time.now(), mut out)
+    apply(mut l, scene, move out)
+}
+
+/// Handles one event or alarm, or waits a little.
+fn turn_once(mut l: Loop, scene: Scene) needs { RelayAround } {
+    if scene.events.recv_timeout(5_000_000) is .Ok(event) { step_loop(mut l, scene, event.clone()) }
+    let now = net.Time.now().ticks_ms
+    let i: u64 = 0
+    while i < l.alarms.len() {
+        if l.alarms[i].due_ms <= now {
+            if (try l.alarms.remove(i)) is .Ok(due) {
+                step_loop(mut l, scene, .Timer { generation: due.generation, id: due.id })
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn until(mut l: Loop, scene: Scene, done: |Loop| -> bool) needs { RelayAround } {
+    let end = net.Time.now().ticks_ms + PATIENCE_MS
+    while !done(l) {
+        assert net.Time.now().ticks_ms < end
+        turn_once(mut l, scene)
+    }
+}
+
+fn pass(mut l: Loop, scene: Scene, ms: i64) needs { RelayAround } {
+    let end = net.Time.now().ticks_ms + ms
+    while net.Time.now().ticks_ms < end { turn_once(mut l, scene) }
+}
+
+fn peek<R>(scene: Scene, read: |mut Fake| -> R from { read }) -> R { std.sync.Shared.with_mutex(scene.fake, read) }
+
+fn start_loop(scene: Scene) -> Loop needs { RelayAround } {
+    let out: Vec<RelayEffect> = []
+    let relay = Relay.new(scene.guard.share(), "Téléphone", false, net.Time.now(), mut out)
+    let l = Loop { relay, jobs: Vec.new_linear<Jobs>() }
+    apply(mut l, scene, move out)
+    l
+}
+
+/// Ends the workers and the sign-ins, then the server.
+/// Ends one loop: its relay and its workers.
+fn end_loop(move l: Loop) {
+    let Loop { relay, jobs, .. } = move l
+    Relay.drop(move relay)
+    jobs.drain_with({ move to =>
+        let Jobs { sink, .. } = move to
+        match sink.send(.End) {
+            .Ok(_) | .Err(_) => ()
+        }
+        std.sync.Sink.release(move sink)
+    })
+}
+
+fn stop_loop(move l: Loop, scene: Scene) {
+    end_loop(move l)
+    std.sync.Shared.with_mutex(scene.guard, { mut g => g.attempt += 1 })
+    std.sync.Channel.close(scene.orders)
+    std.sync.Shared.with_mutex(scene.fake, { mut f => f.stop = true })
+}
+
+fn browse(scene: Scene, redirect: str, state: str) -> u64 needs { net.Http } {
+    match move try net.Http.once(net.Request { method: .Get, url: "$redirect?code=c&state=$state" }) {
+        .Ok(reply) => reply.status
+        .Err(_) => 0
+    }
+}
+
+/// Approves the sign-in asked last in the "browser".
+fn approve(scene: Scene) needs { net.Http } {
+    let (redirect, state) = peek(scene) { mut f =>
+        (f.redirects[f.redirects.len() - 1].clone(), f.states[f.states.len() - 1].clone())
+    }
+    assert browse(scene, redirect, state) == 200
+}
+
+fn waiting(l: Loop) -> bool { l.relay.account is .Waiting { .. } }
+
+fn signed(l: Loop) -> bool { l.relay.account is .In { .. } }
+
+/// Signs in, approves, and waits for the account.
+fn sign_in_now(mut l: Loop, scene: Scene) needs { RelayAround, net.Http } {
+    step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+    until(mut l, scene, { l => waiting(l) })
+    approve(scene)
+    until(mut l, scene, { l => signed(l) })
+}
+
+fn is_refused(port: u16) -> bool needs { std.sys.Net } {
+    match move try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+fn port_of(redirect: str) -> u16 {
+    let text = redirect.split(":")[2].split("/")[0].clone()
+    (std.num.parse_u64(text) ?? 0).to_u16()
+}
+
+/// Sets the server, the device and the runners around `body`. Inlined, so that `body` may assert.
+@inline
+fn play(body: |Scene| -> ()) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, net.Http, net.Time, net.Ids, account.Secrets, account.Store, core.Prefs } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => return assert false }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Net.local_port(listener)?
+    } catch { _ => return assert false }
+    let scene = Scene {
+        address: "http://127.0.0.1:$port"
+        device: std.sync.Shared.new_mutex<Device>(Device {})
+        fake: std.sync.Shared.new_mutex<Fake>(Fake {})
+        guard: new_guard()
+        events: std.sync.Channel.unbounded()
+        orders: std.sync.Channel.unbounded()
+        turn: std.sync.Shared.new_mutex<bool>(false)
+    }
+    let tell = scene.events.sink()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8 { tasks.push_linear(fork { serve_fake(listener, scene.fake, scene.guard) }) }
+        for _ in 0..8 { tasks.push_linear(fork { run_orders(scene, tell) }) }
+        body(scene)
+        tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
+    }
+    std.sync.Sink.release(move tell)
+    let Scene { device, fake, guard, events, orders, turn, .. } = move scene
+    std.sync.Shared.release_mutex(move device)
+    std.sync.Shared.release_mutex(move fake)
+    std.sync.Shared.release_mutex(move guard)
+    std.sync.Channel.close_drain(move events, { move left => let _ = left })
+    std.sync.Channel.close_drain(move orders, { move left => drop_order(move left) })
+    std.sync.Shared.release_mutex(move turn)
+}
+
+test "A-064 A-066 A-079 A-086 signsInAndKeepsTheAccountName, theVersionThatAnswersACallIsKept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()) } {
+            play({ scene =>
+                let l = start_loop(scene)
+                assert l.relay.account == .None
+                step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+                until(mut l, scene, { l => waiting(l) })
+                if l.relay.account is .Waiting { url } { assert url.ends_with("/auth/sessions/$SESSION") }
+                approve(scene)
+                until(mut l, scene, { l => signed(l) })
+                assert l.relay.account == .In { name: "Ann", server: scene.address.clone() }
+                // The account is told once the version was read.
+                assert l.relay.version == .Some("0.14.3")
+                assert core.Prefs.text("account") == .Some("Ann")
+                let out: Vec<RelayEffect> = []
+                translate(mut l.relay, 1, [an_answer()], mut out)
+                apply(mut l, scene, move out)
+                until(mut l, scene, { l => l.relay.called_version == .Some("0.14.3") })
+                stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-068 A-069 A-073 anHttpAddressIsRefused, cancellingClosesTheLocalAddress, aSecondSignInReplacesTheOneThatWaits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()) } {
+            play({ scene =>
+                let l = start_loop(scene)
+                step_loop(mut l, scene, .SignIn { address: "http://chat.example.test" })
+                until(mut l, scene, { l => l.relay.sign_in_error.is_some() })
+                assert l.relay.sign_in_error == .Some("Adresse refusée : elle doit commencer par https://")
+                assert l.relay.account == .None
+                step_loop(mut l, scene, .SignIn { address: "http://127.0.0.1:1" })
+                until(mut l, scene, { l => l.relay.sign_in_error.is_some() })
+                assert l.relay.sign_in_error == .Some("Le serveur ne répond pas. Réessaie plus tard.")
+
+                step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+                until(mut l, scene, { l => waiting(l) })
+                let first = port_of(peek(scene) { mut f => f.redirects[0].clone() })
+                step_loop(mut l, scene, .CancelSignIn)
+                assert l.relay.account == .None
+                pass(mut l, scene, 600)
+                assert is_refused(first)
+                assert l.relay.sign_in_error == .None
+
+                step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+                until(mut l, scene, { l => waiting(l) })
+                let second = port_of(peek(scene) { mut f => f.redirects[1].clone() })
+                sign_in_now(mut l, scene)
+                assert std.sync.Shared.with_mutex(scene.device, { mut d => d.stored.is_none() })
+                pass(mut l, scene, 600)
+                assert is_refused(second)
+                assert peek(scene) { mut f => f.revoked.is_empty() }
+                assert l.relay.sign_in_error == .None
+                stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+/// The saving of a session then fails.
+service Hands {
+    fn keep_nothing(full: bool);
+    fn keep_quiet();
+}
+
+layer app.Held(move device: std.sync.Shared<std.sync.Mutex<Device>>): Hands {
+    defer drop_device(move device)
+    fn keep_nothing(full: bool) { std.sync.Shared.with_mutex(device, { mut d => d.full = full }) }
+    fn keep_quiet() { std.sync.Shared.with_mutex(device, { mut d => d.audible = false }) }
+}
+
+/// The tests keep the device of the loop, not that of the scene.
+fn kept() -> Option<account.Stored> needs { account.Store } {
+    match move try account.Store.load() {
+        .Ok(found) => found.clone()
+        .Err(_) => .None
+    }
+}
+
+test "A-076 aSecondSignInRevokesTheFirstSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            let l = start_loop(scene)
+            sign_in_now(mut l, scene)
+            sign_in_now(mut l, scene)
+            until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            assert peek(scene) { mut f => f.revoked.clone() } == ["session-1"]
+            if kept() is .Some(session) { assert session.session_id == "session-2" }
+            assert kept().is_some()
+            assert l.notices == ""
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-072 aSessionThatCannotBeSavedKeepsTheEarlierOne" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let before = kept()
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+            until(mut l, scene, { l => waiting(l) })
+            Hands.keep_nothing(true)
+            approve(scene)
+            until(mut l, scene, { l => signed(l) && l.relay.sign_in_error.is_some() })
+            assert l.relay.sign_in_error == .Some("La session n'a pas pu être enregistrée sur ce téléphone. Recommence.")
+            assert kept() == before
+            until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            assert peek(scene) { mut f => f.revoked.clone() } == ["session-1"]
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-068 A-080 aSignOutJustBeforeTheApprovalOfASignInStaysSignedOut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+            until(mut l, scene, { l => waiting(l) })
+            // The browser saves the session while the loop has not turned: the sign-out comes before its news.
+            approve(scene)
+            step_loop(mut l, scene, .SignOut)
+            until(mut l, scene, { _ => peek(scene) { mut f => f.revoked.len() == 2 } })
+            pass(mut l, scene, 300)
+            let revoked = peek(scene) { mut f => f.revoked.clone() }
+            assert revoked.contains("old-session") && revoked.contains("session-1")
+            assert l.relay.account == .None && kept() == .None
+            assert l.notices == ""
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-068 A-072 a sign-in cancelled while its session is made keeps nothing and revokes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            peek(scene) { mut f => f.cancels_at_exchange = true }
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .SignIn { address: scene.address.clone() })
+            until(mut l, scene, { l => waiting(l) })
+            approve(scene)
+            until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            assert peek(scene) { mut f => f.revoked.clone() } == ["session-1"]
+            assert kept() == .None
+            pass(mut l, scene, 100)
+            assert l.relay.sign_in_error == .None
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-080 signingOutDoesNotNotify" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            core.set(.Model { model: .Some("m") })
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .SignOut)
+            until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            assert peek(scene) { mut f => f.revoked.clone() } == ["old-session"]
+            assert l.relay.account == .None && kept() == .None
+            assert core.Prefs.text("account") == .None && core.Prefs.text("model") == .None
+            assert core.Prefs.text("server") == .Some(scene.address.clone())
+            assert l.notices == ""
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-080 signingOutDoesNotNotify, a take afterwards fails for an expired session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            let out: Vec<RelayEffect> = []
+            let at = l.relay.take("s1", net.Time.now(), mut out)
+            l.relay.step(.SignOut, net.Time.now(), mut out)
+            l.relay.receive(at, .Start { turn: 1 }, net.Time.now(), mut out)
+            l.relay.audio(at, 1, Vec.filled(6400, 1), net.Time.now(), mut out)
+            l.relay.receive(at, .Send { turn: 1 }, net.Time.now(), mut out)
+            apply(mut l, scene, move out)
+            until(mut l, scene, { l => l.badge.contains("\"session_expired\"") })
+            until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-074 A-081 anExpiredSessionTellsTheBadge, a restart still knows that the account is to be reconnected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 0)
+            peek(scene) { mut f => f.refresh_status = 401 }
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .Refresh)
+            until(mut l, scene, { l => l.relay.account == .Expired })
+            let out: Vec<RelayEffect> = []
+            let again = relay(mut out)
+            assert again.account == .Expired
+            Relay.drop(move again)
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-065 startsWithoutNetwork" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 0)
+            let l = start_loop(scene)
+            assert l.relay.account == .In { name: "Ann", server: scene.address.clone() }
+            step_loop(mut l, scene, .CancelSignIn)
+            pass(mut l, scene, 100)
+            assert peek(scene) { mut f => f.requests } == 0
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-077 anotherServerForgetsTheChosenModel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            core.set(.Model { model: .Some("n") })
+            let l = start_loop(scene)
+            sign_in_now(mut l, scene)
+            assert core.Prefs.text("model") == .Some("n")
+            signed_account("http://127.0.0.1:1", 4102444800)
+            sign_in_now(mut l, scene)
+            assert core.Prefs.text("model") == .None
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-077 anotherAccountOfTheSameServerForgetsTheChosenModel, anotherAccountOfTheSameServerForgetsTheLastLook" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            core.set(.Account { account: .Some("Bob") })
+            core.set(.Model { model: .Some("n") })
+            core.set(.AlertsSeen { at_s: .Some(123) })
+            let l = start_loop(scene)
+            sign_in_now(mut l, scene)
+            assert core.Prefs.text("account") == .Some("Ann")
+            assert core.Prefs.text("model") == .None
+            assert core.Prefs.long("alertsSeen") == .None
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-077 A-078 theSameAccountKeepsTheLastLook" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            core.set(.AlertsSeen { at_s: .Some(123) })
+            let l = start_loop(scene)
+            sign_in_now(mut l, scene)
+            pass(mut l, scene, 300)
+            assert core.Prefs.long("alertsSeen") == .Some(123)
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+fn joined(scene: Scene, connection: u64) -> bool {
+    peek(scene) { mut f => f.lives.len() > connection && f.lives[connection].joined }
+}
+
+fn ended(scene: Scene, connection: u64) -> bool { peek(scene) { mut f => f.lives[connection].ended } }
+
+fn connections(scene: Scene) -> u64 { peek(scene) { mut f => f.lives.len() } }
+
+test "A-084 R-192 live_runs_only_with_an_account_and_a_badge" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            let nobody = start_loop(scene)
+            step_loop(mut nobody, scene, .Watch { on: true })
+            pass(mut nobody, scene, 300)
+            assert connections(scene) == 0
+            end_loop(move nobody)
+
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            pass(mut l, scene, 300)
+            assert connections(scene) == 0
+            step_loop(mut l, scene, .Watch { on: true })
+            until(mut l, scene, { l => joined(scene, 0) && l.relay.joined })
+            assert l.relay.live
+            step_loop(mut l, scene, .Watch { on: false })
+            until(mut l, scene, { _ => ended(scene, 0) })
+            assert !l.relay.live && !l.relay.joined
+            pass(mut l, scene, 200)
+            assert connections(scene) == 1
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-085 R-192 the_network_back_starts_again, the next socket waits for the end of the one before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .NetworkBack)
+            step_loop(mut l, scene, .Watch { on: true })
+            until(mut l, scene, { _ => joined(scene, 0) })
+            step_loop(mut l, scene, .CheckLive)
+            pass(mut l, scene, 200)
+            assert connections(scene) == 1 && !ended(scene, 0)
+            step_loop(mut l, scene, .NetworkBack)
+            until(mut l, scene, { _ => ended(scene, 0) && joined(scene, 1) })
+            pass(mut l, scene, 200)
+            assert connections(scene) == 2 && l.relay.live
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+/// Every connection but the last is over, and that one is joined.
+fn settled(scene: Scene) -> bool {
+    peek(scene) { mut f =>
+        let good = f.lives.len() > 1
+        for i in 0..f.lives.len() {
+            if i + 1 < f.lives.len() { good = good && f.lives[i].ended } else { good = good && f.lives[i].joined && !f.lives[i].ended }
+        }
+        good
+    }
+}
+
+test "A-083 A-084 another_account_stops_the_old_connection, leaving_an_account_clears_the_approval_notices" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .Watch { on: true })
+            until(mut l, scene, { _ => joined(scene, 0) })
+            sign_in_now(mut l, scene)
+            until(mut l, scene, { _ => ended(scene, 0) && settled(scene) })
+            pass(mut l, scene, 500)
+            let count = connections(scene)
+            step_loop(mut l, scene, .SignOut)
+            until(mut l, scene, { _ => ended(scene, count - 1) })
+            pass(mut l, scene, 200)
+            assert connections(scene) == count && !l.relay.live
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-082 theModelIsReadAtTheNextConversation, the models that a call can use" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .AskModels)
+            until(mut l, scene, { l => !l.models.is_empty() })
+            assert l.models == ["m", "n"]
+            provide { account.Session.Live, webui.Memory.Live("fr-FR"), net.Pause.Live, app.Choice } {
+                core.set(.Model { model: .Some("n") })
+                assert (try call.talk.ModelChoice.model()) == .Ok("n")
+                core.set(.Model { model: .None })
+                // The default found once is kept for the account.
+                assert (try call.talk.ModelChoice.model()) == .Ok("m")
+                let before = peek(scene) { mut f => f.requests }
+                assert (try call.talk.ModelChoice.model()) == .Ok("m")
+                assert peek(scene) { mut f => f.requests } == before
+            }
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "no_alert_sound_when_not_disturbed A-083" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            Hands.keep_quiet()
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .Watch { on: true })
+            let out: Vec<RelayEffect> = []
+            let _ = l.relay.take("s1", net.Time.now(), mut out)
+            apply(mut l, scene, move out)
+            until(mut l, scene, { _ => joined(scene, 0) })
+            peek(scene) { mut f => f.blocked.push("waits") }
+            until(mut l, scene, { l => l.badge.contains("alert") })
+            assert l.badge.contains("\"sound\":false")
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "the_last_look_is_kept A-078" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            let out: Vec<RelayEffect> = []
+            let _ = l.relay.take("s1", net.Time.now(), mut out)
+            apply(mut l, scene, move out)
+            until(mut l, scene, { _ => core.Prefs.long("alertsSeen").is_some() })
+            // A value that no look of today would write, even within the same second.
+            core.set(.AlertsSeen { at_s: .Some(123) })
+            let effects: Vec<RelayEffect> = []
+            let again = Relay.new(scene.guard.share(), "Téléphone", false, net.Time.now(), mut effects)
+            let _ = again.take("s2", net.Time.now(), mut effects)
+            Relay.drop(move again)
+            pass(mut l, scene, 300)
+            assert core.Prefs.long("alertsSeen") == .Some(123)
+            step_loop(mut l, scene, .SignOut)
+            assert core.Prefs.long("alertsSeen") == .None
+            until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}

@@ -123,7 +123,23 @@ pub const NO_TABLE: Table = Table { env: [0; 233], vm: [0; 8], java_vm: 0 }
 
 /// The functions of `JNINativeInterface` and `JNIInvokeInterface`, the same for every thread of the process.
 @derive(Copy)
-pub struct Table { priv env: [u64; 233], priv vm: [u64; 8], priv java_vm: u64 }
+pub struct Table {
+    priv env: [u64; 233]
+    priv vm: [u64; 8]
+    priv java_vm: u64
+    /// The thread key made by [Table.detaching].
+    priv detach: Option<u32> = .None
+}
+
+/// The same functions, for a program whose own threads call Java. Android ends the process when a thread that it
+/// attached ends without a word: the C library calls `DetachCurrentThread` for each of them. To be called once.
+pub fn Table.detaching(t: Table) -> Table needs { JniCall } fails { JniError } {
+    let key: Vec<u32> = [0]
+    // `DetachCurrentThread(vm)` has the shape of the destructor of a key whose value is `vm`.
+    let rc = JniCall.key_create(mut key, t.vm[VM_SLOT_DETACH_CURRENT_THREAD])
+    if rc != 0 { fail JniError.Failed { code: rc } }
+    Table { env: t.env, vm: t.vm, java_vm: t.java_vm, detach: .Some(key[0]) }
+}
 
 /// Reads the functions through the `JNIEnv` that a native method receives.
 pub fn Table.read(raw: u64) -> Table needs { std.Unsafe, JniCall } fails { JniError } {
@@ -304,6 +320,8 @@ pub shareable extern service JniCall {
     @indirect priv fn put_item(fp: u64, env: u64, arr: u64, index: i32, value: u64);
     @indirect priv fn get_item(fp: u64, env: u64, arr: u64, index: i32) -> u64;
     @indirect priv fn vm_env(fp: u64, vm: u64, @ptr mut env: [u64], version: i32) -> i32;
+    priv fn key_create(@ptr mut key: [u32], destructor: u64) -> i32 = "pthread_key_create";
+    priv fn key_set(key: u32, value: u64) -> i32 = "pthread_setspecific";
     @indirect priv fn vm_attach(fp: u64, vm: u64, @ptr mut env: [u64], args: u64) -> i32;
     @indirect priv fn v_get_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr mut out: [u8]);
     @indirect priv fn v_set_bytes(fp: u64, env: u64, arr: u64, start: i32, len: i32, @ptr data: [u8]);
@@ -704,6 +722,10 @@ pub fn env_of(t: Table) -> JniEnv from t needs { JniCall } fails { JniError } {
     if JniCall.vm_env(t.vm[VM_SLOT_GET_ENV], t.java_vm, mut out, JNI_VERSION_1_6) != JNI_OK {
         let rc = JniCall.vm_attach(t.vm[VM_SLOT_ATTACH_CURRENT_THREAD_AS_DAEMON], t.java_vm, mut out, 0)
         if rc != JNI_OK { fail JniError.Failed { code: rc } }
+        if t.detach is .Some(key) {
+            let kept = JniCall.key_set(key, t.java_vm)
+            if kept != 0 { fail JniError.Failed { code: kept } }
+        }
     }
     JniEnv.from_raw(out[0], t)
 }

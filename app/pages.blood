@@ -1,0 +1,597 @@
+/// The one screen of the app: `MainActivity`, its `Navigator` and what the pages ask (`Actions`), as a state
+/// machine. It lives as long as the process, with one state for each activity.
+namespace app
+
+/// The actions of the intents of the notifications. Two, so that Android does not take one pending intent for
+/// the other.
+pub const ACTION_HOME: str = "top.supergeoff.relais.HOME"
+pub const ACTION_ACCOUNT: str = "top.supergeoff.relais.ACCOUNT"
+
+/// The codes of the requests of permissions.
+pub const ASK_TO_ASSOCIATE: i32 = 1
+pub const ASK_BLUETOOTH: i32 = 2
+pub const ASK_NOTIFICATIONS: i32 = 3
+pub const ASK_MICROPHONE: i32 = 4
+
+priv const LEVELS_KEPT: u64 = 16
+priv const BLUETOOTH_SCAN: str = "android.permission.BLUETOOTH_SCAN"
+priv const BLUETOOTH_CONNECT: str = "android.permission.BLUETOOTH_CONNECT"
+priv const POST_NOTIFICATIONS: str = "android.permission.POST_NOTIFICATIONS"
+priv const RECORD_AUDIO: str = "android.permission.RECORD_AUDIO"
+
+/// What the machine reads at each step and does not own.
+pub struct PagesInputs {
+    pub now_ms: i64
+    pub account: core.Account
+    /// `status`, `problem` and `link_test` of the [Service].
+    pub status: core.LinkStatus
+    pub problem: Option<str>
+    pub link_test: core.LinkTest
+    pub version: Option<str>
+    pub sign_in_error: Option<str>
+    pub trial: core.TrialState
+    pub outputs: Vec<core.Output>
+    pub font_scale: f32
+    /// The permissions held, and those that Android would explain before asking again.
+    pub granted: Vec<str>
+    pub rationale: Vec<str>
+    pub sdk: i32
+}
+
+/// What `onSaveInstanceState` keeps, under the keys `page`, `sheet`, `address` and `silent`.
+@derive(Eq)
+pub struct Saved {
+    pub page: str
+    pub sheet: Option<str>
+    pub address: Option<str>
+    pub silent: Vec<str>
+}
+
+/// What happens to the activities. The host numbers each one.
+pub enum PagesEvent {
+    /// `onCreate`: the state saved by the activity before, and the intent that opens this one.
+    Created { activity: u64, saved: Option<Saved>, action: Option<str>, from_history: bool }
+    Started { activity: u64 }
+    /// `onResume`, with the settings of the phone read again.
+    Resumed { activity: u64, health: core.Health }
+    Paused { activity: u64 }
+    Stopped { activity: u64, changing: bool }
+    /// `onDestroy`: the activity is forgotten.
+    Gone { activity: u64 }
+    NewIntent { activity: u64, action: Option<str> }
+    /// The answer of Android, with the settings of the phone read again.
+    Permissions { activity: u64, code: i32, permissions: Vec<str>, granted: Vec<bool>, rationale: Vec<bool>, health: core.Health }
+    Act { activity: u64, action: core.Action }
+    /// The answer to `.AskModels`.
+    Models { activity: u64, asked: u64, models: core.Models }
+    /// Nothing on the phone could open the address of `.Open`.
+    NoBrowser { activity: u64 }
+    /// Each second while an activity is resumed.
+    Tick
+    /// Something that the pages show changed.
+    Changed
+}
+
+/// A page of Android, or an address, to open.
+@derive(Eq)
+pub enum External {
+    AppSettings
+    NotificationSettings
+    /// Asks to be left out of the battery optimisation.
+    BatteryExemption
+    BatteryList
+    Url { url: str }
+}
+
+/// What is opened when nothing answers to the first. An address has `.NoBrowser` instead.
+pub fn External.fallback(e: External) -> Option<External> {
+    match e {
+        .NotificationSettings | .BatteryList => .Some(.AppSettings)
+        .BatteryExemption => .Some(.BatteryList)
+        .AppSettings | .Url { .. } => .None
+    }
+}
+
+/// The intent to start: `package_extra` goes under `android.provider.extra.APP_PACKAGE`.
+@derive(Eq)
+pub struct Intent { pub action: str, pub data: Option<str>, pub package_extra: Option<str> }
+
+pub fn External.intent(e: External, package: str) -> Intent {
+    let own = "package:$package"
+    let (action, data, extra): (str, Option<str>, Option<str>) = match e {
+        .AppSettings => ("android.settings.APPLICATION_DETAILS_SETTINGS", .Some(own), .None)
+        .NotificationSettings => ("android.settings.APP_NOTIFICATION_SETTINGS", .None, .Some(package.clone()))
+        .BatteryExemption => ("android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", .Some(own), .None)
+        .BatteryList => ("android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS", .None, .None)
+        .Url { url } => ("android.intent.action.VIEW", .Some(url.clone()), .None)
+    }
+    Intent { action, data, package_extra: extra }
+}
+
+@derive(Eq)
+pub enum PagesEffect {
+    Ask { activity: u64, code: i32, permissions: Vec<str> }
+    Open { activity: u64, target: External }
+    KeepScreenOn { activity: u64, on: bool }
+    SignIn { address: str }
+    CancelSignIn
+    SignOut
+    /// Asks the server its version again.
+    RefreshVersion
+    AskModels { activity: u64, asked: u64 }
+    StartTrial
+    SendTrial
+    CloseTrial
+    /// The screen is left: the trial closes its microphone.
+    PauseTrial
+    /// These four and `.Refresh` are events of the [Service].
+    Associate
+    CancelAssociation
+    Forget
+    TryLink
+    Refresh
+    /// The outputs, or the choice among them, may have changed.
+    SoundChanged
+    Save { activity: u64, saved: Saved }
+}
+
+/// What `MainActivity` and its `Navigator` hold: each activity has its own.
+priv struct ActivityState {
+    id: u64
+    page: core.Page = .Home
+    sheet: Option<core.Sheet> = .None
+    address: Option<str> = .None
+    /// The permissions of the request under way that Android no longer asked about before it.
+    silent: Vec<str> = []
+    /// Why the last request was refused.
+    refused: Option<str> = .None
+    no_browser: bool = false
+    health: core.Health
+    started: bool = false
+    resumed: bool = false
+    screen_on: bool = false
+    models: core.Models = .Loading
+    /// The number of the request of the models that is awaited.
+    asked: u64 = 0
+    levels: Vec<i64> = []
+    saved: Option<Saved> = .None
+}
+
+pub struct Pages {
+    priv activities: Vec<ActivityState>
+    /// The activities started and not stopped, the one in front last.
+    priv shown: Vec<u64>
+    /// The user asked to sign in: the page of the server is opened as soon as its address is known. Kept
+    /// through a rotation, and forgotten with the process, as the sign-in itself.
+    priv wants_browser: bool
+}
+
+pub fn Pages.new() -> Pages { Pages { activities: [], shown: [], wants_browser: false } }
+
+priv fn index_of(p: Pages, id: u64) -> Option<u64> {
+    for i in 0..p.activities.len() {
+        if p.activities[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// What the activity in front shows. Nothing while none is started.
+pub fn Pages.screen(p: Pages, now: PagesInputs) -> Option<core.ScreenModel> needs { core.Prefs, core.Zone } {
+    if p.shown.is_empty() { return .None }
+    let .Some(i) = index_of(p, p.shown[p.shown.len() - 1]) else { return .None }
+    .Some(model_of(p.activities[i], p.wants_browser, now))
+}
+
+priv fn model_of(a: ActivityState, wants_browser: bool, now: PagesInputs) -> core.ScreenModel needs { core.Prefs, core.Zone } {
+    let settings = core.Settings.read()
+    let outputs: Vec<core.Output> = []
+    for output in now.outputs {
+        if output.kind != .Phone { outputs.push(output.clone()) }
+    }
+    core.ScreenModel {
+        page: a.page
+        sheet: a.sheet
+        home: core.home(now.account, now.status, settings, now.version, a.health, now.now_ms)
+        account: now.account.clone()
+        status: now.status
+        problem: if a.refused is .Some(text) { .Some(text.clone()) } else { now.problem.clone() }
+        sign_in_error: core.sign_in_message(now.account, now.sign_in_error, a.no_browser)
+        connecting: core.connecting(wants_browser, now.account, now.sign_in_error)
+        pairing_notice: core.badge_notice(now.status, settings)
+        version: now.version.clone()
+        version_detail: core.version_detail(now.version, settings)
+        health: a.health
+        server: settings.server.clone()
+        address: if a.address is .Some(typed) { typed.clone() } else { (settings.server ?? "").clone() }
+        has_badge: settings.badge.is_some()
+        needs_repair: settings.needs_repair
+        badge_without_voice: settings.badge_without_voice
+        associating: core.associating(now.status, settings)
+        link_on: settings.link_on
+        link_detail: core.badge_detail(settings, now.status, now.now_ms)
+        battery: settings.battery
+        beep: settings.beep
+        answer: settings.answer
+        model: settings.model.clone()
+        device: settings.device.clone()
+        idle_seconds: settings.idle_seconds
+        // The level of the microphone moves the bars without a new page.
+        trial: if now.trial is .Talking { .Talking { level: 0 } } else { now.trial.clone() }
+        levels: a.levels.clone()
+        link_test: now.link_test.clone()
+        last_error: core.last_error_text(settings.last_error, now.now_ms)
+        models: match a.models {
+            .Loading => .Loading
+            .Failed => .Failed
+            .Listed { ids } => .Listed { ids: ids.clone() }
+        }
+        outputs
+        font_scale: now.font_scale
+    }
+}
+
+pub fn Pages.step(mut p: Pages, move event: PagesEvent, now: PagesInputs, mut out: Vec<PagesEffect>) needs { core.Prefs } {
+    match move event {
+        .Created { activity, saved, action, from_history } => {
+            forget_activity(mut p, activity)
+            let a = ActivityState { id: activity, health: core.Health { bluetooth: false, notifications: true, battery: true } }
+            created(mut a, mut p.wants_browser, move saved, move action, from_history, now, mut out)
+            save(mut a, mut out)
+            p.activities.push(move a)
+        }
+        .Started { activity } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            p.shown.push(activity)
+            p.activities[i].started = true
+            // The version of the server is only known once asked.
+            out.push(.RefreshVersion)
+            if p.activities[i].sheet == .Some(.Model) { ask_models(mut p.activities[i], mut out) }
+        }
+        .Resumed { activity, health } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            p.activities[i].resumed = true
+            read_phone(mut p.activities[i], health, mut out)
+            out.push(.Refresh)
+            show(mut p.activities[i], mut p.wants_browser, now, mut out)
+        }
+        .Paused { activity } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            p.activities[i].resumed = false
+        }
+        .Stopped { activity, changing } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            p.shown.retain({ id => id != activity })
+            p.activities[i].started = false
+            // An answer still on its way is for a screen that was left.
+            p.activities[i].asked += 1
+            // A rotation is not leaving.
+            if !changing { out.push(.PauseTrial) }
+        }
+        .Gone { activity } => forget_activity(mut p, activity)
+        .NewIntent { activity, action } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            follow(mut p.activities[i], mut p.wants_browser, move action, now, mut out)
+            save(mut p.activities[i], mut out)
+        }
+        .Permissions { activity, code, permissions, granted, rationale, health } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            permissions_answered(
+                mut p.activities[i], mut p.wants_browser, code, permissions, granted, rationale, health, now, mut out)
+            save(mut p.activities[i], mut out)
+        }
+        .Act { activity, action } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            act(mut p.activities[i], mut p.wants_browser, move action, now, mut out)
+            save(mut p.activities[i], mut out)
+        }
+        .Models { activity, asked, models } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            if p.activities[i].started && asked == p.activities[i].asked {
+                p.activities[i].models = move models
+                show(mut p.activities[i], mut p.wants_browser, now, mut out)
+            }
+        }
+        .NoBrowser { activity } => {
+            let .Some(i) = index_of(p, activity) else { return }
+            p.activities[i].no_browser = true
+            show(mut p.activities[i], mut p.wants_browser, now, mut out)
+        }
+        .Tick => for i in 0..p.activities.len() {
+            if p.activities[i].resumed { show(mut p.activities[i], mut p.wants_browser, now, mut out) }
+        }
+        .Changed => for i in 0..p.activities.len() {
+            if p.activities[i].started { show(mut p.activities[i], mut p.wants_browser, now, mut out) }
+        }
+    }
+}
+
+priv fn forget_activity(mut p: Pages, activity: u64) {
+    p.activities.retain({ a => a.id != activity })
+    p.shown.retain({ id => id != activity })
+}
+
+priv fn save(mut a: ActivityState, mut out: Vec<PagesEffect>) {
+    let next = saved_of(a)
+    if a.saved is .Some(last) && last == next { return }
+    a.saved = .Some(saved_of(a))
+    out.push(.Save { activity: a.id, saved: move next })
+}
+
+priv fn saved_of(a: ActivityState) -> Saved {
+    Saved {
+        page: a.page.saved_name()
+        sheet: if a.sheet is .Some(sheet) { .Some(sheet.saved_name()) } else { .None }
+        address: a.address.clone()
+        silent: a.silent.clone()
+    }
+}
+
+priv fn created(mut a: ActivityState, mut wants: bool, move saved: Option<Saved>, move action: Option<str>, from_history: bool, now: PagesInputs, mut out: Vec<PagesEffect>) {
+    let fresh = saved.is_none()
+    if move saved is .Some(kept) {
+        let Saved { page, sheet, address, silent } = move kept
+        a.page = core.Page.from_saved(.Some(move page))
+        a.sheet = core.Sheet.from_saved(sheet)
+        a.address = move address
+        a.silent = move silent
+    }
+    // A restored activity keeps its page, and so does one reopened from the recent apps.
+    if fresh && !from_history { follow(mut a, mut wants, move action, now, mut out) }
+}
+
+/// The page that a notification asks for.
+priv fn follow(mut a: ActivityState, mut wants: bool, move action: Option<str>, now: PagesInputs, mut out: Vec<PagesEffect>) {
+    let .Some(name) = action else { return }
+    if name == ACTION_HOME {
+        go(mut a, mut wants, .Home, now, mut out)
+    } else if name == ACTION_ACCOUNT {
+        go(mut a, mut wants, .Account, now, mut out)
+    }
+}
+
+priv fn go(mut a: ActivityState, mut wants: bool, page: core.Page, now: PagesInputs, mut out: Vec<PagesEffect>) {
+    // The microphone is never left open behind another page.
+    if a.page == .Diagnostic && page != .Diagnostic { out.push(.PauseTrial) }
+    a.page = page
+    a.sheet = .None
+    if page == .Account { out.push(.RefreshVersion) }
+    show(mut a, mut wants, now, mut out)
+}
+
+priv fn set_sheet(mut a: ActivityState, mut wants: bool, sheet: Option<core.Sheet>, now: PagesInputs, mut out: Vec<PagesEffect>) {
+    a.sheet = sheet
+    if sheet == .Some(.Model) { ask_models(mut a, mut out) }
+    show(mut a, mut wants, now, mut out)
+}
+
+priv fn ask_models(mut a: ActivityState, mut out: Vec<PagesEffect>) {
+    if !a.started { return }
+    a.asked += 1
+    a.models = .Loading
+    out.push(.AskModels { activity: a.id, asked: a.asked })
+}
+
+/// What `show` did besides drawing: the levels of the microphone, the screen kept on, and the browser.
+priv fn show(mut a: ActivityState, mut wants: bool, now: PagesInputs, mut out: Vec<PagesEffect>) {
+    // A sign-in that succeeded has nothing left to say.
+    if now.account is .In { a.no_browser = false }
+    keep_level(mut a, now.trial)
+    // The screen stays on while the phrase is said.
+    let talking = now.trial is .Talking
+    if talking != a.screen_on {
+        a.screen_on = talking
+        out.push(.KeepScreenOn { activity: a.id, on: talking })
+    }
+    if wants && now.account is .Waiting && a.resumed {
+        wants = false
+        open_browser(mut a, now.account, mut out)
+    }
+}
+
+/// Only the page of the diagnostic has the bars of the microphone.
+priv fn keep_level(mut a: ActivityState, trial: core.TrialState) {
+    if a.page == .Diagnostic && trial is .Talking { level } {
+        a.levels.push(level)
+        if a.levels.len() > LEVELS_KEPT {
+            let _ = a.levels.remove(0) ?? 0
+        }
+    } else {
+        a.levels.clear()
+    }
+}
+
+priv fn open_browser(mut a: ActivityState, account: core.Account, mut out: Vec<PagesEffect>) {
+    let .Waiting { url } = account else { return }
+    // `.NoBrowser` says otherwise.
+    a.no_browser = false
+    out.push(.Open { activity: a.id, target: .Url { url: url.clone() } })
+}
+
+/// The settings of the phone, read again each time the app comes back.
+priv fn read_phone(mut a: ActivityState, health: core.Health, mut out: Vec<PagesEffect>) {
+    let could_not = !a.health.bluetooth
+    a.health = health
+    // The names and classes of the Bluetooth outputs can now be read.
+    if could_not && health.bluetooth { out.push(.SoundChanged) }
+    // Allowed meanwhile in the settings of Android.
+    let was_nearby = a.refused is .Some(text) && text == core.PERMISSION_TEXT
+    if health.bluetooth && was_nearby { a.refused = .None }
+}
+
+priv fn ask(mut a: ActivityState, code: i32, move permissions: Vec<str>, now: PagesInputs, mut out: Vec<PagesEffect>) needs { core.Prefs } {
+    let before: Vec<core.Permission> = []
+    for name in permissions {
+        before.push(core.Permission {
+            name: name.clone()
+            granted: now.granted.contains(name)
+            asked_earlier: core.asked(name)
+            asks_again: now.rationale.contains(name)
+        })
+    }
+    a.silent = core.silent_before(before)
+    core.mark_asked(permissions)
+    out.push(.Ask { activity: a.id, code, permissions: move permissions })
+}
+
+priv fn ask_to_associate(mut a: ActivityState, now: PagesInputs, mut out: Vec<PagesEffect>) needs { core.Prefs } {
+    a.refused = .None
+    let wanted: Vec<str> = [BLUETOOTH_SCAN.clone(), BLUETOOTH_CONNECT.clone()]
+    if now.sdk >= 33 { wanted.push(POST_NOTIFICATIONS.clone()) }
+    ask(mut a, ASK_TO_ASSOCIATE, move wanted, now, mut out)
+}
+
+priv fn permissions_answered(
+    mut a: ActivityState, mut wants: bool, code: i32, permissions: Vec<str>, granted: Vec<bool>, rationale: Vec<bool>, health: core.Health,
+    now: PagesInputs, mut out: Vec<PagesEffect>,
+) {
+    // An interrupted request answers with nothing.
+    if permissions.is_empty() { return }
+    read_phone(mut a, health, mut out)
+    let answered: Vec<core.Permission> = []
+    for i in 0..permissions.len() {
+        answered.push(core.Permission {
+            name: permissions[i].clone(), granted: granted[i], asked_earlier: true, asks_again: rationale[i],
+        })
+    }
+    // Once Android does not ask any more, only the settings of the app can allow it.
+    let nearby: Vec<str> = [BLUETOOTH_SCAN.clone(), BLUETOOTH_CONNECT.clone()]
+    if code == ASK_TO_ASSOCIATE {
+        if health.bluetooth {
+            out.push(.Associate)
+        } else {
+            a.refused = .Some(core.PERMISSION_TEXT.clone())
+            settings_if_for_good(a, answered, nearby, mut out)
+        }
+    } else if code == ASK_BLUETOOTH {
+        settings_if_for_good(a, answered, nearby, mut out)
+        out.push(.Refresh)
+    } else if code == ASK_NOTIFICATIONS {
+        settings_if_for_good(a, answered, permissions, mut out)
+        out.push(.Refresh)
+    } else if code == ASK_MICROPHONE {
+        // Refused, the trial says why it cannot start.
+        out.push(.StartTrial)
+        settings_if_for_good(a, answered, [RECORD_AUDIO.clone()], mut out)
+    }
+    show(mut a, mut wants, now, mut out)
+}
+
+priv fn settings_if_for_good(a: ActivityState, answered: Vec<core.Permission>, among: Vec<str>, mut out: Vec<PagesEffect>) {
+    if core.refused_for_good(answered, among, a.silent) { out.push(.Open { activity: a.id, target: .AppSettings }) }
+}
+
+priv fn start_trial(mut a: ActivityState, now: PagesInputs, mut out: Vec<PagesEffect>) needs { core.Prefs } {
+    let wanted = core.trial_permissions(
+        now.granted.contains(RECORD_AUDIO), now.granted.contains(POST_NOTIFICATIONS), core.asked(POST_NOTIFICATIONS), now.sdk)
+    if wanted.is_empty() { out.push(.StartTrial) } else { ask(mut a, ASK_MICROPHONE, move wanted, now, mut out) }
+}
+
+priv fn fix(mut a: ActivityState, mut wants: bool, fix: core.Fix, now: PagesInputs, mut out: Vec<PagesEffect>) needs { core.Prefs } {
+    match fix {
+        .Associate => ask_to_associate(mut a, now, mut out)
+        .TryCall => {
+            go(mut a, mut wants, .Diagnostic, now, mut out)
+            start_trial(mut a, now, mut out)
+        }
+        .Bluetooth => ask(mut a, ASK_BLUETOOTH, [BLUETOOTH_SCAN.clone(), BLUETOOTH_CONNECT.clone()], now, mut out)
+        .Notifications => if now.sdk >= 33 && !now.granted.contains(POST_NOTIFICATIONS) {
+            ask(mut a, ASK_NOTIFICATIONS, [POST_NOTIFICATIONS.clone()], now, mut out)
+        } else {
+            out.push(.Open { activity: a.id, target: .NotificationSettings })
+        }
+        .Battery => out.push(.Open { activity: a.id, target: .BatteryExemption })
+    }
+}
+
+priv fn act(mut a: ActivityState, mut wants: bool, move action: core.Action, now: PagesInputs, mut out: Vec<PagesEffect>) needs { core.Prefs } {
+    match move action {
+        .Open { page } => go(mut a, mut wants, page, now, mut out)
+        .Sheet { sheet } => set_sheet(mut a, mut wants, sheet, now, mut out)
+        .Typed { address } => a.address = .Some(move address)
+        .SignIn => {
+            a.no_browser = false
+            wants = true
+            let address = if a.address is .Some(typed) { typed.clone() } else { core.Settings.read().server ?? "" }
+            out.push(.SignIn { address: trimmed(address) })
+            // The button says at once that it is working.
+            show(mut a, mut wants, now, mut out)
+        }
+        .CancelSignIn => {
+            wants = false
+            a.no_browser = false
+            out.push(.CancelSignIn)
+            show(mut a, mut wants, now, mut out)
+        }
+        .ReopenBrowser => open_browser(mut a, now.account, mut out)
+        .SignOut => {
+            a.address = .None
+            wants = false
+            out.push(.SignOut)
+            go(mut a, mut wants, .Home, now, mut out)
+        }
+        .Associate => ask_to_associate(mut a, now, mut out)
+        .CancelAssociation => out.push(.CancelAssociation)
+        .Forget => {
+            out.push(.Forget)
+            go(mut a, mut wants, .Home, now, mut out)
+        }
+        .KeepLink { on } => {
+            core.set(.LinkOn { on })
+            out.push(.Refresh)
+            show(mut a, mut wants, now, mut out)
+        }
+        .Model { model } => {
+            core.set(.Model { model: move model })
+            set_sheet(mut a, mut wants, .None, now, mut out)
+        }
+        .Answer { answer } => {
+            core.set(.Answer { answer })
+            out.push(.SoundChanged)
+            show(mut a, mut wants, now, mut out)
+        }
+        .Device { device } => {
+            core.set(.Device { device: move device })
+            out.push(.SoundChanged)
+            set_sheet(mut a, mut wants, .None, now, mut out)
+        }
+        .Idle { seconds } => {
+            core.set(.IdleSeconds { seconds })
+            show(mut a, mut wants, now, mut out)
+        }
+        .Beep { beep } => {
+            core.set(.Beep { beep })
+            out.push(.Refresh)
+            show(mut a, mut wants, now, mut out)
+        }
+        .Fix { fix: wanted } => fix(mut a, mut wants, wanted, now, mut out)
+        // What the trial and the link become comes back as `.Changed`.
+        .StartTrial => start_trial(mut a, now, mut out)
+        .SendTrial => out.push(.SendTrial)
+        .CloseTrial => out.push(.CloseTrial)
+        .TryLink => out.push(.TryLink)
+        .AppSettings => out.push(.Open { activity: a.id, target: .AppSettings })
+    }
+}
+
+/// `String.trim` of Kotlin: its white space takes the unbreakable spaces too.
+priv fn trimmed(text: str) -> str {
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        let next: u64 = at + if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+        if !is_space(code) {
+            if from.is_none() { from = .Some(at) }
+            to = next
+        }
+        at = next
+    }
+    let .Some(start) = from else { return "" }
+    text[start..to].clone()
+}
+
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}

@@ -1,0 +1,546 @@
+namespace app
+
+priv struct PageStored { values: Map<str, core.Change> = Map.new() }
+
+/// Preferences in memory and a clock without offset, for the tests of the service and of the pages.
+priv layer PagePrefs: core.Prefs {
+    let state: std.sync.Mutex<PageStored> = std.sync.Mutex.new(PageStored {})
+
+    fn text(key: str) -> Option<str> {
+        state.with({ (mut s: PageStored) -> Option<str> =>
+            let .Some(.Text { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value.clone())
+        })
+    }
+
+    fn int(key: str) -> Option<i32> {
+        state.with({ (mut s: PageStored) -> Option<i32> =>
+            let .Some(.Int { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+
+    fn long(key: str) -> Option<i64> {
+        state.with({ (mut s: PageStored) -> Option<i64> =>
+            let .Some(.Long { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+
+    fn flag(key: str) -> Option<bool> {
+        state.with({ (mut s: PageStored) -> Option<bool> =>
+            let .Some(.Flag { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+
+    fn write(changes: Vec<core.Change>) {
+        state.with({ (mut s: PageStored) -> () =>
+            for change in changes {
+                match change {
+                    .Text { key, value } => s.values.insert(key.clone(), .Text { key: key.clone(), value: value.clone() })
+                    .Int { key, value } => s.values.insert(key.clone(), .Int { key: key.clone(), value })
+                    .Long { key, value } => s.values.insert(key.clone(), .Long { key: key.clone(), value })
+                    .Flag { key, value } => s.values.insert(key.clone(), .Flag { key: key.clone(), value })
+                    .Remove { key } => {
+                        let _ = s.values.remove(key)
+                    }
+                }
+            }
+        })
+    }
+}
+
+priv layer NoOffset: core.Zone {
+    fn offset_s(wall_ms: i64) -> i64 { 0 }
+}
+
+/// A badge associated and wanted.
+priv fn associated() needs { core.Prefs } {
+    core.set(.Badge { address: .Some("C0:11:22:33:44:55") })
+}
+
+priv fn signed_in() -> core.Account { .In { name: "Ada", server: "https://relais.example" } }
+
+priv fn inputs() -> ServiceInputs {
+    ServiceInputs { allowed: true, account: signed_in(), trial: .Idle, voicing: false, calling: false, associating: false }
+}
+
+priv fn serve(mut s: Service, move event: ServiceEvent, now: ServiceInputs) -> Vec<ServiceEffect> needs { core.Prefs } {
+    let out: Vec<ServiceEffect> = []
+    s.step(move event, now, mut out)
+    out
+}
+
+priv fn start(mut s: Service, instance: u64, action: StartAction, start_id: i32, now: ServiceInputs) -> Vec<ServiceEffect> needs { core.Prefs } {
+    serve(mut s, .Started { instance, action, start_id, foreground: true }, now)
+}
+
+/// The service of instance 1, in the foreground for an associated badge.
+priv fn foreground() -> Service needs { core.Prefs } {
+    associated()
+    let s = Service.new()
+    let _ = serve(mut s, .Created { instance: 1 }, inputs())
+    let _ = start(mut s, 1, .Plain, 1, inputs())
+    s
+}
+
+priv fn link_order(instance: u64, move order: LinkOrder) -> ServiceEffect { .Link { instance, order } }
+
+priv fn waiting_notice() -> ServiceNotice { ServiceNotice { title: "En attente du badge", button: .Some(.Stop) } }
+
+test "the channel of the permanent notification" {
+    assert channel() == Channel { id: "link", name: "Liaison avec le badge", importance: 2 }
+    assert NOTICE_ID == 1
+}
+
+test "a new instance makes its link, then opens it in the foreground" {
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        assert serve(mut s, .Created { instance: 1 }, inputs()) == [link_order(1, .Create)]
+        s.status = .Waiting
+        assert start(mut s, 1, .Plain, 7, inputs()) == [
+            link_order(1, .Open)
+            link_order(1, .SettingsChanged)
+            .Watch { on: true }
+            .Notify { notice: waiting_notice() }
+        ]
+    }
+}
+
+test "A-096 the actions of the intent that starts the service" {
+    let all: Vec<StartAction> = [.Plain, .Associate, .Stop, .Test]
+    for action in all {
+        assert StartAction.from_intent(action.intent()) == action
+    }
+    assert StartAction.from_intent(.Some("other")) == .Plain
+    assert StartAction.Associate.intent() == .Some("associate")
+    assert StartAction.Stop.intent() == .Some("stop")
+    assert StartAction.Test.intent() == .Some("test")
+}
+
+test "A-095 A-094 a start refused in the foreground says why, fails the test and stops that start" {
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        let _ = serve(mut s, .TryLink { bluetooth_on: true }, inputs())
+        let out = serve(mut s, .Started { instance: 1, action: .Test, start_id: 3, foreground: false }, inputs())
+        assert out == [.StopSelf { start_id: 3 }]
+        assert s.problem == .Some(core.REFUSED_TEXT.clone())
+        assert s.link_test == .Failed { text: core.REFUSED_TEXT.clone() }
+        // It is not in the foreground: a refresh starts it again instead of looking at its link.
+        assert serve(mut s, .Refresh, inputs()) == [.StartService { action: .Plain }]
+        // The next accepted start takes the reason back.
+        let _ = start(mut s, 1, .Plain, 4, inputs())
+        assert s.problem.is_none()
+    }
+}
+
+test "A-095 A-113 a start refused from the background forgets the association asked" {
+    provide { PagePrefs } {
+        associated()
+        core.set(.LinkOn { on: false })
+        let s = Service.new()
+        assert serve(mut s, .Associate, inputs()) == [.StartService { action: .Associate }]
+        let _ = serve(mut s, .StartRefused, inputs())
+        assert s.problem == .Some(core.REFUSED_TEXT.clone())
+        assert s.link_test == .Idle
+        // Asked again: the switch is read again, as the user has set it since.
+        core.set(.LinkOn { on: true })
+        let _ = serve(mut s, .Associate, inputs())
+        let _ = start(mut s, 1, .Associate, 1, inputs())
+        let linked = inputs()
+        linked.associating = true
+        let _ = serve(mut s, .CancelAssociation, linked)
+        assert core.Settings.read().link_on
+    }
+}
+
+test "A-113 once the service took an association, the next one reads the switch again" {
+    provide { PagePrefs } {
+        associated()
+        core.set(.LinkOn { on: false })
+        let s = Service.new()
+        let _ = serve(mut s, .Associate, inputs())
+        let _ = start(mut s, 1, .Associate, 1, inputs())
+        core.set(.LinkOn { on: true })
+        let _ = serve(mut s, .Associate, inputs())
+        let _ = start(mut s, 1, .Associate, 2, inputs())
+        let under_way = inputs()
+        under_way.associating = true
+        let _ = serve(mut s, .CancelAssociation, under_way)
+        assert core.Settings.read().link_on
+    }
+}
+
+test "A-097 the button of the notification stops the link" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let out = start(mut s, 1, .Stop, 2, inputs())
+        assert !core.Settings.read().link_on
+        assert out == [
+            link_order(1, .Open)
+            link_order(1, .SettingsChanged)
+            .Watch { on: false }
+            .Stop { instance: 1, start_id: 2 }
+        ]
+    }
+}
+
+test "A-098 A-100 the service stops with the last start once nothing justifies it" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let _ = start(mut s, 1, .Plain, 5, inputs())
+        core.set(.LinkOn { on: false })
+        let waiting = inputs()
+        waiting.account = .Waiting { url: "https://relais.example/approve" }
+        let trying = inputs()
+        trying.trial = .Thinking
+        let voicing = inputs()
+        voicing.voicing = true
+        // A sign-in, a trial or its voice keeps it.
+        let keeping: Vec<ServiceInputs> = [waiting, trying, voicing]
+        for now in keeping {
+            let out = serve(mut s, .Refresh, now)
+            assert out[out.len() - 1] == .Notify { notice: s.notice(now) }
+        }
+        let out = serve(mut s, .Refresh, inputs())
+        assert out[out.len() - 1] == .Stop { instance: 1, start_id: 5 }
+        // Stopped, it is not looked at again.
+        assert serve(mut s, .Ended { instance: 1 }, inputs()).is_empty()
+    }
+}
+
+test "A-099 A-112 without the permission the badge alone does not run the service" {
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        let denied = inputs()
+        denied.allowed = false
+        assert serve(mut s, .Refresh, denied).is_empty()
+        assert s.status == .Off
+        assert s.problem == .Some(core.PERMISSION_TEXT.clone())
+        // Allowed meanwhile.
+        assert serve(mut s, .Refresh, inputs()) == [.StartService { action: .Plain }]
+        assert s.status == .Waiting && s.problem.is_none()
+    }
+}
+
+test "A-099 an association under way justifies the service without anything else" {
+    provide { PagePrefs } {
+        let s = Service.new()
+        let denied = inputs()
+        denied.allowed = false
+        let out = start(mut s, 1, .Associate, 1, denied)
+        assert out[0] == link_order(1, .RequestAssociation)
+        assert out[4] == .Notify { notice: ServiceNotice { title: "Liaison arrêtée", button: .None } }
+    }
+}
+
+test "A-102 a service that ends says nothing of its successor" {
+    provide { PagePrefs } {
+        let s = foreground()
+        core.set(.LinkOn { on: false })
+        let _ = serve(mut s, .Refresh, inputs())
+        // Recreated while the first one has not finished.
+        core.set(.LinkOn { on: true })
+        let _ = serve(mut s, .Created { instance: 2 }, inputs())
+        let _ = start(mut s, 2, .Plain, 1, inputs())
+        let _ = serve(mut s, .Link { instance: 2, status: .Connecting }, inputs())
+        assert serve(mut s, .Link { instance: 1, status: .Off }, inputs()).is_empty()
+        assert s.status == .Connecting
+        assert serve(mut s, .Ended { instance: 1 }, inputs()).is_empty()
+        // Its end neither stops the watch nor the new link.
+        assert serve(mut s, .Destroyed { instance: 1 }, inputs()) == [link_order(1, .Destroy)]
+        assert serve(mut s, .Destroyed { instance: 2 }, inputs()) == [.Watch { on: false }, link_order(2, .Destroy)]
+    }
+}
+
+test "A-102 once no service is in the foreground the ending link still tells its state" {
+    provide { PagePrefs } {
+        let s = foreground()
+        core.set(.LinkOn { on: false })
+        let _ = serve(mut s, .Refresh, inputs())
+        s.status = .Connecting
+        assert serve(mut s, .Link { instance: 1, status: .Off }, inputs()).is_empty()
+        assert s.status == .Off
+    }
+}
+
+test "A-103 A-104 A-105 A-106 the words of the notification, in their order" {
+    provide { PagePrefs } {
+        let s = Service.new()
+        let trying = inputs()
+        trying.trial = .Talking { level: 3 }
+        s.status = .Pairing
+        assert s.notice(trying).title == "Essai d'appel en cours"
+        assert s.notice(inputs()).title == "Tape le code à six chiffres affiché sur le badge."
+        let waiting = inputs()
+        waiting.account = .Waiting { url: "u" }
+        s.status = .Linked
+        assert s.notice(waiting).title == "Connexion au compte"
+        let none = inputs()
+        none.account = .None
+        assert s.notice(none).title == "Aucun compte relié"
+        assert s.notice(inputs()).title == "Badge relié"
+        let calling = inputs()
+        calling.calling = true
+        assert s.notice(calling).title == "Badge relié, appel en cours"
+        let voicing = inputs()
+        voicing.voicing = true
+        assert s.notice(voicing).title == "Essai d'appel en cours"
+        let states: Vec<core.LinkStatus> = [.Waiting, .Off, .NoBadge, .Repair, .BluetoothOff]
+        let words = [
+            "En attente du badge"
+            "Liaison arrêtée"
+            "Aucun badge associé"
+            "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau."
+            "Bluetooth coupé"
+        ]
+        for i in 0..states.len() {
+            s.status = states[i]
+            assert s.notice(inputs()).title == words[i]
+        }
+    }
+}
+
+test "A-108 the button of the notification" {
+    provide { PagePrefs } {
+        let s = Service.new()
+        let none = inputs()
+        none.account = .None
+        assert s.notice(none).button == .Some(.Open)
+        assert s.notice(inputs()).button.is_none()
+        associated()
+        assert s.notice(inputs()).button == .Some(.Stop)
+        // A badge to associate again still has its button.
+        core.set(.NeedsRepair { needed: true })
+        assert s.notice(inputs()).button == .Some(.Stop)
+        core.set(.LinkOn { on: false })
+        assert s.notice(inputs()).button.is_none()
+        assert Button.Open.label() == "Ouvrir RELAIS" && Button.Stop.label() == "Arrêter"
+    }
+}
+
+test "A-109 A-110 A-111 a badge without a link shows the word of what the settings say" {
+    provide { PagePrefs } {
+        associated()
+        core.set(.BadgeVersion { version: .Some(99) })
+        let s = Service.new()
+        let _ = serve(mut s, .Refresh, inputs())
+        assert s.status == .UpdateApp
+        assert s.notice(inputs()).title == "Mets à jour RELAIS"
+        core.set(.BadgeVersion { version: .Some(0) })
+        let _ = serve(mut s, .Refresh, inputs())
+        assert s.notice(inputs()).title == "Mets à jour le badge"
+        core.set(.LinkOn { on: false })
+        let _ = serve(mut s, .Refresh, inputs())
+        assert s.status == .Off
+        core.set(.Badge { address: .None })
+        let _ = serve(mut s, .Refresh, inputs())
+        assert s.status == .NoBadge
+        core.set(.NeedsRepair { needed: true })
+        let _ = serve(mut s, .Refresh, inputs())
+        assert s.status == .Repair
+    }
+}
+
+test "A-113 a cancelled association gives back the switch of before the first tap" {
+    provide { PagePrefs } {
+        associated()
+        core.set(.LinkOn { on: false })
+        let s = Service.new()
+        assert serve(mut s, .Associate, inputs()) == [.StartService { action: .Associate }]
+        assert core.Settings.read().link_on
+        // Tapped twice before the service took it.
+        let _ = serve(mut s, .Associate, inputs())
+        let _ = start(mut s, 1, .Associate, 1, inputs())
+        let under_way = inputs()
+        under_way.associating = true
+        // Tapped again while the link associates.
+        let _ = serve(mut s, .Associate, under_way)
+        assert serve(mut s, .CancelAssociation, under_way) == [link_order(1, .CancelAssociation)]
+        assert !core.Settings.read().link_on
+    }
+}
+
+test "A-113 nothing to cancel without a service or an association" {
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        let under_way = inputs()
+        under_way.associating = true
+        assert serve(mut s, .CancelAssociation, under_way).is_empty()
+        let _ = start(mut s, 1, .Plain, 1, inputs())
+        core.set(.LinkOn { on: false })
+        assert serve(mut s, .CancelAssociation, inputs()).is_empty()
+        assert !core.Settings.read().link_on
+    }
+}
+
+test "A-114 forgetting erases the badge and lets the link remove the pairing" {
+    provide { PagePrefs } {
+        let s = foreground()
+        core.set(.BadgeVersion { version: .Some(2) })
+        core.set(.BadgeWithoutVoice { without: true })
+        core.set(.NeedsRepair { needed: true })
+        core.set(.Battery { percent: .Some(50) })
+        core.set(.LastWake { at_ms: .Some(1) })
+        s.problem = .Some("x.")
+        let out = serve(mut s, .Forget, inputs())
+        assert out[0] == link_order(1, .Forget { address: "C0:11:22:33:44:55" })
+        assert out[1] == link_order(1, .Open)
+        let settings = core.Settings.read()
+        assert settings.badge.is_none() && settings.badge_version.is_none() && !settings.badge_without_voice
+        assert !settings.needs_repair && settings.battery.is_none() && settings.last_wake.is_none()
+        assert s.problem.is_none()
+        // Nothing is left to forget.
+        assert serve(mut s, .Forget, inputs()).is_empty()
+    }
+}
+
+test "A-114 A-115 without a service the pairing is removed directly, and may be refused" {
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        assert serve(mut s, .Forget, inputs()) == [.Unpair { address: "C0:11:22:33:44:55" }]
+        assert s.status == .NoBadge
+        let _ = serve(mut s, .UnpairRefused, inputs())
+        assert s.problem == .Some("Retire le badge dans les réglages Bluetooth d'Android.")
+    }
+}
+
+test "A-116 a test of the link that cannot succeed says why, else it starts the service" {
+    provide { PagePrefs } {
+        let s = Service.new()
+        assert serve(mut s, .TryLink { bluetooth_on: true }, inputs()).is_empty()
+        assert s.link_test == .Failed { text: "Aucun badge associé." }
+        associated()
+        let _ = serve(mut s, .TryLink { bluetooth_on: false }, inputs())
+        assert s.link_test == .Failed { text: "Active le Bluetooth." }
+        assert serve(mut s, .TryLink { bluetooth_on: true }, inputs()) == [.StartService { action: .Test }]
+        assert s.link_test == .Running
+        // The link is open before the test.
+        let out = start(mut s, 1, .Test, 1, inputs())
+        assert out[0] == link_order(1, .Open) && out[out.len() - 1] == link_order(1, .Test)
+        let _ = serve(mut s, .Test { result: .Done { delay_ms: 40 } }, inputs())
+        assert s.link_test == .Done { delay_ms: 40 }
+    }
+}
+
+test "A-117 the problem is erased once the badge is linked, and only the text asked for" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let _ = serve(mut s, .Problem { text: .Some("Badge introuvable.") }, inputs())
+        let _ = serve(mut s, .ClearProblem { text: core.BLUETOOTH_TEXT.clone() }, inputs())
+        assert s.problem == .Some("Badge introuvable.")
+        let _ = serve(mut s, .Link { instance: 1, status: .Linked }, inputs())
+        assert s.problem.is_none()
+        let _ = serve(mut s, .Problem { text: .Some(core.BLUETOOTH_TEXT.clone()) }, inputs())
+        let _ = serve(mut s, .ClearProblem { text: core.BLUETOOTH_TEXT.clone() }, inputs())
+        assert s.problem.is_none()
+    }
+}
+
+test "A-016 only a change of the account, of the call, of the step of the trial or of its voice refreshes" {
+    let talking = inputs()
+    talking.trial = .Talking { level: 1 }
+    let louder = inputs()
+    louder.trial = .Talking { level: 80 }
+    louder.allowed = false
+    louder.associating = true
+    assert !refreshes(talking, louder)
+    assert refreshes(inputs(), talking)
+    let calling = inputs()
+    calling.calling = true
+    assert refreshes(inputs(), calling)
+    let voicing = inputs()
+    voicing.voicing = true
+    assert refreshes(inputs(), voicing)
+    let expired = inputs()
+    expired.account = .Expired
+    assert refreshes(inputs(), expired)
+}
+
+test "A-009 the start of the phone and an update refresh the service, other actions do not" {
+    assert core.restarts(.Some("android.intent.action.BOOT_COMPLETED"))
+    assert core.restarts(.Some("android.intent.action.MY_PACKAGE_REPLACED"))
+    assert !core.restarts(.Some("android.intent.action.USER_PRESENT"))
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        assert serve(mut s, .Refresh, inputs()) == [.StartService { action: .Plain }]
+    }
+}
+
+test "A-099 a permission taken away stops the service of a badge alone, not that of a sign-in" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let denied = inputs()
+        denied.allowed = false
+        let waiting = inputs()
+        waiting.allowed = false
+        waiting.account = .Waiting { url: "u" }
+        let kept = serve(mut s, .Refresh, waiting)
+        assert kept[kept.len() - 1] == .Notify { notice: s.notice(waiting) }
+        let out = serve(mut s, .Refresh, denied)
+        assert out[out.len() - 1] == .Stop { instance: 1, start_id: 1 }
+    }
+}
+
+test "A-100 the end of a link stops the service with its last start" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let _ = start(mut s, 1, .Plain, 9, inputs())
+        core.set(.LinkOn { on: false })
+        assert serve(mut s, .Ended { instance: 1 }, inputs()) == [.Watch { on: false }, .Stop { instance: 1, start_id: 9 }]
+    }
+}
+
+test "A-098 a new state of the link brings the watch and the notification up to date" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let out = serve(mut s, .Link { instance: 1, status: .Linked }, inputs())
+        assert out == [.Watch { on: true }, .Notify { notice: ServiceNotice { title: "Badge relié", button: .Some(.Stop) } }]
+    }
+}
+
+test "A-102 the link of the instance before changes neither the state nor the problem of the next" {
+    provide { PagePrefs } {
+        let s = foreground()
+        let _ = serve(mut s, .Created { instance: 2 }, inputs())
+        let _ = start(mut s, 2, .Plain, 1, inputs())
+        s.status = .Connecting
+        s.problem = .Some("Badge introuvable.")
+        assert serve(mut s, .Link { instance: 1, status: .Linked }, inputs()).is_empty()
+        assert s.status == .Connecting && s.problem == .Some("Badge introuvable.")
+        // The end of the first one leaves the second in the foreground.
+        assert serve(mut s, .Destroyed { instance: 1 }, inputs()) == [link_order(1, .Destroy)]
+        assert serve(mut s, .Refresh, inputs())[0] == link_order(2, .Open)
+    }
+}
+
+test "A-095 A-112 A-117 each event takes back only its own reason" {
+    provide { PagePrefs } {
+        associated()
+        let s = Service.new()
+        s.problem = .Some("Badge introuvable.")
+        let _ = serve(mut s, .Refresh, inputs())
+        assert s.problem == .Some("Badge introuvable.")
+        let _ = start(mut s, 1, .Plain, 1, inputs())
+        assert s.problem == .Some("Badge introuvable.")
+        let _ = serve(mut s, .Associate, inputs())
+        assert s.problem.is_none()
+    }
+}
+
+test "A-112 without the permission and without a wanted badge nothing is said" {
+    provide { PagePrefs } {
+        let s = Service.new()
+        let denied = inputs()
+        denied.allowed = false
+        let _ = serve(mut s, .Refresh, denied)
+        assert s.problem.is_none() && s.status == .NoBadge
+    }
+}

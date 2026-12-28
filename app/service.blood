@@ -1,0 +1,319 @@
+/// The service that keeps the app alive for the badge, a sign-in and a trial of a call: the class
+/// `RelayService` of the original and its companion, as a state machine. The engine does the effects in their
+/// order and feeds what comes of them as later events.
+namespace app
+
+/// The identifier of the permanent notification.
+pub const NOTICE_ID: i32 = 1
+
+/// The channel of the permanent notification, which the host creates in the `onCreate` of the service.
+@derive(Eq)
+pub struct Channel { pub id: str, pub name: str, pub importance: i32 }
+
+pub fn channel() -> Channel {
+    // `NotificationManager.IMPORTANCE_LOW`.
+    Channel { id: "link", name: "Liaison avec le badge", importance: 2 }
+}
+
+/// What the service is started for.
+@derive(Copy, Eq, Show)
+pub enum StartAction { Plain, Associate, Stop, Test }
+
+/// The action of the intent which starts the service.
+pub fn StartAction.intent(a: StartAction) -> Option<str> {
+    match a {
+        .Plain => .None
+        .Associate => .Some("associate")
+        .Stop => .Some("stop")
+        .Test => .Some("test")
+    }
+}
+
+pub fn StartAction.from_intent(action: Option<str>) -> StartAction {
+    let .Some(name) = action else { return .Plain }
+    let known: Vec<StartAction> = [.Associate, .Stop, .Test]
+    for a in known {
+        if a.intent() is .Some(own) && own == name { return a }
+    }
+    .Plain
+}
+
+/// What the machine reads at each step and does not own.
+pub struct ServiceInputs {
+    /// The permission to reach Bluetooth devices.
+    pub allowed: bool
+    pub account: core.Account
+    pub trial: core.TrialState
+    pub voicing: bool
+    pub calling: bool
+    /// What the link of the running instance says.
+    pub associating: bool
+}
+
+/// Whether a change of the inputs is one that the original answered with a refresh. The level of the
+/// microphone changes all the time: only a change of step matters.
+pub fn refreshes(before: ServiceInputs, after: ServiceInputs) -> bool {
+    before.account != after.account || before.calling != after.calling || before.voicing != after.voicing
+        || step_of(before.trial) != step_of(after.trial)
+}
+
+priv fn step_of(trial: core.TrialState) -> i64 {
+    match trial {
+        .Idle => 0
+        .Talking { .. } => 1
+        .Thinking => 2
+        .Waiting => 3
+        .Done { .. } => 4
+        .Failed { .. } => 5
+    }
+}
+
+/// The button of the permanent notification: it opens the app, or starts the service with `.Stop`.
+@derive(Copy, Eq, Show)
+pub enum Button { Open, Stop }
+
+pub fn Button.label(b: Button) -> str {
+    match b {
+        .Open => "Ouvrir RELAIS"
+        .Stop => "Arrêter"
+    }
+}
+
+/// The permanent notification. Touching it opens the app with [ACTION_HOME].
+@derive(Eq)
+pub struct ServiceNotice { pub title: str, pub button: Option<Button> }
+
+pub enum ServiceEvent {
+    /// `onCreate`. The host numbers each instance of the service: one that ends says nothing of the next.
+    Created { instance: u64 }
+    /// `onStartCommand`, after `startForeground`: `foreground` says whether Android accepted it.
+    Started { instance: u64, action: StartAction, start_id: i32, foreground: bool }
+    Destroyed { instance: u64 }
+    /// Something that decides whether to run, or a setting of the badge, may have changed.
+    Refresh
+    Associate
+    CancelAssociation
+    Forget
+    /// Android did not remove the pairing asked by `.Unpair`.
+    UnpairRefused
+    TryLink { bluetooth_on: bool }
+    /// What the link of an instance says.
+    Link { instance: u64, status: core.LinkStatus }
+    Ended { instance: u64 }
+    Problem { text: Option<str> }
+    ClearProblem { text: str }
+    Test { result: core.LinkTest }
+    /// Android refused the start asked by `.StartService`.
+    StartRefused
+}
+
+/// What is asked of the link of an instance.
+@derive(Eq)
+pub enum LinkOrder {
+    Create
+    Open
+    SettingsChanged
+    RequestAssociation
+    CancelAssociation
+    Forget { address: str }
+    Test
+    Destroy
+}
+
+@derive(Eq)
+pub enum ServiceEffect {
+    StartService { action: StartAction }
+    Notify { notice: ServiceNotice }
+    /// The host, on the main thread, leaves the foreground and removes the notification only if
+    /// `stopSelfResult(start_id)` is true: a newer start may be on its way.
+    Stop { instance: u64, start_id: i32 }
+    /// A start whose foreground was refused.
+    StopSelf { start_id: i32 }
+    Link { instance: u64, order: LinkOrder }
+    /// Removes the pairing kept by Android while no service runs.
+    Unpair { address: str }
+    /// Follows the signals of the server for a wanted badge, or no longer.
+    Watch { on: bool }
+}
+
+pub struct Service {
+    pub status: core.LinkStatus
+    /// Why the last thing asked of the badge failed, as said to the user.
+    pub problem: Option<str>
+    pub link_test: core.LinkTest
+    /// The instance in the foreground.
+    priv running: Option<u64>
+    priv last_start: i32
+    /// What `.Associate` found, for `.CancelAssociation`.
+    priv link_was_on: bool
+    /// Asked and not yet taken by the service.
+    priv association_asked: bool
+}
+
+pub fn Service.new() -> Service {
+    Service {
+        status: .Off
+        problem: .None
+        link_test: .Idle
+        running: .None
+        last_start: 0
+        link_was_on: true
+        association_asked: false
+    }
+}
+
+/// The notification of the present state, which the host also gives to `startForeground`.
+pub fn Service.notice(s: Service, now: ServiceInputs) -> ServiceNotice needs { core.Prefs } {
+    let settings = core.Settings.read()
+    let trying = now.trial.running() || now.voicing
+    let button: Option<Button> = if now.account is .None {
+        .Some(.Open)
+    } else if settings.link_on && settings.badge.is_some() {
+        .Some(.Stop)
+    } else {
+        .None
+    }
+    ServiceNotice { title: core.notice_text(s.status, now.account, trying, now.calling), button }
+}
+
+pub fn Service.step(mut s: Service, move event: ServiceEvent, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    match move event {
+        .Created { instance } => out.push(.Link { instance, order: .Create })
+        .Started { instance, action, start_id, foreground } => {
+            s.running = .Some(instance)
+            s.last_start = start_id
+            if foreground { started(mut s, instance, action, now, mut out) } else { refused(mut s, start_id, mut out) }
+        }
+        .Destroyed { instance } => {
+            if s.running == .Some(instance) { s.running = .None }
+            // Unless another instance has taken over.
+            if s.running.is_none() { out.push(.Watch { on: false }) }
+            out.push(.Link { instance, order: .Destroy })
+        }
+        .Refresh => refresh(mut s, now, mut out)
+        .Associate => associate(mut s, now, mut out)
+        .CancelAssociation => {
+            let .Some(instance) = s.running else { return }
+            if !now.associating { return }
+            core.set(.LinkOn { on: s.link_was_on })
+            out.push(.Link { instance, order: .CancelAssociation })
+        }
+        .Forget => forget(mut s, now, mut out)
+        .UnpairRefused => s.problem = .Some(core.UNPAIR_BY_HAND.clone())
+        .TryLink { bluetooth_on } => {
+            if core.test_refusal(core.Settings.read(), now.allowed, bluetooth_on) is .Some(text) {
+                s.link_test = .Failed { text: text.clone() }
+            } else {
+                s.link_test = .Running
+                out.push(.StartService { action: .Test })
+            }
+        }
+        .Link { instance, status } => {
+            // A service that is ending says nothing about its successor.
+            if s.running.is_none() || s.running == .Some(instance) {
+                s.status = status
+                if status == .Linked { s.problem = .None }
+                evaluate(mut s, instance, now.associating, now, mut out)
+            }
+        }
+        .Ended { instance } => evaluate(mut s, instance, now.associating, now, mut out)
+        .Problem { text } => s.problem = move text
+        .ClearProblem { text } => clear_problem(mut s, text)
+        .Test { result } => s.link_test = move result
+        .StartRefused => refused_start(mut s)
+    }
+}
+
+priv fn started(mut s: Service, instance: u64, action: StartAction, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    clear_problem(mut s, core.REFUSED_TEXT)
+    let associating = now.associating || action == .Associate
+    if action == .Associate {
+        s.association_asked = false
+        out.push(.Link { instance, order: .RequestAssociation })
+    } else if action == .Stop {
+        core.set(.LinkOn { on: false })
+    }
+    sync(mut s, instance, associating, now, mut out)
+    // After the link is open, so that the test has something to wait for.
+    if action == .Test { out.push(.Link { instance, order: .Test }) }
+}
+
+priv fn refused(mut s: Service, start_id: i32, mut out: Vec<ServiceEffect>) {
+    refused_start(mut s)
+    s.running = .None
+    out.push(.StopSelf { start_id })
+}
+
+priv fn refused_start(mut s: Service) {
+    s.association_asked = false
+    s.problem = .Some(core.REFUSED_TEXT.clone())
+    if s.link_test is .Running { s.link_test = .Failed { text: core.REFUSED_TEXT.clone() } }
+}
+
+priv fn clear_problem(mut s: Service, text: str) {
+    let same = s.problem is .Some(problem) && problem == text
+    if same { s.problem = .None }
+}
+
+/// Brings the link to what the settings ask, then stops the service if it has nothing left to do.
+priv fn sync(mut s: Service, instance: u64, associating: bool, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    out.push(.Link { instance, order: .Open })
+    out.push(.Link { instance, order: .SettingsChanged })
+    evaluate(mut s, instance, associating, now, mut out)
+}
+
+priv fn evaluate(mut s: Service, instance: u64, associating: bool, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    if s.running != .Some(instance) { return }
+    let settings = core.Settings.read()
+    out.push(.Watch { on: core.wants_link(settings) })
+    if core.wanted(settings, now.account, now.trial, now.voicing, associating, now.allowed) {
+        out.push(.Notify { notice: s.notice(now) })
+    } else {
+        s.running = .None
+        out.push(.Stop { instance, start_id: s.last_start })
+    }
+}
+
+priv fn refresh(mut s: Service, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    if s.running is .Some(instance) {
+        sync(mut s, instance, now.associating, now, mut out)
+        return
+    }
+    let settings = core.Settings.read()
+    if now.allowed {
+        clear_problem(mut s, core.PERMISSION_TEXT)
+    } else if core.wants_link(settings) {
+        s.problem = .Some(core.PERMISSION_TEXT.clone())
+    }
+    s.status = core.shown_status(settings, now.allowed)
+    if core.wanted(settings, now.account, now.trial, now.voicing, false, now.allowed) {
+        out.push(.StartService { action: .Plain })
+    }
+}
+
+priv fn associate(mut s: Service, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    // Asked twice, the switch read now is the one of the first time.
+    let under_way = s.running.is_some() && now.associating
+    if !s.association_asked && !under_way { s.link_was_on = core.Settings.read().link_on }
+    s.association_asked = true
+    core.set(.LinkOn { on: true })
+    s.problem = .None
+    out.push(.StartService { action: .Associate })
+}
+
+priv fn forget(mut s: Service, now: ServiceInputs, mut out: Vec<ServiceEffect>) needs { core.Prefs } {
+    let .Some(address) = core.Settings.read().badge else { return }
+    core.set(.Badge { address: .None })
+    core.set(.BadgeVersion { version: .None })
+    core.set(.BadgeWithoutVoice { without: false })
+    core.set(.NeedsRepair { needed: false })
+    core.set(.Battery { percent: .None })
+    core.set(.LastWake { at_ms: .None })
+    s.problem = .None
+    if s.running is .Some(instance) {
+        out.push(.Link { instance, order: .Forget { address: address.clone() } })
+    } else {
+        out.push(.Unpair { address: address.clone() })
+    }
+    refresh(mut s, now, mut out)
+}
