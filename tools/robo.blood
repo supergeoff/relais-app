@@ -63,6 +63,28 @@ fn suite(source: str) -> Option<Class> {
     })
 }
 
+/// What stands for the Android Keystore, which Robolectric lacks: `robo/keys.blood` exports their methods.
+fn doubles() -> Vec<Class> {
+    [
+        Class {
+            name: "$HOME/KeyStoreDouble"
+            parent: "java/security/KeyStoreSpi"
+            methods: [
+                Method { name: "engineLoad", descriptor: "(Ljava/security/KeyStore$$LoadStoreParameter;)V" }
+                Method { name: "engineGetKey", descriptor: "(Ljava/lang/String;[C)Ljava/security/Key;" }
+            ]
+        }
+        Class {
+            name: "$HOME/KeyMakerDouble"
+            parent: "javax/crypto/KeyGeneratorSpi"
+            methods: [
+                Method { name: "engineInit", descriptor: "(Ljava/security/spec/AlgorithmParameterSpec;Ljava/security/SecureRandom;)V", access: PROTECTED }
+                Method { name: "engineGenerateKey", descriptor: "()Ljavax/crypto/SecretKey;", access: PROTECTED }
+            ]
+        }
+    ]
+}
+
 /// Runs the files of `robo/` whose name starts with `only`.
 pub fn robolectric(only: str) needs { Machine } fails { Failed } {
     let step = "Robolectric"
@@ -74,10 +96,13 @@ pub fn robolectric(only: str) needs { Machine } fails { Failed } {
     // Only the package at the root of a library exports: the exports of the APK are copied into it.
     write(step, "robo/exports.blood", std.bytes.of_str(read(step, "host/exports.blood")?.replace("\nnamespace host\n", "\nnamespace robo\n")))?
     let list = classes()
+    list.append_move(doubles())
     let suites: Vec<str> = []
+    let tests: Vec<str> = []
     for file in run(step, "find", ["robo", "-name", "$only*.blood"])?.lines() {
         if suite(read(step, file)?) is .Some(class) {
             suites.push(class.name.replace("/", "."))
+            for method in class.methods { tests.push("${class.name[HOME.len() + 1..]}.${method.name}") }
             list.push(class.clone())
         }
     }
@@ -104,10 +129,20 @@ pub fn robolectric(only: str) needs { Machine } fails { Failed } {
     }
     path.push(":${android_jar()}")
     let args: Vec<str> = [
-        "-cp", path, "-Djava.library.path=$DIR/lib", "-Drobolectric.offline=true", "-Drobolectric.dependency.dir=$here/$DIR/deps",
+        // What a failed `assert` says goes to stderr.
+        "-c", "exec \"$$@\" 2>&1", "sh", java("java"), "-cp", path, "-Djava.library.path=$DIR/lib", "-Drobolectric.offline=true", "-Drobolectric.dependency.dir=$here/$DIR/deps",
         "-Drobolectric.logging=stderr", "-XX:+EnableDynamicAgentLoading", "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "org.junit.runner.JUnitCore",
     ]
     for s in suites { args.push(s.clone()) }
-    let _ = run(step, java("java"), args, "", true)?
+    // A trap makes an exported function return, and JUnit sees nothing of it: each test says its name at its end.
+    let said = run(step, "sh", args, "", true)?
+    let failed = false
+    for one in tests {
+        if !said.contains("fini $one\n") {
+            complain("$one s'est arrêté avant sa fin.")
+            failed = true
+        }
+    }
+    if failed { fail Failed { step } }
 }

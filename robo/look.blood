@@ -1,0 +1,54 @@
+/// What the tests of this folder read of Android.
+namespace robo
+
+/// The last line of every test: a failed `assert` ends the exported function before it, without a word to JUnit.
+fn passed(name: str) needs { droid.Java } fails { droid.Thrown } {
+    let out = droid.Java.static_field("java/lang/System.out:Ljava/io/PrintStream;")?.as_obj()
+    droid.unit(out, "java/io/PrintStream.println(Ljava/lang/String;)V", [.Text { s: "\nfini $name" }])?
+}
+
+fn system(name: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(droid.Java.app(), "android/content/Context.getSystemService(Ljava/lang/String;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+
+/// The shadow of `real`, whose class is `class`, as `android/app/AlarmManager`.
+fn shadow(real: droid.Obj, class: str, kind: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("org/robolectric/Shadows.shadowOf(L$class;)Lorg/robolectric/shadows/$kind;", [.Obj { o: real }])?.as_obj()
+}
+
+/// `toString()`, or nothing for `null`.
+fn words(o: droid.Obj) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    if o.is_null() { return .None }
+    droid.text(o, "java/lang/Object.toString()Ljava/lang/String;", [])?
+}
+
+fn at(list: droid.Obj, i: i32) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(list, "java/util/List.get(I)Ljava/lang/Object;", [.Int { v: i }])?
+}
+
+/// As if the phone had this version of Android.
+fn become(sdk: i32) needs { droid.Java } fails { droid.Thrown } {
+    let number = droid.Java.static_call("java/lang/Integer.valueOf(I)Ljava/lang/Integer;", [.Int { v: sdk }])?.as_obj()
+    let version = droid.Java.class("android/os/Build$$VERSION")?
+    let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setStaticField(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)V", [.Obj { o: version }, .Text { s: "SDK_INT" }, .Obj { o: number }])?
+}
+
+/// The Android intent behind a pending one, which must be immutable and of request code 0.
+fn intent_of(pending: droid.Obj, kind: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let seen = shadow(pending, "android/app/PendingIntent", "ShadowPendingIntent")?
+    assert droid.bool(seen, "org/robolectric/shadows/ShadowPendingIntent.$kind()Z", [])?
+    assert droid.int(seen, "org/robolectric/shadows/ShadowPendingIntent.getFlags()I", [])? == 67108864
+    assert droid.int(seen, "org/robolectric/shadows/ShadowPendingIntent.getRequestCode()I", [])? == 0
+    droid.obj(seen, "org/robolectric/shadows/ShadowPendingIntent.getSavedIntent()Landroid/content/Intent;", [])?
+}
+
+fn action_of(intent: droid.Obj) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    droid.text(intent, "android/content/Intent.getAction()Ljava/lang/String;", [])?
+}
+
+/// The class that an intent names.
+fn target_of(intent: droid.Obj) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    let component = droid.obj(intent, "android/content/Intent.getComponent()Landroid/content/ComponentName;", [])?
+    if component.is_null() { return .None }
+    droid.text(component, "android/content/ComponentName.getClassName()Ljava/lang/String;", [])?
+}

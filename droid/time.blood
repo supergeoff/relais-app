@@ -4,12 +4,14 @@ namespace droid
 /// The delays go on while the phone sleeps.
 pub layer Time.Live: net.Time needs { Java } {
     fn now() -> net.Now {
-        try {
-            net.Now {
-                wall_ms: Java.static_call("java/lang/System.currentTimeMillis()J", [])?.as_long()
-                ticks_ms: Java.static_call("android/os/SystemClock.elapsedRealtime()J", [])?.as_long()
-            }
-        } catch { e => died(e) }
+        scoped() {
+            try {
+                net.Now {
+                    wall_ms: Java.static_call("java/lang/System.currentTimeMillis()J", [])?.as_long()
+                    ticks_ms: Java.static_call("android/os/SystemClock.elapsedRealtime()J", [])?.as_long()
+                }
+            } catch { e => died(e) }
+        }
     }
     fn offset_s(wall_ms: i64) -> i64 { offset(wall_ms) }
     fn zone() -> str {

@@ -1,0 +1,49 @@
+/// The permissions of Android, and those asked before each action.
+namespace droid
+
+priv const SCAN: str = "android.permission.BLUETOOTH_SCAN"
+priv const CONNECT: str = "android.permission.BLUETOOTH_CONNECT"
+priv const NOTIFICATIONS: str = "android.permission.POST_NOTIFICATIONS"
+priv const MICROPHONE: str = "android.permission.RECORD_AUDIO"
+
+/// What the user asks for that may need a permission.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Associate
+    /// The button of the setting "nearby devices".
+    AllowBluetooth
+    /// The button of the setting of the notifications. Nothing to ask: its page of Android is opened instead.
+    AllowNotifications
+    Trial
+}
+
+pub fn granted(permission: str) -> bool needs { Java } {
+    scoped() {
+        // PERMISSION_GRANTED is 0.
+        try { int(Java.app(), "android/content/Context.checkSelfPermission(Ljava/lang/String;)I", [.Text { s: permission.clone() }])? == 0 } catch { e => died(e) }
+    }
+}
+
+/// What the badge cannot be reached without.
+pub fn bluetooth_allowed() -> bool needs { Java } { granted(CONNECT) }
+
+/// What the home page says of the Bluetooth.
+pub fn bluetooth_health() -> bool needs { Java } { granted(SCAN) && bluetooth_allowed() }
+
+/// The permissions to request before `action`, in one request.
+pub fn permissions_for(action: Action) -> Vec<str> needs { Java, core.Prefs } {
+    match action {
+        .Associate => {
+            let wanted: Vec<str> = [SCAN.clone(), CONNECT.clone()]
+            if sdk() >= 33 { wanted.push(NOTIFICATIONS.clone()) }
+            wanted
+        }
+        .AllowBluetooth => [SCAN.clone(), CONNECT.clone()]
+        .AllowNotifications => if sdk() >= 33 && !granted(NOTIFICATIONS) { [NOTIFICATIONS.clone()] } else { [] }
+        .Trial => core.trial_permissions(granted(MICROPHONE), granted(NOTIFICATIONS), core.asked(NOTIFICATIONS), sdk())
+    }
+}
+
+priv fn sdk() -> i32 needs { Java } {
+    scoped() { try { Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() } catch { e => died(e) } }
+}

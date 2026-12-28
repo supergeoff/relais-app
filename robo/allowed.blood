@@ -1,0 +1,65 @@
+/// The permissions, over those that Android grants.
+namespace robo
+
+priv const SCAN: str = "android.permission.BLUETOOTH_SCAN"
+priv const CONNECT: str = "android.permission.BLUETOOTH_CONNECT"
+priv const NOTIFICATIONS: str = "android.permission.POST_NOTIFICATIONS"
+priv const MICROPHONE: str = "android.permission.RECORD_AUDIO"
+
+/// `verb` is `grant` or `deny`.
+priv fn decide(verb: str, permission: str) needs { droid.Java } fails { droid.Thrown } {
+    let name = droid.Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: permission.clone() }])?
+    let list = droid.Java.new_array("java/lang/String", [name])?
+    let app = shadow(droid.Java.app(), "android/app/Application", "ShadowApplication")?
+    droid.unit(app, "org/robolectric/shadows/ShadowContextWrapper.${verb}Permissions([Ljava/lang/String;)V", [.Obj { o: list }])?
+}
+
+/// A-024 A-028 the badge needs CONNECT, the home page needs SCAN and CONNECT
+@export("Java_top_supergeoff_relais_RoboAllowed_whatAndroidGrants")
+pub fn what_android_grants(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            assert !droid.bluetooth_allowed() && !droid.bluetooth_health()
+            decide("grant", CONNECT)?
+            assert droid.bluetooth_allowed() && !droid.bluetooth_health()
+            decide("grant", SCAN)?
+            assert droid.bluetooth_health()
+            decide("deny", CONNECT)?
+            assert !droid.bluetooth_allowed() && !droid.bluetooth_health()
+            passed("RoboAllowed.whatAndroidGrants")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-020 A-027 A-054 what is asked before each action, by the version of Android and by what was asked before
+@export("Java_top_supergeoff_relais_RoboAllowed_whatIsAsked")
+pub fn what_is_asked(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Prefs.Live } { try {
+            assert droid.permissions_for(.Associate) == [SCAN.clone(), CONNECT.clone(), NOTIFICATIONS.clone()]
+            assert droid.permissions_for(.AllowBluetooth) == [SCAN.clone(), CONNECT.clone()]
+            assert droid.permissions_for(.AllowNotifications) == [NOTIFICATIONS.clone()]
+            assert droid.permissions_for(.Trial) == [MICROPHONE.clone(), NOTIFICATIONS.clone()]
+            // Another permission asked before changes nothing.
+            core.mark_asked([MICROPHONE.clone()])
+            assert droid.permissions_for(.Trial) == [MICROPHONE.clone(), NOTIFICATIONS.clone()]
+            core.mark_asked([NOTIFICATIONS.clone()])
+            assert core.Prefs.flag("asked:android.permission.POST_NOTIFICATIONS") == .Some(true)
+            assert droid.permissions_for(.Trial) == [MICROPHONE.clone()]
+            decide("grant", MICROPHONE)?
+            assert droid.permissions_for(.Trial).is_empty()
+            decide("grant", NOTIFICATIONS)?
+            assert droid.permissions_for(.AllowNotifications).is_empty()
+
+            // Before Android 13, notifications need no permission.
+            decide("deny", NOTIFICATIONS)?
+            become(32)?
+            let (associate, allow) = (droid.permissions_for(.Associate), droid.permissions_for(.AllowNotifications))
+            become(35)?
+            assert associate == [SCAN.clone(), CONNECT.clone()] && allow.is_empty()
+            passed("RoboAllowed.whatIsAsked")?
+        } catch { e => droid.died(e) } } }
+    } }
+}

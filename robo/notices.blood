@@ -1,0 +1,192 @@
+/// The alerts, as the `NotificationManager` of Android keeps them.
+namespace robo
+
+priv const URL: str = "https://webui.example.test/c/chat-1"
+
+/// One notification shown.
+priv struct Shown { tag: Option<str>, id: i32, title: Option<str>, text: Option<str>, big: Option<str>, notice: droid.Obj }
+
+priv fn shown() -> Vec<Shown> needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<Shown> = []
+    let list = droid.obj(system("notification")?, "android/app/NotificationManager.getActiveNotifications()[Landroid/service/notification/StatusBarNotification;", [])?
+    for item in droid.Java.items(list) {
+        let notice = droid.obj(item, "android/service/notification/StatusBarNotification.getNotification()Landroid/app/Notification;", [])?
+        out.push(Shown {
+            tag: droid.text(item, "android/service/notification/StatusBarNotification.getTag()Ljava/lang/String;", [])?
+            id: droid.int(item, "android/service/notification/StatusBarNotification.getId()I", [])?
+            title: extra(notice, "android.title")?
+            text: extra(notice, "android.text")?
+            big: extra(notice, "android.bigText")?
+            notice
+        })
+    }
+    out
+}
+
+priv fn extra(notice: droid.Obj, name: str) -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    let extras = droid.Java.field(notice, "android/app/Notification.extras:Landroid/os/Bundle;")?.as_obj()
+    words(droid.obj(extras, "android/os/Bundle.getCharSequence(Ljava/lang/String;)Ljava/lang/CharSequence;", [.Text { s: name.clone() }])?)?
+}
+
+/// What every alert has in common, then the intent it opens.
+priv fn check_common(notice: droid.Obj, button: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    assert droid.text(notice, "android/app/Notification.getChannelId()Ljava/lang/String;", [])? == .Some("alerts")
+    // FLAG_ONLY_ALERT_ONCE and FLAG_AUTO_CANCEL, and no other.
+    assert droid.Java.field(notice, "android/app/Notification.flags:I")?.as_int() == 24
+    assert droid.Java.field(notice, "android/app/Notification.category:Ljava/lang/String;")?.as_obj().is_null()
+    let icon = droid.obj(notice, "android/app/Notification.getSmallIcon()Landroid/graphics/drawable/Icon;", [])?
+    let resources = droid.obj(droid.Java.app(), "android/content/Context.getResources()Landroid/content/res/Resources;", [])?
+    let drawable = droid.int(icon, "android/graphics/drawable/Icon.getResId()I", [])?
+    assert droid.text(resources, "android/content/res/Resources.getResourceName(I)Ljava/lang/String;", [.Int { v: drawable }])? == .Some("top.supergeoff.relais:drawable/ic_notification")
+    let buttons = droid.Java.items(droid.Java.field(notice, "android/app/Notification.actions:[Landroid/app/Notification$$Action;")?.as_obj())
+    assert buttons.len() == 1
+    assert words(droid.Java.field(buttons[0], "android/app/Notification$$Action.title:Ljava/lang/CharSequence;")?.as_obj())? == .Some(button.clone())
+    assert droid.obj(buttons[0], "android/app/Notification$$Action.getIcon()Landroid/graphics/drawable/Icon;", [])?.is_null()
+    let open = droid.Java.field(notice, "android/app/Notification.contentIntent:Landroid/app/PendingIntent;")?.as_obj()
+    let pressed = droid.Java.field(buttons[0], "android/app/Notification$$Action.actionIntent:Landroid/app/PendingIntent;")?.as_obj()
+    assert droid.bool(open, "java/lang/Object.equals(Ljava/lang/Object;)Z", [.Obj { o: pressed }])?
+    intent_of(open, "isActivityIntent")?
+}
+
+/// Tells one alert and gives back all that is shown.
+priv fn told(n: droid.Notices, url: str, what: Option<phone.alerts.Told>) -> Vec<Shown> needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<droid.NoticeOrder> = []
+    n.alert(url, what, mut out)
+    droid.show_notices(out)
+    shown()?
+}
+
+priv fn said(kind: link.AlertKind, text: str) -> Option<phone.alerts.Told> { .Some(phone.alerts.Told { kind, title: "T", text: text.clone() }) }
+
+/// A-118 the channel
+@export("Java_top_supergeoff_relais_RoboNotices_channelOfTheAlerts")
+pub fn channel_of_the_alerts(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let out: Vec<droid.NoticeOrder> = []
+            let _ = droid.Notices.new(mut out)
+            droid.show_notices(out)
+            let channel = droid.obj(system("notification")?, "android/app/NotificationManager.getNotificationChannel(Ljava/lang/String;)Landroid/app/NotificationChannel;", [.Text { s: "alerts" }])?
+            assert words(droid.obj(channel, "android/app/NotificationChannel.getName()Ljava/lang/CharSequence;", [])?)? == .Some("Alertes")
+            // IMPORTANCE_DEFAULT.
+            assert droid.int(channel, "android/app/NotificationChannel.getImportance()I", [])? == 3
+            passed("RoboNotices.channelOfTheAlerts")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-119 A-120 A-121 A-122 A-123 A-128 the words, the ids, the style, the button and the page of each alert
+@export("Java_top_supergeoff_relais_RoboNotices_eachAlertAsShown")
+pub fn each_alert_as_shown(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let made: Vec<droid.NoticeOrder> = []
+            let n = droid.Notices.new(mut made)
+            droid.show_notices(made)
+            let unknown = told(n, URL, .None)?
+            assert unknown.len() == 1
+            assert unknown[0].tag == .Some("chat-1") && unknown[0].id == 2
+            assert unknown[0].title == .Some("À valider dans Open WebUI")
+            assert unknown[0].text is .None && unknown[0].big is .None
+            assert extra(unknown[0].notice, "android.template")? is .None
+            let page = check_common(unknown[0].notice, "Ouvrir la conversation")?
+            assert action_of(page)? == .Some("android.intent.action.VIEW")
+            assert droid.text(page, "android/content/Intent.getDataString()Ljava/lang/String;", [])? == .Some(URL.clone())
+            assert target_of(page)? is .None
+
+            // The same chat and the same id: it takes the place of the one before.
+            for (kind, text, words) in [(link.AlertKind.Permission, "x", "Autorisation demandée : x"), (link.AlertKind.Question, "y", "Question : y")] {
+                let one = told(n, URL, said(kind, text))?
+                assert one.len() == 1 && one[0].id == 2
+                assert one[0].title == .Some("T") && one[0].text == .Some(words.clone()) && one[0].big == .Some(words.clone())
+                let _ = check_common(one[0].notice, "Ouvrir la conversation")?
+            }
+            for (text, words) in [("fini é 🙂", "fini é 🙂"), ("", "Réponse terminée")] {
+                let both = told(n, URL, said(.Message, text))?
+                assert both.len() == 2
+                for one in both { if one.id == 4 {
+                    assert one.tag == .Some("chat-1") && one.big == .Some(words.clone()) && one.text == .Some(words.clone())
+                    let _ = check_common(one.notice, "Ouvrir la conversation")?
+                } else { assert one.id == 2 } }
+            }
+            passed("RoboNotices.eachAlertAsShown")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// A-124 A-125 an alert leaves with its chat, and clearing goes by the id, whoever posted it
+@export("Java_top_supergeoff_relais_RoboNotices_whatLeavesAndWhatStays")
+pub fn what_leaves_and_what_stays(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let made: Vec<droid.NoticeOrder> = []
+            let earlier = droid.Notices.new(mut made)
+            droid.show_notices(made)
+            let other = "https://webui.example.test/c/chat-2"
+            for url in [URL, other] {
+                let _ = told(earlier, url, .None)?
+                let _ = told(earlier, url, said(.Message, "z"))?
+            }
+            // The permanent notification of the service has the id 1 and no tag.
+            let kept = shown()?[0].notice
+            droid.unit(system("notification")?, "android/app/NotificationManager.notify(ILandroid/app/Notification;)V", [.Int { v: 1 }, .Obj { o: kept }])?
+            assert shown()?.len() == 5
+
+            let out: Vec<droid.NoticeOrder> = []
+            earlier.gone(URL, mut out)
+            droid.show_notices(out)
+            assert shown()?.len() == 3
+            for one in shown()? { assert one.tag != .Some("chat-1") }
+
+            // Another run of the app knows nothing of those, and clears them all the same.
+            let first: Vec<droid.NoticeOrder> = []
+            let later = droid.Notices.new(mut first)
+            later.clear(true, mut first)
+            droid.show_notices(first)
+            assert shown()?.len() == 2
+            for one in shown()? { assert one.id != 2 }
+            let last: Vec<droid.NoticeOrder> = []
+            later.clear(false, mut last)
+            droid.show_notices(last)
+            assert shown()?.len() == 1 && shown()?[0].id == 1
+            passed("RoboNotices.whatLeavesAndWhatStays")?
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// Tells one state of the account and gives back all that is shown.
+priv fn became(mut n: droid.Notices, account: core.Account) -> Vec<Shown> needs { droid.Java } fails { droid.Thrown } {
+    let out: Vec<droid.NoticeOrder> = []
+    n.account(account, mut out)
+    droid.show_notices(out)
+    shown()?
+}
+
+/// A-119 A-126 A-127 A-128 the expired session: once, kept during a new sign-in, gone with that state
+@export("Java_top_supergeoff_relais_RoboNotices_expiredSession")
+pub fn expired_session(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { try {
+            let made: Vec<droid.NoticeOrder> = []
+            let n = droid.Notices.new(mut made)
+            droid.show_notices(made)
+            let signed: core.Account = .In { name: "C", server: "s" }
+            assert became(mut n, .Expired)?.is_empty()
+            assert became(mut n, signed)?.is_empty()
+            let one = became(mut n, .Expired)?
+            assert one.len() == 1 && one[0].id == 3 && one[0].tag is .None
+            assert one[0].title == .Some("Reconnecte-toi à Open WebUI") && one[0].text is .None && one[0].big is .None
+            let page = check_common(one[0].notice, "Ouvrir RELAIS")?
+            assert action_of(page)? == .Some("top.supergeoff.relais.ACCOUNT")
+            assert target_of(page)? == .Some("top.supergeoff.relais.MainActivity")
+            assert became(mut n, .Waiting { url: "u" })?.len() == 1
+            assert became(mut n, .Expired)?.len() == 1
+            assert became(mut n, signed)?.is_empty()
+            passed("RoboNotices.expiredSession")?
+        } catch { e => droid.died(e) } }
+    } }
+}

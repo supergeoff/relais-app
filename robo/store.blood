@@ -17,6 +17,7 @@ pub fn preferences_keep_their_types(env: u64, _this: u64) {
             assert core.Prefs.int("a") is .None
             core.Prefs.write([.Remove { key: "a" }])
             assert core.Prefs.text("a") is .None
+            try { passed("RoboStore.preferencesKeepTheirTypes")? } catch { e => droid.died(e) }
         } }
     } }
 }
