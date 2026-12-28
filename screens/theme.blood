@@ -1,0 +1,80 @@
+/// The colors of the two themes of Stack UI, and the font of the pages.
+namespace screens
+
+/// Colors are written as Android writes them, 0xAARRGGBB.
+@derive(Eq)
+pub struct Theme {
+    pub background: u32
+    pub foreground: u32
+    pub card: u32
+    pub muted: u32
+    pub muted_foreground: u32
+    pub border: u32
+    pub accent: u32
+    pub primary: u32
+    pub primary_pressed: u32
+    pub primary_foreground: u32
+    pub secondary: u32
+    pub secondary_pressed: u32
+    pub success: u32
+    pub success_surface: u32
+    pub warning_surface: u32
+    pub warning_border: u32
+    pub destructive: u32
+    pub destructive_surface: u32
+    pub destructive_pressed: u32
+    pub destructive_border: u32
+    pub switch_bg_off: u32
+    pub focus: u32
+    /// The bars of the system take dark icons.
+    pub light_bars: bool
+}
+
+/// The background of the launcher icon, the same in both themes.
+pub const LAUNCHER_BACKGROUND: u32 = 0xFF0A0A0Au32
+
+pub fn theme(dark: bool) -> screens.Theme {
+    if dark {
+        return screens.Theme {
+            background: 0xFF0B0B0Bu32, foreground: 0xFFECECECu32, card: 0xFF151515u32, muted: 0xFF1C1C1Cu32,
+            muted_foreground: 0xFFA3A3A3u32, border: 0x1FFFFFFFu32, accent: 0xFF2F2F2Fu32, primary: 0xFFF3F3F3u32,
+            primary_pressed: 0xFFFFFFFFu32, primary_foreground: 0xFF0B0B0Bu32, secondary: 0xFF242424u32,
+            secondary_pressed: 0xFF2F2F2Fu32, success: 0xFF4CC38Au32, success_surface: 0x294CC38Au32,
+            warning_surface: 0x29F5B83Du32, warning_border: 0x47F5B83Du32, destructive: 0xFFFF7B72u32,
+            destructive_surface: 0x29FF7B72u32, destructive_pressed: 0x40FF7B72u32, destructive_border: 0x47FF7B72u32,
+            switch_bg_off: 0xFF8A8A8Au32, focus: 0xFF6C9BFFu32, light_bars: false,
+        }
+    }
+    screens.Theme {
+        background: 0xFFFFFFFFu32, foreground: 0xFF0B0B0Bu32, card: 0xFFFFFFFFu32, muted: 0xFFF3F3F3u32,
+        muted_foreground: 0xFF5C5C5Cu32, border: 0xFFE2E2E2u32, accent: 0xFFECECECu32, primary: 0xFF0B0B0Bu32,
+        primary_pressed: 0xFF2F2F2Fu32, primary_foreground: 0xFFFFFFFFu32, secondary: 0xFFECECECu32,
+        secondary_pressed: 0xFFE2E2E2u32, success: 0xFF05713Au32, success_surface: 0xFFDCF3E5u32,
+        warning_surface: 0xFFFFF1CCu32, warning_border: 0x477C4A00u32, destructive: 0xFFB3130Bu32,
+        destructive_surface: 0xFFFDE4E1u32, destructive_pressed: 0xFFFBD2CDu32, destructive_border: 0x47B3130Bu32,
+        switch_bg_off: 0xFF8A8A8Au32, focus: 0xFF1F5FE0u32, light_bars: true,
+    }
+}
+
+/// The color of `ui` for an Android one.
+pub fn color(argb: u32) -> ui.Color {
+    let alpha = (argb >> 24u32).to_f32() / 255.0
+    ui.Color.srgb(((argb >> 16u32) & 255u32).to_u8(), ((argb >> 8u32) & 255u32).to_u8(),
+        (argb & 255u32).to_u8(), alpha)
+}
+
+/// Where the app must package the variable Figtree of `res/font/figtree_variable.ttf`: an APK asset,
+/// stored uncompressed.
+pub const FONT_ASSET: str = "fonts/figtree_variable.ttf"
+
+/// A face of `ui` and the value of the `wght` axis it takes. The app binds each one to [FONT_ASSET] with
+/// `ui.android.font` before the first frame.
+@derive(Copy, Eq, Show)
+pub struct Face { pub face: u8, pub weight: u16 }
+
+pub const FACES: [screens.Face; 4] = [
+    screens.Face { face: 0u8, weight: 400u16 },
+    screens.Face { face: 1u8, weight: 500u16 },
+    screens.Face { face: 2u8, weight: 600u16 },
+    screens.Face { face: 3u8, weight: 700u16 },
+]

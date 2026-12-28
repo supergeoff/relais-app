@@ -2,10 +2,10 @@
 Package {
     name: "phone"
     deps: [
-        Dep { name: "net" }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link" }
-        Dep { name: "account" }
-        Dep { name: "webui" }
-        Dep { name: "call" }
+        Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "webui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "call", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

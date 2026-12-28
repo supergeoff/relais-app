@@ -1,0 +1,217 @@
+/// A scripted Open WebUI, with its clock and its identifiers.
+namespace webui
+
+/// 2026-12-23 12:00:00 UTC.
+const START_MS: i64 = 1_798_027_200_000
+
+enum Step {
+    Answer { status: u64, text: str }
+    Lost
+    /// The connection is refused: the request never leaves.
+    Unsent
+}
+
+struct Route {
+    key: str
+    steps: Vec<Step>
+}
+
+struct World {
+    routes: Vec<Route> = []
+    /// "METHOD /path" of every request that left, with its body.
+    asked: Vec<str> = []
+    bodies: Vec<str> = []
+    /// Keys whose next request is refused.
+    refused: Vec<str> = []
+    elapsed: i64 = 0
+    offline_until: i64 = 0
+    ids: u64 = 0
+    offset_s: i64 = 0
+    zone: str = "UTC"
+    expired: bool = false
+}
+
+shareable service Server {
+    /// The replies of one "METHOD /path", in order; the last one stays.
+    fn plan(key: str, move steps: Vec<Step>);
+    fn refuse_once(key: str);
+    fn cut_until(ms: i64);
+    fn expire();
+    fn lives_in(zone: str, offset_s: i64);
+    fn elapsed() -> i64;
+    fn asked() -> Vec<str>;
+    fn count(key: str) -> u64;
+    fn bodies(key: str) -> Vec<str>;
+}
+
+fn method_name(method: net.Method) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Delete => "DELETE",
+    }
+}
+
+layer Server.Fake: net.Http, net.Time, net.Pause, net.Ids, account.Session, Server {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World {})
+
+    fn once(request: net.Request) -> net.Reply fails { net.Problem } {
+        let step = std.sync.Shared.with_mutex(world, { mut w => serve(mut w, request) })
+        match step {
+            .Answer { status, text } => net.Reply { status, text: text.clone() },
+            .Lost => fail net.Problem.Unreachable { unsent: false },
+            .Unsent => fail net.Problem.Unreachable { unsent: true },
+        }
+    }
+
+    fn now() -> net.Now {
+        let elapsed = std.sync.Shared.with_mutex(world, { mut w => w.elapsed })
+        net.Now { wall_ms: START_MS + elapsed, ticks_ms: elapsed }
+    }
+
+    fn offset_s(wall_ms: i64) -> i64 { std.sync.Shared.with_mutex(world, { mut w => w.offset_s }) }
+
+    fn zone() -> str { std.sync.Shared.with_mutex(world, { mut w => w.zone.clone() }) }
+
+    fn sleep(ms: i64) { std.sync.Shared.with_mutex(world, { mut w => w.elapsed += ms }) }
+
+    fn uuid() -> str {
+        let n = std.sync.Shared.with_mutex(world, { mut w =>
+            w.ids += 1
+            w.ids
+        })
+        "w$n"
+    }
+
+    fn token(min_valid_s: i64) -> str fails { net.Problem } {
+        if std.sync.Shared.with_mutex(world, { mut w => w.expired }) { fail net.Problem.SessionExpired {} }
+        "access"
+    }
+
+    fn server() -> str fails { net.Problem } { "https://host.example" }
+
+    fn ends_at() -> Option<i64> { .None }
+
+    fn account_name() -> str fails { net.Problem } { "Ann" }
+
+    fn server_version() -> str fails { net.Problem } { "1" }
+
+    fn sign_out() -> bool { true }
+
+    fn plan(key: str, move steps: Vec<Step>) {
+        std.sync.Shared.with_mutex(world, { mut w => replan(mut w, key, steps) })
+    }
+
+    fn refuse_once(key: str) { std.sync.Shared.with_mutex(world, { mut w => w.refused.push(key.clone()) }) }
+
+    fn cut_until(ms: i64) { std.sync.Shared.with_mutex(world, { mut w => w.offline_until = ms }) }
+
+    fn expire() { std.sync.Shared.with_mutex(world, { mut w => w.expired = true }) }
+
+    fn lives_in(zone: str, offset_s: i64) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            w.zone = zone.clone()
+            w.offset_s = offset_s
+        })
+    }
+
+    fn elapsed() -> i64 { std.sync.Shared.with_mutex(world, { mut w => w.elapsed }) }
+
+    fn asked() -> Vec<str> { std.sync.Shared.with_mutex(world, { mut w => w.asked.clone() }) }
+
+    fn count(key: str) -> u64 {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let n: u64 = 0
+            for seen in w.asked {
+                if seen == key { n += 1 }
+            }
+            n
+        })
+    }
+
+    fn bodies(key: str) -> Vec<str> {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let out: Vec<str> = []
+            for i in 0..w.asked.len() {
+                if w.asked[i] == key { out.push(w.bodies[i].clone()) }
+            }
+            out
+        })
+    }
+}
+
+fn replan(mut w: World, key: str, steps: Vec<Step>) {
+    let copied: Vec<Step> = []
+    for step in steps { copied.push(step.clone()) }
+    for i in 0..w.routes.len() {
+        if w.routes[i].key == key {
+            w.routes[i] = Route { key: key.clone(), steps: move copied }
+            return
+        }
+    }
+    w.routes.push(Route { key: key.clone(), steps: move copied })
+}
+
+fn serve(mut w: World, request: net.Request) -> Step {
+    assert request.bearer == .Some("access")
+    let path = request.url["https://host.example".len()..].clone()
+    let key = "${method_name(request.method)} $path"
+    for i in 0..w.refused.len() {
+        if w.refused[i] == key {
+            w.refused = []
+            return .Unsent
+        }
+    }
+    w.asked.push(key.clone())
+    w.bodies.push(match request.body {
+        .Some(body) => body.clone(),
+        .None => "",
+    })
+    if w.elapsed < w.offline_until { return .Lost }
+    for i in 0..w.routes.len() {
+        if w.routes[i].key != key { continue }
+        let step = w.routes[i].steps[0].clone()
+        if w.routes[i].steps.len() > 1 {
+            let rest: Vec<Step> = []
+            for j in 1..w.routes[i].steps.len() { rest.push(w.routes[i].steps[j].clone()) }
+            w.routes[i] = Route { key: key.clone(), steps: move rest }
+        }
+        return step
+    }
+    .Answer { status: 404, text: "{}" }
+}
+
+fn ok(text: str) -> Step { .Answer { status: 200, text: text.clone() } }
+
+fn status(code: u64) -> Step { .Answer { status: code, text: "{}" } }
+
+/// The reply of each text, in order.
+fn on(key: str, texts: Vec<str>) needs { Server } {
+    let steps: Vec<Step> = []
+    for text in texts { steps.push(ok(text)) }
+    Server.plan(key, move steps)
+}
+
+fn json(text: str) -> std.json.Value {
+    let .Some(value) = parsed(text) else {
+        assert false
+        return .Null
+    }
+    value
+}
+
+fn last_body(key: str) -> str needs { Server } {
+    let bodies = Server.bodies(key)
+    assert bodies.len() > 0
+    bodies[bodies.len() - 1].clone()
+}
+
+/// The member at the end of a dotted path of the last body of `key`, as compact JSON; `-` when absent.
+fn sent(key: str, path: str) -> str needs { Server } {
+    let value = json(last_body(key))
+    for name in path.split(".") {
+        let .Some(inner) = value.get_view(name) else { return "-" }
+        value = inner.to_owned()
+    }
+    compact(value)
+}

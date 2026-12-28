@@ -2,7 +2,7 @@
 Package {
     name: "webui"
     deps: [
-        Dep { name: "net" }
-        Dep { name: "account" }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

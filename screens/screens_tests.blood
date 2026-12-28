@@ -1,0 +1,654 @@
+/// The pages as a screen reader finds them, and what a tap on each control asks for.
+namespace screens
+
+struct Shown { model: core.ScreenModel, dark: bool = false, visit: u64 = 0, sent: Vec<core.Action> = [] }
+
+fn draw_shown(s: screens.Shown, mut v: ui.View<core.Action>) {
+    screens.draw(s.model, screens.Around { dark: s.dark, insets: ui.Insets.zero(), visit: s.visit }, mut v)
+}
+
+fn keep_sent(mut s: screens.Shown, move action: core.Action, move cmds: ui.Cmds<core.Action>)
+    -> ui.Cmds<core.Action> {
+    s.sent.push(move action)
+    move cmds
+}
+
+/// A signed-in phone with its badge linked, on `page`.
+fn sample(page: core.Page) -> core.ScreenModel {
+    core.ScreenModel {
+        page, sheet: .None,
+        home: core.Home {
+            pill: core.Pill { word: "Relié", tone: .Success }, notice: .None, step: .Ready,
+            badge: "Relié, batterie à 80 %", account: "Ana, chat.exemple.fr",
+            conversation: "Celui de mon compte, réponse écrite",
+        },
+        account: .In { name: "Ana", server: "https://chat.exemple.fr" }, status: .Linked, problem: .None,
+        sign_in_error: .None, connecting: false, pairing_notice: .None, version: .Some("0.14.3"),
+        version_detail: .Some("Vérifiée avec RELAIS"),
+        health: core.Health { bluetooth: true, notifications: true, battery: true },
+        server: .Some("https://chat.exemple.fr"), address: "https://chat.exemple.fr", has_badge: true,
+        needs_repair: false, badge_without_voice: false, associating: false, link_on: true,
+        link_detail: "Relié depuis 09:12", battery: .Some(80), beep: .None, answer: .Silent, model: .None,
+        device: .None, idle_seconds: 20, trial: .Idle, levels: [], link_test: .Idle, last_error: "Aucune",
+        models: .Loading, outputs: [], font_scale: 1.0,
+    }
+}
+
+/// A window tall enough for a whole page.
+struct Screen { w: ui.Scene<core.Action>, shell: ui.FakeShell }
+
+fn open_screen(s: screens.Shown, height: f32 = 2000.0) -> screens.Screen {
+    let screen = screens.Screen { w: ui.Scene.open<core.Action>(512, 400.0, height), shell: ui.FakeShell {} }
+    redraw(mut screen, s)
+    screen
+}
+
+fn redraw(mut screen: screens.Screen, s: screens.Shown) {
+    screen.w.invalidate()
+    let _ = screen.w.step_with(s, mut screen.shell, ui.OutlineText {}, draw_shown)
+}
+
+/// One node of the tree, in window coordinates.
+struct Read { text: str, x: f32, y: f32, w: f32, h: f32 }
+
+/// The labelled nodes in order, as `role:label`. `*` marks a checked control and `!` a dimmed one. The texts
+/// inside a button or a choice are left out: its label already says them.
+fn read(screen: screens.Screen) -> Vec<screens.Read> {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    ui.ios.visible(screen.w, mut nodes)
+    let bytes = screen.w.a11y.curr.name_bytes()
+    let out: Vec<screens.Read> = []
+    for n in nodes {
+        // A text inside a control.
+        let inside = false
+        for c in out {
+            let control = c.text.starts_with("b:") || c.text.starts_with("r:")
+            if control && n.role == 6u8 && n.x >= c.x && n.y >= c.y && n.x + n.w <= c.x + c.w
+                && n.y + n.h <= c.y + c.h {
+                inside = true
+            }
+        }
+        if inside { continue }
+        let at = n.label_at.to_u64()
+        let role = match n.role {
+            5u8 => "h"
+            6u8 => "t"
+            7u8 => "b"
+            8u8 => "f"
+            9u8 => "s"
+            12u8 => "r"
+            13u8 => "i"
+            _ => "?"
+        }
+        let text = "${role}:${std.text.from_utf8_lossy(bytes[at..at + n.label_len.to_u64()])}"
+        if (n.flags & ui.CHECKED) != 0u8 { text.push("*") }
+        if (n.flags & ui.DISABLED) != 0u8 { text.push("!") }
+        out.push(screens.Read { text, x: n.x, y: n.y, w: n.w, h: n.h })
+    }
+    out
+}
+
+fn texts(screen: screens.Screen) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in read(screen) { out.push(node.text.clone()) }
+    out
+}
+
+fn says(s: screens.Shown) -> Vec<str> { texts(open_screen(s)) }
+
+/// The node read as `wanted`, the `nth` from 0.
+fn node(screen: screens.Screen, wanted: str, nth: u64 = 0u64) -> screens.Read {
+    let seen: u64 = 0
+    for n in read(screen) {
+        if n.text == wanted {
+            if seen == nth {
+                return screens.Read { text: n.text.clone(), x: n.x, y: n.y, w: n.w, h: n.h }
+            }
+            seen += 1u64
+        }
+    }
+    assert false
+    screens.Read { text: "", x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn tap_at(mut screen: screens.Screen, mut s: screens.Shown, x: f32, y: f32) {
+    screen.w.input_with(mut s, .Down { x, y }, draw_shown, keep_sent)
+    screen.w.input_with(mut s, .Up { x, y }, draw_shown, keep_sent)
+    redraw(mut screen, s)
+}
+
+fn tap(mut screen: screens.Screen, mut s: screens.Shown, wanted: str, nth: u64 = 0u64) {
+    let n = node(screen, wanted, nth)
+    tap_at(mut screen, mut s, n.x + n.w / 2.0, n.y + n.h / 2.0)
+}
+
+/// What one tap on `wanted` asks for.
+fn asks(move model: core.ScreenModel, wanted: str, nth: u64 = 0u64) -> Vec<core.Action> {
+    let s = screens.Shown { model: move model }
+    let screen = open_screen(s)
+    tap(mut screen, mut s, wanted, nth)
+    move s.sent
+}
+
+test "A-225 A-234 the home header has the name, the pill and no button back" {
+    let screen = open_screen(screens.Shown { model: sample(.Home) })
+    assert texts(screen)[0u64..2u64] == ["h:RELAIS", "t:Relié"]
+    assert node(screen, "h:RELAIS").y < 64.0
+}
+
+test "A-225 A-227 A-234 another page has a button back and its title, and Escape goes home" {
+    let s = screens.Shown { model: sample(.Help) }
+    let screen = open_screen(s)
+    assert texts(screen)[0u64..2u64] == ["b:Retour", "h:Aide"]
+    assert node(screen, "b:Retour").w == 48.0 && node(screen, "b:Retour").h == 48.0
+    tap(mut screen, mut s, "b:Retour")
+    screen.w.input_with(mut s, .Key { key: .Escape }, draw_shown, keep_sent)
+    assert s.sent == [.Open { page: .Home }, .Open { page: .Home }]
+}
+
+test "A-227 Escape on the home page asks for nothing, and closes the sheet first elsewhere" {
+    let home = screens.Shown { model: sample(.Home) }
+    let screen = open_screen(home)
+    screen.w.input_with(mut home, .Key { key: .Escape }, draw_shown, keep_sent)
+    assert home.sent == []
+    let model = sample(.Conversation)
+    model.sheet = .Some(.Device)
+    let s = screens.Shown { model: move model }
+    let open = open_screen(s)
+    open.w.input_with(mut s, .Key { key: .Escape }, draw_shown, keep_sent)
+    assert s.sent == [.Sheet { sheet: .None }]
+}
+
+test "A-229 a page keeps its scroll while it changes, and starts at its top at the next visit" {
+    let s = screens.Shown { model: sample(.Help) }
+    let screen = open_screen(s, 300.0)
+    let top = node(screen, "h:ALERTES").y
+    screen.w.input_with(mut s, .Wheel { x: 200.0, y: 200.0, dx: 0.0, dy: 40.0 }, draw_shown, keep_sent)
+    redraw(mut screen, s)
+    let moved = node(screen, "t:Sur le téléphone").y
+    s.model.health.battery = false
+    redraw(mut screen, s)
+    assert node(screen, "t:Sur le téléphone").y == moved
+    s.model.page = .Account
+    s.visit = 1u64
+    redraw(mut screen, s)
+    s.model.page = .Help
+    s.visit = 2u64
+    redraw(mut screen, s)
+    assert node(screen, "h:ALERTES").y == top
+}
+
+test "A-231 the insets of the system are left free around the header and the page" {
+    let w = ui.Scene.open<core.Action>(512, 400.0, 800.0)
+    let shell = ui.FakeShell {}
+    let s = screens.Shown { model: sample(.Home) }
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, { s, mut v =>
+        let insets = ui.Insets { left: 10.0, top: 30.0, right: 0.0, bottom: 0.0 }
+        screens.draw(s.model, screens.Around { dark: false, insets, visit: 0u64 }, mut v)
+    })
+    let screen = screens.Screen { w: move w, shell: move shell }
+    let name = node(screen, "h:RELAIS")
+    assert name.y >= 42.0 && name.x >= 70.0
+}
+
+test "A-236 the ready home shows two cards of lines, each opening its page" {
+    let s = screens.Shown { model: sample(.Home) }
+    assert says(s) == [
+        "h:RELAIS", "t:Relié", "b:Badge Relié, batterie à 80 %", "b:Compte Ana, chat.exemple.fr",
+        "b:Conversation Celui de mon compte, réponse écrite", "b:Diagnostic Essayer un appel ou la liaison",
+        "b:Aide Réglages du téléphone",
+    ]
+    assert asks(sample(.Home), "b:Badge Relié, batterie à 80 %") == [.Open { page: .Badge }]
+    assert asks(sample(.Home), "b:Compte Ana, chat.exemple.fr") == [.Open { page: .Account }]
+    assert asks(sample(.Home), "b:Conversation Celui de mon compte, réponse écrite")
+        == [.Open { page: .Conversation }]
+    assert asks(sample(.Home), "b:Diagnostic Essayer un appel ou la liaison") == [.Open { page: .Diagnostic }]
+    assert asks(sample(.Home), "b:Aide Réglages du téléphone") == [.Open { page: .Help }]
+}
+
+test "A-245 the line of the help page says when a setting is to correct" {
+    let model = sample(.Home)
+    model.health.battery = false
+    assert says(screens.Shown { model: move model }).contains("b:Aide Un réglage est à corriger")
+}
+
+/// The home page without an account and without a badge.
+fn signed_out() -> core.ScreenModel {
+    let model = sample(.Home)
+    model.account = .None
+    model.has_badge = false
+    model.home.step = .SignIn
+    model.home.pill = core.Pill { word: "Arrêté", tone: .Neutral }
+    model.server = .None
+    model.address = ""
+    model
+}
+
+test "A-235 A-241 A-247 A-248 without an account the home welcomes and asks for the address" {
+    assert says(screens.Shown { model: signed_out() }) == [
+        "h:RELAIS", "t:Arrêté", "t:Relie ton compte Open WebUI",
+        "t:Le badge capte ta voix, le téléphone mène la conversation dans ton compte.", "h:COMPTE",
+        "t:Adresse d'Open WebUI", "f:Adresse d'Open WebUI", "b:Se connecter",
+    ]
+    assert asks(signed_out(), "b:Se connecter") == [.SignIn]
+}
+
+test "A-247 the field sends what is typed, and Enter signs in" {
+    let s = screens.Shown { model: signed_out() }
+    let screen = open_screen(s)
+    tap(mut screen, mut s, "f:Adresse d'Open WebUI")
+    screen.w.input_with(mut s, .Commit { text: "h" }, draw_shown, keep_sent)
+    screen.w.input_with(mut s, .Key { key: .Enter }, draw_shown, keep_sent)
+    assert s.sent == [.Typed { address: "h" }, .SignIn]
+}
+
+test "A-248 A-249 a known server signs in again, and connecting dims the button and offers to cancel" {
+    let model = signed_out()
+    model.server = .Some("https://chat.exemple.fr")
+    model.sign_in_error = .Some("Aucun navigateur sur ce téléphone.")
+    let again = says(screens.Shown { model: move model })
+    assert again.contains("b:Se reconnecter") && again.contains("t:Aucun navigateur sur ce téléphone.")
+    let waiting = signed_out()
+    waiting.connecting = true
+    let s = screens.Shown { model: move waiting }
+    let screen = open_screen(s)
+    assert texts(screen).contains("t:Connexion…!") && !texts(screen).contains("b:Se connecter")
+    tap(mut screen, mut s, "t:Connexion…!")
+    assert s.sent == []
+    tap(mut screen, mut s, "b:Annuler")
+    assert s.sent == [.CancelSignIn]
+}
+
+/// The account is waiting for the browser.
+fn waiting_browser() -> core.ScreenModel {
+    let model = signed_out()
+    model.account = .Waiting { url: "https://chat.exemple.fr/auth" }
+    model.home.step = .WaitBrowser
+    model
+}
+
+test "A-235 A-250 while the browser answers the page can be cancelled or reopened" {
+    let seen = says(screens.Shown { model: waiting_browser() })
+    assert seen[4u64..seen.len()] == [
+        "h:COMPTE", "t:Termine dans le navigateur", "t:Cette page se met à jour dès que tu as accepté.",
+        "b:Annuler", "b:Rouvrir la page",
+    ]
+    assert asks(waiting_browser(), "b:Annuler") == [.CancelSignIn]
+    assert asks(waiting_browser(), "b:Rouvrir la page") == [.ReopenBrowser]
+}
+
+test "A-236 A-241 without an account but with a badge, no welcome and the lines Badge and Aide" {
+    let model = signed_out()
+    model.has_badge = true
+    model.home.badge = "Liaison arrêtée"
+    let seen = says(screens.Shown { model: move model })
+    assert seen[2u64] == "h:COMPTE"
+    assert seen[seen.len() - 2u64..seen.len()] == ["b:Badge Liaison arrêtée", "b:Aide Réglages du téléphone"]
+}
+
+/// Signed in and without a badge.
+fn unpaired() -> core.ScreenModel {
+    let model = sample(.Home)
+    model.has_badge = false
+    model.status = .NoBadge
+    model.home.step = .Pair
+    model
+}
+
+test "A-235 A-236 A-251 A-253 without a badge the home offers to associate one over the account" {
+    assert says(screens.Shown { model: unpaired() }) == [
+        "h:RELAIS", "t:Relié", "h:BADGE", "t:Aucun badge associé", "t:Allume le badge, puis touche Associer",
+        "b:Associer", "h:COMPTE", "t:Ana", "t:chat.exemple.fr", "b:Se déconnecter",
+        "b:Conversation Celui de mon compte, réponse écrite", "b:Diagnostic Essayer un appel ou la liaison",
+        "b:Aide Réglages du téléphone",
+    ]
+    assert asks(unpaired(), "b:Associer") == [.Associate]
+    assert asks(unpaired(), "b:Se déconnecter") == [.SignOut]
+}
+
+test "A-240 A-253 while pairing the problem is said on the line of the badge only" {
+    let model = unpaired()
+    model.problem = .Some("Active le Bluetooth.")
+    let seen = says(screens.Shown { model: move model })
+    assert seen[3u64..6u64] == ["t:Aucun badge associé", "t:Active le Bluetooth.", "b:Associer"]
+}
+
+test "A-254 an association under way shows the search, then the code, and can be cancelled" {
+    let model = unpaired()
+    model.associating = true
+    model.status = .Searching
+    let seen = says(screens.Shown { model: move model })
+    assert seen[3u64..6u64] == ["t:Recherche du badge", "t:Allume le badge", "b:Annuler"]
+    let found = unpaired()
+    found.associating = true
+    found.status = .Pairing
+    found.home.notice = .Some(core.NoticeText { text: core.PAIRING_TEXT.clone(), tone: .Neutral })
+    let s = screens.Shown { model: move found }
+    let screen = open_screen(s)
+    assert texts(screen)[2u64..7u64] == [
+        "t:Tape le code à six chiffres affiché sur le badge.", "h:BADGE", "t:Badge trouvé",
+        "t:En attente du code", "b:Annuler",
+    ]
+    tap(mut screen, mut s, "b:Annuler")
+    assert s.sent == [.CancelAssociation]
+}
+
+test "A-237 A-238 an expired session is said once on the account page, over the form" {
+    let model = sample(.Account)
+    model.account = .Expired
+    model.home.notice = .Some(core.NoticeText {
+        text: "Ta session a expiré. Reconnecte-toi pour reparler au badge.", tone: .Danger,
+    })
+    assert says(screens.Shown { model: move model }) == [
+        "b:Retour", "h:Compte", "t:Ta session a expiré. Reconnecte-toi pour reparler au badge.",
+        "t:Adresse d'Open WebUI", "f:Adresse d'Open WebUI", "b:Se reconnecter",
+    ]
+}
+
+test "A-239 the version notice has a button that tries a call, and Associer takes the place of the one of the line" {
+    let model = sample(.Home)
+    model.home.notice = .Some(core.NoticeText { text: "Ton serveur est en version 0.15.0.", tone: .Warning,
+        fix: .Some(.TryCall) })
+    let seen = says(screens.Shown { model: move model })
+    assert seen[2u64..4u64] == ["t:Ton serveur est en version 0.15.0.", "b:Essayer un appel"]
+    let again = sample(.Home)
+    again.home.notice = .Some(core.NoticeText { text: "Version.", tone: .Warning, fix: .Some(.TryCall) })
+    assert asks(move again, "b:Essayer un appel") == [.Fix { fix: .TryCall }]
+    let repair = unpaired()
+    repair.home.notice = .Some(core.NoticeText { text: core.REPAIR_TEXT.clone(), tone: .Danger,
+        fix: .Some(.Associate) })
+    let said = says(screens.Shown { model: move repair })
+    assert said[3u64] == "b:Associer" && said[7u64] == "h:COMPTE"
+}
+
+test "A-243 A-251 the account page shows the name, the host and the way out" {
+    assert says(screens.Shown { model: sample(.Account) }) == [
+        "b:Retour", "h:Compte", "t:Ana", "t:chat.exemple.fr", "b:Se déconnecter", "t:Version du serveur",
+        "t:Vérifiée avec RELAIS", "t:0.14.3",
+    ]
+    let nameless = sample(.Account)
+    nameless.account = .In { name: "", server: "https://chat.exemple.fr" }
+    let seen = says(screens.Shown { model: move nameless })
+    assert seen[2u64..4u64] == ["t:chat.exemple.fr", "b:Se déconnecter"]
+}
+
+test "A-251 a font scale over 1,15 puts the button to sign out under the name" {
+    let small = open_screen(screens.Shown { model: sample(.Account) })
+    assert node(small, "b:Se déconnecter").x > 100.0
+    let model = sample(.Account)
+    model.font_scale = 1.3
+    let large = open_screen(screens.Shown { model: move model })
+    let button = node(large, "b:Se déconnecter")
+    let name = node(large, "t:chat.exemple.fr")
+    assert button.y >= name.y + name.h && button.x < 40.0
+    assert node(large, "t:Ana").h > node(small, "t:Ana").h
+}
+
+test "A-252 an unknown version says Inconnue" {
+    let model = sample(.Account)
+    model.version = .None
+    model.version_detail = .None
+    let seen = says(screens.Shown { model: move model })
+    assert seen[seen.len() - 2u64..seen.len()] == ["t:Version du serveur", "t:Inconnue"]
+}
+
+test "A-255 A-256 A-257 the badge page has the link, the battery and the way to forget" {
+    assert says(screens.Shown { model: sample(.Badge) }) == [
+        "b:Retour", "h:Badge", "t:Garder la liaison", "t:Relié depuis 09:12", "s:Garder la liaison*",
+        "t:Batterie", "t:80 %", "t:Oublier ce badge", "b:Oublier",
+    ]
+    assert asks(sample(.Badge), "s:Garder la liaison*") == [.KeepLink { on: false }]
+    assert asks(sample(.Badge), "b:Oublier") == [.Forget]
+    let model = sample(.Badge)
+    model.status = .Waiting
+    model.link_on = false
+    model.battery = .None
+    model.link_detail = "Le badge ne peut pas joindre le téléphone"
+    model.problem = .Some("Android a refusé de démarrer la liaison.")
+    assert says(screens.Shown { model: move model })[2u64..9u64] == [
+        "t:Android a refusé de démarrer la liaison.", "t:Garder la liaison",
+        "t:Le badge ne peut pas joindre le téléphone", "s:Garder la liaison", "t:Batterie",
+        "t:Au dernier réveil", "t:Inconnue",
+    ]
+}
+
+test "A-253 A-254 the badge page of an unpaired or lost badge shows the pairing under its notice" {
+    let model = sample(.Badge)
+    model.needs_repair = true
+    model.pairing_notice = .Some(core.NoticeText { text: core.REPAIR_TEXT.clone(), tone: .Danger,
+        fix: .Some(.Associate) })
+    assert says(screens.Shown { model: move model }) == [
+        "b:Retour", "h:Badge", "t:Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau.", "b:Associer",
+        "h:BADGE", "t:Aucun badge associé", "t:Allume le badge, puis touche Associer",
+    ]
+    let none = sample(.Badge)
+    none.has_badge = false
+    assert asks(move none, "b:Associer") == [.Associate]
+}
+
+test "A-244 A-258 A-259 A-260 A-263 the conversation page lists its settings with the chosen ones checked" {
+    assert says(screens.Shown { model: sample(.Conversation) }) == [
+        "b:Retour", "h:Conversation", "b:Modèle Celui de mon compte", "t:Bip",
+        "t:Petits sons quand tu parles, envoies ou annules", "r:Aucun*", "r:Badge", "r:Téléphone", "t:Réponse",
+        "t:Où la réponse est lue à voix haute", "r:Silence*", "r:Badge", "r:Téléphone", "t:Fermer l'appel après",
+        "t:Sans activité de ta part", "r:10 s", "r:20 s*", "r:40 s", "r:60 s",
+    ]
+    assert asks(sample(.Conversation), "b:Modèle Celui de mon compte") == [.Sheet { sheet: .Some(.Model) }]
+    assert asks(sample(.Conversation), "r:Aucun*") == [.Beep { beep: .None }]
+    assert asks(sample(.Conversation), "r:Badge", 0u64) == [.Beep { beep: .Badge }]
+    assert asks(sample(.Conversation), "r:Téléphone", 0u64) == [.Beep { beep: .Phone }]
+    assert asks(sample(.Conversation), "r:Silence*") == [.Answer { answer: .Silent }]
+    assert asks(sample(.Conversation), "r:Badge", 1u64) == [.Answer { answer: .Badge }]
+    assert asks(sample(.Conversation), "r:Téléphone", 1u64) == [.Answer { answer: .Phone }]
+    assert asks(sample(.Conversation), "r:10 s") == [.Idle { seconds: 10 }]
+    assert asks(sample(.Conversation), "r:60 s") == [.Idle { seconds: 60 }]
+}
+
+test "A-261 the device is listed when a sound leaves the phone, its name cut to one line" {
+    let model = sample(.Conversation)
+    model.beep = .Phone
+    let seen = says(screens.Shown { model: move model })
+    assert seen.contains("b:Appareil Haut-parleur du téléphone ou écouteurs Téléphone")
+    let long = sample(.Conversation)
+    long.answer = .Phone
+    long.device = .Some(core.Chosen { address: "a", name: "Des écouteurs au nom vraiment très long" })
+    let cut = says(screens.Shown { model: move long })
+    assert cut.contains("b:Appareil Haut-parleur du téléphone ou écouteurs Des écouteurs au…")
+    let open = sample(.Conversation)
+    open.answer = .Phone
+    assert asks(move open, "b:Appareil Haut-parleur du téléphone ou écouteurs Téléphone")
+        == [.Sheet { sheet: .Some(.Device) }]
+}
+
+test "A-264 a badge without voice chosen to answer is said over the settings" {
+    let model = sample(.Conversation)
+    model.answer = .Badge
+    model.badge_without_voice = true
+    let seen = says(screens.Shown { model: move model })
+    assert seen[2u64]
+        == "t:Mets le badge à jour, puis oublie-le et associe-le de nouveau pour entendre la réponse."
+}
+
+/// The sheet open over the conversation page.
+fn choosing(sheet: core.Sheet, move models: core.Models) -> core.ScreenModel {
+    let model = sample(.Conversation)
+    model.sheet = .Some(sheet)
+    model.models = move models
+    model
+}
+
+/// What is read of the sheet, from its title.
+fn sheet_texts(move model: core.ScreenModel, title: str) -> Vec<str> {
+    let seen = says(screens.Shown { model: move model })
+    let out: Vec<str> = []
+    let inside = false
+    for text in seen {
+        if text == title { inside = true }
+        if inside { out.push(text.clone()) }
+    }
+    out
+}
+
+test "A-225 A-258 the list of models says when it loads or fails, and picks one" {
+    let title = "h:Modèle des nouvelles conversations"
+    assert sheet_texts(choosing(.Model, .Loading), title) == [title.clone(), "r:Celui de mon compte*", "t:Chargement…"]
+    assert sheet_texts(choosing(.Model, .Failed), title)
+        == [title.clone(), "r:Celui de mon compte*", "t:La liste des modèles n'est pas disponible."]
+    assert sheet_texts(choosing(.Model, .Listed { ids: ["gemma", "qwen"] }), title)
+        == [title.clone(), "r:Celui de mon compte*", "r:gemma", "r:qwen"]
+    assert asks(choosing(.Model, .Listed { ids: ["gemma", "qwen"] }), "r:qwen")
+        == [.Model { model: .Some("qwen") }]
+    assert asks(choosing(.Model, .Loading), "r:Celui de mon compte*") == [.Model { model: .None }]
+}
+
+fn earphones() -> core.ScreenModel {
+    let model = choosing(.Device, .Loading)
+    model.outputs = [core.Output { id: 3, kind: .Earphones, address: "a", name: "Casque", bluetooth: true }]
+    model.device = .Some(core.Chosen { address: "b", name: "Montre" })
+    model
+}
+
+test "A-225 A-262 the list of devices has the phone, the outputs and the chosen one that is away" {
+    let title = "h:Appareil de sortie"
+    assert sheet_texts(earphones(), title) == [
+        title.clone(), "r:Téléphone Haut-parleur intégré", "r:Casque Connectés en Bluetooth", "r:Montre Non connecté*",
+    ]
+    assert asks(earphones(), "r:Téléphone Haut-parleur intégré") == [.Device { device: .None }]
+    assert asks(earphones(), "r:Casque Connectés en Bluetooth")
+        == [.Device { device: .Some(core.Chosen { address: "a", name: "Casque" }) }]
+}
+
+test "A-278 the sheet rises from the bottom and a tap above it closes it, not one on it" {
+    let s = screens.Shown { model: choosing(.Model, .Loading) }
+    let screen = open_screen(s, 800.0)
+    let title = node(screen, "h:Modèle des nouvelles conversations")
+    assert title.y > 500.0
+    let note = node(screen, "t:Chargement…")
+    assert note.y + note.h == 800.0 - 28.0
+    tap(mut screen, mut s, "h:Modèle des nouvelles conversations")
+    assert s.sent == []
+    tap_at(mut screen, mut s, 200.0, 100.0)
+    assert s.sent == [.Sheet { sheet: .None }]
+}
+
+fn diagnosing(move trial: core.TrialState) -> core.ScreenModel {
+    let model = sample(.Diagnostic)
+    model.trial = move trial
+    model
+}
+
+/// The diagnostic page between its header and the line of the link.
+fn trial_texts(move model: core.ScreenModel) -> Vec<str> {
+    let seen = says(screens.Shown { model: move model })
+    let out: Vec<str> = []
+    for i in 2..seen.len() {
+        if seen[i] == "t:Liaison Bluetooth" { break }
+        out.push(seen[i].clone())
+    }
+    out
+}
+
+test "A-265 A-269 A-270 at rest the diagnostic page offers both trials and shows the last error" {
+    assert says(screens.Shown { model: sample(.Diagnostic) }) == [
+        "b:Retour", "h:Diagnostic", "t:Appel vocal", "t:Avec le micro du téléphone", "b:Essayer",
+        "t:Liaison Bluetooth", "t:Le badge doit être allumé", "b:Essayer", "t:Dernière erreur", "t:Aucune",
+    ]
+    assert asks(sample(.Diagnostic), "b:Essayer", 0u64) == [.StartTrial]
+    assert asks(sample(.Diagnostic), "b:Essayer", 1u64) == [.TryLink]
+}
+
+test "A-266 while talking sixteen bars show the levels, the latest at the right" {
+    let model = diagnosing(.Talking { level: 0 })
+    model.levels = [50, 100]
+    assert trial_texts(model) == [
+        "t:Appel vocal", "t:Le micro du téléphone est ouvert", "i:Niveau du micro", "b:Annuler", "b:Envoyer",
+    ]
+    assert bar_height(0) == 4.0 && bar_height(50) == 18.0 && bar_height(100) == 32.0
+    assert bar_height(-5) == 4.0 && bar_height(200) == 32.0
+    let screen = open_screen(screens.Shown { model: diagnosing(.Talking { level: 0 }) })
+    let bars = node(screen, "i:Niveau du micro")
+    assert bars.w == 124.0 && bars.h == 32.0
+    assert asks(diagnosing(.Talking { level: 0 }), "b:Annuler") == [.CloseTrial]
+    assert asks(diagnosing(.Talking { level: 0 }), "b:Envoyer") == [.SendTrial]
+}
+
+test "A-233 A-267 A-268 the states of a sent trial, each with its buttons" {
+    assert trial_texts(diagnosing(.Thinking)) == ["t:Appel vocal", "t:Réponse en cours…", "b:Annuler"]
+    assert trial_texts(diagnosing(.Waiting)) == ["t:Appel vocal", "t:À valider dans Open WebUI", "b:Annuler"]
+    assert asks(diagnosing(.Thinking), "b:Annuler") == [.CloseTrial]
+    let done: core.TrialState = .Done { said: "Bonjour", said_ms: 1300, answer: "Salut", answer_ms: 2500 }
+    assert trial_texts(diagnosing(move done)) == [
+        "t:Appel vocal", "t:Réussi", "t:Phrase comprise, en 1,3 s", "t:Bonjour", "t:Réponse, en 2,5 s", "t:Salut",
+        "b:Fermer", "b:Parler encore",
+    ]
+    assert trial_texts(diagnosing(.Failed { text: "Pas de réseau" }))
+        == ["t:Appel vocal", "t:Pas de réseau", "b:Fermer", "b:Parler encore"]
+    assert asks(diagnosing(.Failed { text: "Échec" }), "b:Fermer") == [.CloseTrial]
+    assert asks(diagnosing(.Failed { text: "Échec" }), "b:Parler encore") == [.StartTrial]
+}
+
+test "A-269 the test of the link says it runs, succeeded or failed" {
+    let running = sample(.Diagnostic)
+    running.link_test = .Running
+    let seen = says(screens.Shown { model: move running })
+    assert seen[5u64..8u64] == ["t:Liaison Bluetooth", "t:Essai en cours…", "t:Dernière erreur"]
+    let done = sample(.Diagnostic)
+    done.link_test = .Done { delay_ms: 1300 }
+    assert says(screens.Shown { model: move done }).contains("t:Réussi, en 1,3 s")
+    let failed = sample(.Diagnostic)
+    failed.link_test = .Failed { text: "Active le Bluetooth." }
+    assert says(screens.Shown { model: move failed }).contains("t:Active le Bluetooth.")
+}
+
+test "A-271 A-272 A-274 A-279 the help page, its headings in capitals" {
+    assert says(screens.Shown { model: sample(.Help) }) == [
+        "b:Retour", "h:Aide", "h:ALERTES", "t:Sur le badge",
+        "t:Il annonce les questions, les demandes d'autorisation et les réponses d'Open WebUI, même au repos.",
+        "t:Sur le téléphone",
+        "t:Une notification les annonce en même temps, avec ou sans badge. La toucher ouvre la conversation.",
+        "h:VÉRIFIÉ PAR RELAIS", "t:Autorisation Bluetooth", "t:Vérifié", "t:Notifications", "t:Vérifié",
+        "t:Batterie sans restriction", "t:Vérifié", "h:À FAIRE UNE FOIS", "t:Démarrage automatique",
+        "t:Dans la fiche de l'application, active « Démarrage automatique ».", "t:Applications récentes",
+        "t:Ouvre les applications récentes, appuie longuement sur RELAIS, puis touche le cadenas.",
+        "b:Ouvrir la fiche de l'application",
+    ]
+    assert asks(sample(.Help), "b:Ouvrir la fiche de l'application") == [.AppSettings]
+}
+
+fn unchecked() -> core.ScreenModel {
+    let model = sample(.Help)
+    model.health = core.Health { bluetooth: false, notifications: false, battery: false }
+    model
+}
+
+test "A-272 A-277 each setting that is wrong has a button of 48 dp that corrects it" {
+    let screen = open_screen(screens.Shown { model: unchecked() })
+    assert node(screen, "b:Corriger").h == 48.0
+    assert asks(unchecked(), "b:Corriger", 0u64) == [.Fix { fix: .Bluetooth }]
+    assert asks(unchecked(), "b:Corriger", 1u64) == [.Fix { fix: .Notifications }]
+    assert asks(unchecked(), "b:Corriger", 2u64) == [.Fix { fix: .Battery }]
+}
+
+test "A-273 the message of a wrong setting is shown with its button" {
+    let model = sample(.Home)
+    model.home.notice = .Some(core.NoticeText { text: "Autorise les notifications.", tone: .Warning,
+        fix: .Some(.Notifications) })
+    let seen = says(screens.Shown { model: move model })
+    assert seen[2u64..4u64] == ["t:Autorise les notifications.", "b:Corriger"]
+}
+
+test "A-275 the four weights of Figtree are bound to the faces that the texts use" {
+    assert screens.FONT_ASSET == "fonts/figtree_variable.ttf"
+    for i in 0..4u64 {
+        let weight = 400u16 + i.to_u16() * 100u16
+        assert screens.FACES[i].weight == weight
+        let k = Kit { theme: screens.theme(false), font_scale: 1.0 }
+        assert font(k, 15.0, weight, 1.3, 0.0).face == screens.FACES[i].face
+    }
+}
+
+test "A-276 the dark theme draws the same page" {
+    let dark = screens.Shown { model: sample(.Home), dark: true }
+    assert says(dark) == says(screens.Shown { model: sample(.Home) })
+    assert screens.theme(true).light_bars == false && screens.theme(false).light_bars
+}

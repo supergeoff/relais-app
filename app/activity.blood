@@ -1,0 +1,74 @@
+/// The one activity: what Android tells it, and what the engine asks of it.
+namespace app
+
+/// What a `Task` runs, by its `id`.
+pub const ENGINE: i64 = 0
+pub const HELLO: i64 = 1
+
+/// The codes given to `BloodView.postEvent`: the handle of [Shared], then each change of what is shown.
+pub const VIEW_HELLO: i32 = 1
+pub const VIEW_DRAW: i32 = 2
+
+pub fn activity_create(handle: u64, me: droid.Obj, bundle: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Activity.onCreate(Landroid/os/Bundle;)V", [.Obj { o: bundle }])?
+    let resources = droid.obj(me, "android/content/Context.getResources()Landroid/content/res/Resources;", [])?
+    let look = droid.obj(resources, "android/content/res/Resources.getConfiguration()Landroid/content/res/Configuration;", [])?
+    let mode = droid.Java.field(look, "android/content/res/Configuration.uiMode:I")?.as_int()
+    // UI_MODE_NIGHT_MASK and UI_MODE_NIGHT_YES.
+    let dark = mode & 0x30 == 0x20
+    let srgb = droid.Java.static_field("org/bloodlang/ui/BloodView$$Blending.SRGB:Lorg/bloodlang/ui/BloodView$$Blending;")?.as_obj()
+    let view = droid.Java.make(
+        "org/bloodlang/ui/BloodView(Landroid/content/Context;Lorg/bloodlang/ui/BloodView$$Blending;)", [.Obj { o: me }, .Obj { o: srgb }])?
+    droid.unit(view, "org/bloodlang/ui/BloodView.setDarkStatusBarIcons(Z)V", [.Bool { v: !dark }])?
+    droid.unit(me, "android/app/Activity.setContentView(Landroid/view/View;)V", [.Obj { o: view }])?
+    let (activity, kept) = (droid.Java.keep(me), droid.Java.keep(view))
+    with(handle) { mut s =>
+        s.dark = dark
+        s.activity = activity
+        s.view = kept
+    }
+    // The view takes events once it is in the window: this then runs.
+    let _ = droid.bool(view, "android/view/View.post(Ljava/lang/Runnable;)Z", [.Obj { o: task(HELLO)? }])?
+    post(handle, .Opened)
+}
+
+pub fn task(id: i64) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.make("top/supergeoff/relais/Task(J)", [.Long { v: id }])?
+}
+
+pub fn task_id(me: droid.Obj) -> i64 needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.field(me, "top/supergeoff/relais/Task.id:J")?.as_long()
+}
+
+/// Tells the view where [Shared] is, then draws.
+pub fn hello(handle: u64) needs { droid.Java } fails { droid.Thrown } {
+    let view = with(handle) { mut s => s.view }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(handle)
+    tell_view(view, VIEW_HELLO, bytes.view_of())?
+}
+
+pub fn tell_view(view: droid.Obj, code: i32, data: [u8]) needs { droid.Java } fails { droid.Thrown } {
+    if view.is_null() { return }
+    let _ = droid.bool(view, "org/bloodlang/ui/BloodView.postEvent(I[B)Z", [.Int { v: code }, .Bytes { b: data.to_vec() }])?
+}
+
+pub fn activity_destroy(handle: u64, me: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let (activity, view) = with(handle) { mut s => (s.activity, s.view) }
+    // Another one may already have taken its place.
+    if droid.Java.same(activity, me) {
+        with(handle) { mut s =>
+            s.activity = droid.NULL
+            s.view = droid.NULL
+        }
+        droid.Java.release(activity)
+        droid.Java.release(view)
+    }
+    droid.Java.parent(me, "android/app/Activity.onDestroy()V", [])?
+}
+
+/// A step of the life of the activity which only matters to the engine.
+pub fn activity_step(handle: u64, me: droid.Obj, name: str, move event: Event) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Activity.$name()V", [])?
+    post(handle, move event)
+}

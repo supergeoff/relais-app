@@ -1,0 +1,61 @@
+/// The library of the APK. The view of `ui.android` calls it on its own thread.
+namespace host
+
+extern service Bridge { fn register(vm: u64) -> i32 = "blood_android_register_view"; }
+
+@export("JNI_OnLoad")
+pub fn on_load(vm: u64, _reserved: u64) -> i32 needs { Bridge } { Bridge.register(vm) }
+
+struct Model { engine: u64 = 0, screen: Option<core.ScreenModel> = .None, dark: bool = false, insets: ui.Insets = ui.Insets.all(0.0), visit: u64 = 0, asked: Vec<core.Action> = [] }
+impl ui.App<core.Action> for Model {
+    fn draw(s: Model, mut v: ui.View<core.Action>) {
+        if s.screen is .Some(shown) { screens.draw(shown, screens.Around { dark: s.dark, insets: s.insets, visit: s.visit }, mut v) }
+    }
+    fn on(mut s: Model, msg: core.Action, mut _cmds: ui.Cmds<core.Action>) { s.asked.push(msg.clone()) }
+}
+struct View { model: Model, surface: ui.android.Surface<core.Action>, ready: bool = false }
+
+@export("blood_android_open")
+pub fn open(_snapshot: [u8]) -> u64 { std.hot.box_new<View>(View { model: Model {}, surface: ui.android.Surface.new<core.Action>(4096, .Light) }) }
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_take<View>(handle) is .Some(_) }
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, _reduce_motion: bool, text: [u8]) -> u32 needs { ui.WindowHost } {
+    let .Some(s) = std.hot.try_box_take<View>(handle) else { return 0 }
+    if !s.ready {
+        s.ready = true
+        for f in screens.FACES { let _ = ui.android.font(handle, f.face, screens.FONT_ASSET, f.weight, false) }
+    }
+    if kind == ui.android.EV_EXTERNAL {
+        if a == app.VIEW_HELLO { s.model.engine = std.bytes.load_u64_le(text, 0) }
+        if s.model.engine != 0 {
+            let (screen, dark) = app.shown(s.model.engine)
+            s.model.screen = move screen
+            s.model.dark = dark
+        }
+        s.surface.inner.window.invalidate()
+    } else if kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            let c = edges.combined()
+            s.model.insets = ui.Insets { left: c.left, top: c.top, right: c.right, bottom: c.bottom }
+            s.surface.inner.window.invalidate()
+        }
+    } else {
+        ui.android.route(mut s.surface.inner.window, mut s.model, ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns })
+        if kind == ui.engine.EV_TICK { s.surface.frame(s.model, handle) }
+    }
+    for action in s.model.asked { app.post(s.model.engine, .Act { action: action.clone() }) }
+    s.model.asked = []
+    let reply = s.surface.requests(0, false)
+    if s.model.screen is .Some(shown) { if shown.page != .Home || shown.sheet.is_some() { reply = reply | ui.android.REQ_BACK } }
+    let _ = std.hot.try_box_put<View>(handle, move s)
+    reply
+}
+@export("blood_android_snapshot")
+pub fn snapshot(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+@export("blood_android_editor")
+pub fn editor(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+@export("blood_android_reader")
+pub fn reader(_handle: u64, mut _out: [u8]) -> u64 { 0 }
+
+pub fn main() {}

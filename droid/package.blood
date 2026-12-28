@@ -1,0 +1,16 @@
+/// Everything the application asks of Android. No other package knows a Java signature.
+Package {
+    name: "droid"
+    deps: [
+        Dep { name: "jni", allow_ffi: true }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link" }
+        Dep { name: "call", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "phone", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["@indirect"]
+    }
+}

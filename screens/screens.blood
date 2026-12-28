@@ -1,5 +1,72 @@
 /// The pages of the application: they read the model and ask for actions, nothing else.
 namespace screens
 
-/// Draws the whole screen: the header, the page and the sheet over it.
-pub fn draw(model: core.ScreenModel, mut v: ui.View<core.Action>) {} // STUB
+/// What the app knows of its window. `insets` is what the bars of the system, the cutout and the keyboard
+/// take. `visit` must change each time another page is opened or a sheet opens: the list then starts at its
+/// top, which `ui` would otherwise remember.
+@derive(Copy)
+pub struct Around { pub dark: bool, pub insets: ui.Insets, pub visit: u64 }
+
+/// Draws the whole screen: the header, the page and the sheet over it, in the colors of `screens.theme`.
+pub fn draw(model: core.ScreenModel, around: screens.Around, mut v: ui.View<core.Action>) {
+    // Escape is what Android sends for Back. The sheet, which blocks the page, has its own.
+    if model.sheet is .None && model.page != .Home {
+        v.key(.Escape, ui.Mods {}, .Open { page: .Home })
+    }
+    let k = Kit { theme: screens.theme(around.dark), font_scale: model.font_scale }
+    let back = v.style(ui.Style { bg: .Some(screens.color(k.theme.background)) })
+    v.stack("screen", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("main", ui.Box { h: .Fill, pad: around.insets }) { mut v =>
+            header(mut v, k, model)
+            v.scroll("${page_key(model.page)}${around.visit}", ui.Box { h: .Fill }) { mut v => body(mut v, k, model) }
+        }
+        if model.sheet is .Some(sheet) { sheet_over(mut v, k, model, sheet, around) }
+    }
+}
+
+/// The name of the page in the keys of its nodes.
+fn page_key(page: core.Page) -> str {
+    match page {
+        .Home => "home"
+        .Badge => "badge"
+        .Account => "account"
+        .Conversation => "conversation"
+        .Diagnostic => "diagnostic"
+        .Help => "help"
+    }
+}
+
+fn header(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
+    let t = k.theme
+    if model.page == .Home {
+        let pad = ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 12.0 }
+        v.row("header", ui.Box { align: .Center, pad }) { mut v =>
+            mark_icon(mut v, "mark", screens.color(t.foreground), screens.color(t.background))
+            v.col("name", ui.Box { pad: ui.Insets { left: 12.0 } }) { mut v =>
+                let style = v.style(ui.Style {
+                    color: .Some(screens.color(t.foreground)), font: font(k, 16.0, 700u16, 1.25, 0.08),
+                })
+                v.text("text", "RELAIS", style)
+                v.describe_heading()
+            }
+            pill(mut v, k, "status", model.home.pill, .Dot)
+        }
+        return
+    }
+    let pad = ui.Insets { left: 4.0, top: 4.0, right: 12.0, bottom: 4.0 }
+    v.row("header", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
+        v.stack("back", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
+            if touched(mut v, "press") { fill(mut v, "ripple", .Fill, .Fill, t.accent, 24.0) }
+            v.col("icon", ui.Box { h: .Fill, pad: ui.Insets.all(13.0) }) { mut v =>
+                back_icon(mut v, "arrow", screens.color(t.foreground))
+            }
+            let style = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
+            v.button_box("press", "Retour", .Fill, .Fill, style, .Open { page: .Home })
+        }
+        let style = v.style(ui.Style {
+            color: .Some(screens.color(t.foreground)), font: font(k, 18.0, 700u16, 1.3, -0.01),
+        })
+        v.text_box("title", model.page.title(), .Fill, .Hug, style)
+        v.describe_heading()
+    }
+}

@@ -1,0 +1,73 @@
+/// The vectors of `res/drawable`, drawn in points with the coordinates of their XML files.
+namespace screens
+
+/// `ic_back` (22 dp) and `ic_chevron` (18 dp) share a viewport of 24 and their stroke.
+fn strokes(mut v: ui.View<core.Action>, key: str, size: f32, ink: ui.Color, lines: [f32]) {
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| {
+        let s = size / 24.0
+        let pen = ui.canvas.StrokeStyle { width: 2.0 * s, ink, caps: ui.CAP_ROUND }
+        for i in 0..lines.len() / 4u64 {
+            let at = i * 4u64
+            c.line(ui.canvas.Pt.new(lines[at] * s, lines[at + 1u64] * s),
+                ui.canvas.Pt.new(lines[at + 2u64] * s, lines[at + 3u64] * s), pen)
+        }
+    })
+}
+
+const BACK: [f32; 12] = [19.0, 12.0, 5.0, 12.0, 11.0, 6.0, 5.0, 12.0, 5.0, 12.0, 11.0, 18.0]
+const CHEVRON: [f32; 8] = [9.0, 6.0, 15.0, 12.0, 15.0, 12.0, 9.0, 18.0]
+
+fn back_icon(mut v: ui.View<core.Action>, key: str, ink: ui.Color) { strokes(mut v, key, 22.0, ink, BACK) }
+
+fn chevron_icon(mut v: ui.View<core.Action>, key: str, ink: ui.Color) { strokes(mut v, key, 18.0, ink, CHEVRON) }
+
+/// The ring and the three bars of the badge, on its grid of 512 units whose centre is `(256, 256)`.
+/// `offset` moves the grid and `s` is the points of one unit.
+fn badge_drawing(mut c: ui.canvas.Ctx, offset: f32, s: f32, ink: ui.Color) {
+    let centre = ui.canvas.Pt.new((256.0 + offset) * s, (256.0 + offset) * s)
+    // Radii 160 and 106: a circle of 133 with a stroke of 54.
+    c.arc(centre, 133.0 * s, 0.0, std.f32.TAU, ui.canvas.StrokeStyle { width: 54.0 * s, ink })
+    let bars: [f32; 9] = [191.0, 230.0, 52.0, 243.0, 200.0, 112.0, 295.0, 216.0, 80.0]
+    for i in 0..3u64 {
+        let x0 = (bars[i * 3u64] + offset) * s
+        let y0 = (bars[i * 3u64 + 1u64] + offset) * s
+        let x1 = x0 + 26.0 * s
+        let y1 = y0 + bars[i * 3u64 + 2u64] * s
+        c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), ink, 0u32)
+        c.tri_solid(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), ink, 0u32)
+    }
+}
+
+/// `ic_notification`: viewport of 352, moved by -80.
+fn badge_icon(mut v: ui.View<core.Action>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, _| { badge_drawing(mut c, -80.0, size / 352.0, ink) })
+}
+
+/// A point of the tilted square of the mark: turned by -10 degrees about `(256, 256)`, then moved by 48.
+fn tilted(x: f32, y: f32, s: f32) -> ui.canvas.Pt {
+    let cos: f32 = 0.98480775
+    let sin: f32 = 0.17364818
+    let dx = x - 256.0
+    let dy = y - 256.0
+    ui.canvas.Pt.new((256.0 + dx * cos + dy * sin + 48.0) * s, (256.0 - dx * sin + dy * cos + 48.0) * s)
+}
+
+/// `ic_mark`, 32 dp in a viewport of 608: the square of radius 110 in `square`, the drawing in `ink`.
+fn mark_icon(mut v: ui.View<core.Action>, key: str, square: ui.Color, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: 32.0, h: 32.0 }, |mut c, _| {
+        let s: f32 = 32.0 / 608.0
+        let corners: [f32; 8] = [402.0, 110.0, 402.0, 402.0, 110.0, 402.0, 110.0, 110.0]
+        let middle = tilted(256.0, 256.0, s)
+        let last = tilted(110.0, 0.0, s)
+        for corner in 0..4u64 {
+            for step in 0..9u64 {
+                let turn = (corner.to_f32() - 1.0 + step.to_f32() / 8.0) * std.f32.TAU / 4.0
+                let at = tilted(corners[corner * 2u64] + 110.0 * std.f32.cos(turn),
+                    corners[corner * 2u64 + 1u64] + 110.0 * std.f32.sin(turn), s)
+                c.tri_solid(middle, last, at, square, 0u32)
+                last = at
+            }
+        }
+        badge_drawing(mut c, 48.0, s, ink)
+    })
+}

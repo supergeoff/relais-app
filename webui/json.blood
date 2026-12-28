@@ -1,0 +1,154 @@
+/// Writes the JSON objects sent to the server, and reads texts as Kotlin does.
+namespace webui
+
+/// The JSON value of a text, or nothing. As kotlinx, one bare word such as `ok` is a value too: it holds
+/// nothing that is read here.
+priv fn parsed(text: str) -> Option<std.json.Value> {
+    let bytes = std.bytes.of_str(text)
+    try {
+        Option.Some(std.json.decode_value_bytes(bytes.view_of(), std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad {} => if is_word(text) { Option.Some(std.json.Value.Null {}) } else { Option.None },
+    }
+}
+
+fn is_word(text: str) -> bool {
+    let word = trimmed(text)
+    if word.is_empty() { return false }
+    for c in word.chars() {
+        if c <= 32 || c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || c == '"' { return false }
+    }
+    true
+}
+
+priv fn compact(v: std.json.Value) -> str { std.json.encode(v) }
+
+priv fn string_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn optional_value(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(text) => string_value(text),
+        .None => .Null,
+    }
+}
+
+priv fn bool_value(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn list_value(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in values { std.buf.push(mut items, v.clone()) }
+    .List { items }
+}
+
+priv fn strings_value(values: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in values { out.push(string_value(s)) }
+    list_value(out)
+}
+
+/// Sets a member as a Kotlin map does: a name already there keeps its place.
+priv fn put(mut o: std.json.ObjectBuilder, key: str, move value: std.json.Value) {
+    for i in 0..o.keys.len() {
+        if std.buf.get(o.keys, i) == key {
+            std.buf.set(mut o.values, i, move value)
+            return
+        }
+    }
+    std.buf.push(mut o.keys, key.clone())
+    std.buf.push(mut o.values, move value)
+}
+
+/// The members of an object added to `o`; anything else adds nothing.
+priv fn put_all(mut o: std.json.ObjectBuilder, v: std.json.Value) {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() { put(mut o, std.buf.get(keys, i), std.buf.get(values, i).clone()) }
+}
+
+/// The object with one member only.
+priv fn single(key: str, move value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, key, move value)
+    (move o).finish()
+}
+
+priv fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+/// `v` when it is an object, else an empty one.
+priv fn object_of(v: std.json.Value) -> std.json.Value {
+    if v is .Object { .. } { v.clone() } else { empty_object() }
+}
+
+/// The equality of Kotlin's JSON values: the order of the members does not count.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let .Object { keys: other_keys, .. } = b else { return false }
+            if keys.len() != other_keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(std.buf.get(keys, i)) else { return false }
+                if !same(std.buf.get(values, i), other) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() {
+                if !same(std.buf.get(items, i), std.buf.get(others, i)) { return false }
+            }
+            true
+        },
+        _ => a == b,
+    }
+}
+
+/// What Kotlin's `Char.isWhitespace` accepts.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+fn width(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// Kotlin's `trim`.
+priv fn trimmed(s: str) -> str {
+    let at: u64 = 0
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    for c in s.chars() {
+        let next = at + width(c)
+        if !is_space(c) {
+            if start is .None { start = .Some(at) }
+            end = next
+        }
+        at = next
+    }
+    let .Some(from) = start else { return "" }
+    s[from..end].clone()
+}
+
+/// The first `units` UTF-16 units of `s`, as Kotlin's `take`. Half of a pair that is cut leaves as `?`,
+/// as the JVM writes it in UTF-8.
+priv fn taken(s: str, units: u64) -> str {
+    let at: u64 = 0
+    let used: u64 = 0
+    for c in s.chars() {
+        let count: u64 = if c >= 0x10000 { 2 } else { 1 }
+        if used + count > units {
+            let out: str = s[0..at].clone()
+            if used < units { out.push("?") }
+            return out
+        }
+        used += count
+        at += width(c)
+    }
+    s.clone()
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let used: u64 = 0
+    for c in s.chars() { used += if c >= 0x10000 { 2 } else { 1 } }
+    used
+}

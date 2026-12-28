@@ -1,0 +1,150 @@
+namespace webui
+
+/// The readings of a follow-up until it ends: "time state text".
+fn followed(message_id: str) -> Vec<str> needs { Web, Server } fails { net.Problem } {
+    let out: Vec<str> = []
+    let f = Follow.new("c", message_id.clone())
+    loop {
+        let polled = (move f).poll()?
+        let Polled { follow: next, progress, again_ms } = move polled
+        if progress is .Some(p) { out.push("${Server.elapsed()} ${p.state} ${p.text}".replace("AnswerState.", "")) }
+        let .Some(ms) = again_ms else { break }
+        net.Pause.sleep(ms)
+        f = move next
+    }
+    out
+}
+
+fn running(content: str) -> str { answered("\"done\":false,\"content\":\"$content\"", r#"["r1"]"#) }
+
+fn stalled(content: str) -> str { answered("\"done\":false,\"content\":\"$content\"", "[]") }
+
+fn finished(content: str) -> str { answered("\"done\":true,\"content\":\"$content\"", "[]") }
+
+test "R-144 a follow-up reads every 700 ms for 30 s, then every 2 s, and tells only the changes" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let replies: Vec<str> = []
+        for _ in 0..46 { replies.push(running("Be")) }
+        replies.push(finished("Because."))
+        on(C, replies)
+        // 43 readings by 29 400, one more at 30 100, then two seconds apart, as the bench case follow_slow.
+        assert followed("2")? == ["0 Working Be", "36100 Completed Because."]
+        assert Server.count(C) == 47
+    }
+}
+
+test "R-145 a work without run twice in a row fails, once does not" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(C, [stalled("Be"), running("Be"), stalled("Be"), stalled("Be"), finished("never")])
+        assert followed("2")? == ["0 Working Be", "2100 Failed Be"]
+        assert Server.count(C) == 4
+        // A message that is not there yet waits the same way.
+        on(C, [running("x")])
+        on(C, [running("x"), finished("ok")])
+        assert followed("2")? == ["2100 Working x", "2800 Completed ok"]
+    }
+}
+
+test "R-146 a network cut shorter than 30 s is passed over, a longer one fails" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(C, [finished("Because.")])
+        Server.cut_until(25_000)
+        assert followed("2")?.len() == 1
+        let from = Server.elapsed()
+        Server.cut_until(1_000_000)
+        assert failure(try followed("2")) == "lost"
+        assert Server.elapsed() - from >= 30_000
+        assert Server.elapsed() - from <= 33_000
+    }
+}
+
+test "R-146 500 is passing and a 4xx ends the follow-up at once" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        Server.plan(C, [status(500), status(503), ok(finished("z"))])
+        assert followed("2")? == ["1400 Completed z"]
+        for code in [401u64, 403, 404] {
+            Server.plan(C, [status(code)])
+            let before = Server.count(C)
+            assert failure(try followed("2")) == "http $code"
+            assert Server.count(C) == before + 1
+        }
+    }
+}
+
+test "R-147 an approval is told and the follow-up goes on" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let waits = answered("\"done\":false,\"output\":[${plain("t", "pending")}]", "[]")
+        on(C, [waits.clone(), waits.clone(), waits, finished("ok")])
+        assert followed("2")? == ["0 Approval ", "2100 Completed ok"]
+    }
+}
+
+/// A stop, then the wait for the server to show it, as the callers of `cancel` do.
+fn stopped() -> bool needs { Web } fails { net.Problem } {
+    let start = net.Time.now().ticks_ms
+    let .Some(stop) = cancel("c")? else { return false }
+    loop {
+        if stop.settled()? { break true }
+        net.Pause.sleep(500)
+        if net.Time.now().ticks_ms - start >= 15000 { break false }
+    }
+}
+
+const STOP: str = "POST /api/v1/chats/c/runs/cancel"
+
+test "R-148 a stop is confirmed once no run is left and the answer is done, then it reads as cancelled" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let done_running = answered("\"done\":true", r#"["r1"]"#)
+        on(C, [running("Be"), done_running.clone(), done_running, finished("Be")])
+        on(STOP, ["{}"])
+        assert stopped()?
+        assert Server.elapsed() == 1_000
+        assert last_body(STOP) == "{}"
+        assert followed("2")? == ["1000 Cancelled Be"]
+    }
+}
+
+test "R-145 R-148 a stop not confirmed gives up after 15 s and the dead answer then reads as cancelled" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(C, [running("Be")])
+        on(STOP, ["{}"])
+        assert !stopped()?
+        assert Server.elapsed() == 15_000
+        on(C, [stalled("Be")])
+        assert followed("2")? == ["15000 Working Be", "15700 Cancelled Be"]
+    }
+}
+
+test "R-148 R-165 a stop does not wait for a dead answer, and a lost reading is not the end" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let dead = chat_of("2", "$Q,\"old\":{\"id\":\"old\",\"role\":\"assistant\",\"done\":false,\"meta\":{\"run_id\":\"gone\"}}", "[]", "")
+        on(C, [dead])
+        on(STOP, ["{}"])
+        assert stopped()?
+        Server.plan(C, [ok(running("Be")), .Lost, .Lost, ok(finished("Be"))])
+        assert stopped()?
+        Server.plan(C, [ok(running("Be")), status(500)])
+        assert failure(try stopped()) == "http 500"
+    }
+}
+
+test "R-149 a refused stop does not mark the answer as stopped" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        for refused in [status(500), Step.Lost {}, status(404)] {
+            on(C, [running("Be")])
+            Server.plan(STOP, [refused.clone()])
+            assert cancel("c")? is .None
+            assert !Memory.is_stopped("2")
+        }
+        Server.plan(C, [status(401)])
+        assert cancel("c")? is .None
+        on(C, [running("Be")])
+        on(STOP, ["{}"])
+        assert cancel("c")? is .Some(_)
+        assert Memory.is_stopped("2")
+        // A second stop that is refused keeps the mark of the first.
+        Server.plan(STOP, [status(500)])
+        assert cancel("c")? is .None
+        assert Memory.is_stopped("2")
+    }
+}

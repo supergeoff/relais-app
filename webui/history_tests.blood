@@ -1,0 +1,299 @@
+namespace webui
+
+fn call(state: str, name: str) -> str {
+    "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"$name\",\"status\":\"$state\"}"
+}
+
+const RESULT: str = r#"{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"tool"}]}"#
+
+fn state(fields: str) -> AnswerState {
+    answer_state(.Some(json("{\"role\":\"assistant\",$fields}")))
+}
+
+fn output(done: str, items: str) -> AnswerState {
+    state("\"done\":$done,\"output\":[$items]")
+}
+
+test "R-156 a missing message is working and an error fails as JavaScript reads it" {
+    assert answer_state(.None) == .Working
+    assert state("\"done\":true,\"error\":{\"content\":\"x\"}") == .Failed
+    assert state("\"done\":true,\"error\":\"x\"") == .Failed
+    assert state("\"done\":true,\"error\":0.0") == .Failed
+    assert state("\"done\":true,\"error\":[]") == .Failed
+    for falsy in ["null", "\"\"", "false", "0"] {
+        assert state("\"done\":true,\"error\":$falsy") == .Completed
+    }
+}
+
+test "R-157 a pending call that needs a person asks for approval" {
+    for waiting in ["pending", "queued", "requires_approval"] {
+        assert output("false", call(waiting, "search")) == .Approval
+    }
+    assert output("false", call("completed", "ask_user")) == .Approval
+}
+
+test "R-158 a running call or an open message is working, an incomplete tool call is cancelled" {
+    assert output("true", call("in_progress", "search")) == .Working
+    assert state("\"done\":false,\"content\":\"a\"") == .Working
+    assert state("\"content\":\"a\"") == .Working
+    assert output("true", "${call("incomplete", "search")},$RESULT") == .Cancelled
+    assert output("true", r#"{"type":"message","status":"incomplete","content":[]}"#) == .Completed
+}
+
+test "R-157 R-159 an answered, rejected, cancelled or failed call does not hold the message" {
+    assert output("true", "${call("completed", "search")},$RESULT") == .Completed
+    for dropped in ["rejected", "cancelled", "failed"] {
+        assert output("true", call(dropped, "search")) == .Completed
+        assert output("true", call(dropped, "ask_user")) == .Completed
+    }
+}
+
+test "R-160 the visible text comes from the output messages" {
+    let message = json(
+        r#"{"content":"ignored","output":[
+        {"type":"reasoning","content":[{"type":"output_text","text":"thought"}]},
+        {"type":"message","content":[{"type":"output_text","text":"One "},{"type":"output_text","text":"two."}]},
+        {"type":"function_call","call_id":"c1","name":"search","status":"completed"},
+        {"type":"message","content":[{"type":"output_text","text":"  "}]},
+        {"type":"message","content":[{"type":"output_text","text":"Three."}]}]}"#,
+    )
+    assert visible_text(.Some(message)) == "One two.\nThree."
+}
+
+test "R-160 the details blocks are hidden whatever their case" {
+    let message = json(r#"{"content":"<details type=\"reasoning\">\n<summary>s</summary>\nsecret\n</details>\nHello.\n<DETAILS>x</DETAILS> "}"#)
+    assert visible_text(.Some(message)) == "Hello."
+    assert visible_text(.Some(json("{}"))) == ""
+    assert visible_text(.None) == ""
+    assert visible_text(.Some(json(r#"{"content":"a <details>open"}"#))) == "a <details>open"
+    assert visible_text(.Some(json(r#"{"content":"é<Detailſ>x</detailſ>à"}"#))) == "éà"
+}
+
+fn ids(messages: Vec<std.json.Value>) -> str {
+    let out: Vec<str> = []
+    for m in messages { out.push(text(field(m, "id")) ?? "?") }
+    std.text.join(out, " ")
+}
+
+test "R-155 the branch runs from the root to the current message and stops on a cycle or a gap" {
+    let chat = json(
+        r#"{"chat":{"history":{"currentId":"c","messages":{
+        "a":{"id":"a","parentId":null},"b":{"id":"b","parentId":"a"},
+        "c":{"id":"c","parentId":"b"},"other":{"id":"other","parentId":"a"},"hole":{"id":"hole","parentId":"zz"}}}}}"#,
+    )
+    assert ids(branch(chat, .None)) == "a b c"
+    assert ids(branch(chat, .Some("other"))) == "a other"
+    assert ids(branch(chat, .Some("hole"))) == "hole"
+    let cycle = json(r#"{"chat":{"history":{"currentId":"a","messages":{"a":{"id":"a","parentId":"b"},"b":{"id":"b","parentId":"a"}}}}}"#)
+    assert ids(branch(cycle, .None)) == "b a"
+    assert branch(json(r#"{"chat":{}}"#), .None).len() == 0
+}
+
+test "R-164 a chat with several models is known before any writing" {
+    assert has_several_models(json(r#"{"chat":{"models":["a","b"]}}"#))
+    assert has_several_models(json(r#"{"chat":{"models":["a","a"]}}"#))
+    assert !has_several_models(json(r#"{"chat":{"models":["a",""," \u00a0",3]}}"#))
+    assert !has_several_models(json(r#"{"chat":{}}"#))
+}
+
+fn expected(runs: str, messages: str) -> str {
+    let chat = json("{\"run_ids\":$runs,\"chat\":{\"history\":{\"messages\":{$messages}}}}")
+    std.text.join(expected_answers(chat), " ")
+}
+
+fn open(id: str, fields: str) -> str { "\"$id\":{\"role\":\"assistant\"$fields}" }
+
+test "R-165 without runs only approvals are expected, with runs those of the runs or the explicitly open ones" {
+    let dead = open("dead", ",\"done\":false,\"meta\":{\"run_id\":\"old\"}")
+    let silent = open("silent", "")
+    let live = open("live", ",\"done\":false")
+    let asking = open("ask", ",\"done\":false,\"output\":[${call("pending", "x")}]")
+    let run = open("run", ",\"meta\":{\"run_id\":\"r1\"}")
+    assert expected(r#"["r1"]"#, "$dead,$silent,$live") == "live"
+    assert expected("[]", "$dead,$silent,$live,$asking") == "ask"
+    assert expected(r#"["r1"]"#, "$dead,$live,$run,$asking") == "run ask"
+}
+
+test "R-161 R-162 R-163 the voice context carries the same labels as the page" {
+    let lines = voice_context([
+        json(r#"{"id":"s","role":"system","content":"hidden"}"#),
+        json(r#"{"id":"u","role":"user","content":"Question","meta":{"voice":{"model":"rt"}}}"#),
+        json(r#"{"id":"m1","role":"assistant","model":"rt","content":"Spoken","done":true,"meta":{"voice":{"model":"rt","speech":[{"transcript":"Spoken"}]}}}"#),
+        json(r#"{"id":"m2","role":"assistant","model":"chat","content":"Written","done":true,"meta":{"voice":{"model":"rt","speech":[{"item_id":"1","transcript":"Said"},{"item_id":"2","transcript":""}]}}}"#),
+        json(r#"{"id":"m3","role":"assistant","model":"chat","content":"Partial","done":false}"#),
+        json(r#"{"role":"assistant","content":"Stop","done":true,"output":[{"type":"function_call","call_id":"c","status":"incomplete"}]}"#),
+    ])
+    assert lines == [
+        Line { role: "user", content: "Question" },
+        Line { role: "assistant", content: "[Historical voice transcript, not current task status; message_id=m1; state=completed]\nSpoken" },
+        Line { role: "assistant", content: "[Chat model; message_id=m2; state=completed]\nWritten\n[Historical voice transcript, not current task status]\nSaid" },
+        Line { role: "assistant", content: "[Chat model; message_id=m3; state=working]\n" },
+        Line { role: "assistant", content: "[Chat model; message_id=null; state=completed]\nStop" },
+    ]
+}
+
+fn said(content: str) -> std.json.Value {
+    single_pair("role", "user", "content", content)
+}
+
+fn single_pair(a: str, x: str, b: str, y: str) -> std.json.Value {
+    let out = std.json.object()
+    put(mut out, a, string_value(x))
+    put(mut out, b, string_value(y))
+    (move out).finish()
+}
+
+fn repeated(piece: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+test "R-161 the voice context is bounded in messages and in UTF-16 units" {
+    let many: Vec<std.json.Value> = []
+    for i in 1..=150 { many.push(said("$i")) }
+    let kept = voice_context(many)
+    assert kept.len() == 100
+    assert kept[0].content == "51"
+    assert kept[99].content == "150"
+
+    let long = voice_context([said(repeated("1", 40_000)), said(repeated("2", 40_000)), said(repeated("3", 40_000))])
+    assert long.len() == 2
+    assert long[0].content == repeated("2", 32_000)
+    assert long[1].content == repeated("3", 32_000)
+
+    // A pair of UTF-16 units that is cut leaves as `?`.
+    let cut = voice_context([said("a${repeated("😀", 16_000)}")])
+    assert cut[0].content == "a${repeated("😀", 15_999)}?"
+}
+
+fn pending_of(messages: str, current: str, owner: str) -> Option<WaitingRequest> {
+    pending_request("chat", json("{$owner\"chat\":{\"history\":{\"currentId\":\"$current\",\"messages\":{$messages}}}}"))
+}
+
+fn pending(calls: str) -> Option<WaitingRequest> {
+    pending_of("\"m\":{\"id\":\"m\",\"role\":\"assistant\",\"done\":false,\"output\":[$calls]}", "m", "")
+}
+
+fn asking(id: str, state: str, arguments: str, name: str) -> str {
+    "{\"type\":\"function_call\",\"call_id\":\"$id\",\"name\":\"$name\",\"status\":\"$state\",\"arguments\":${compact(string_value(arguments))}}"
+}
+
+fn plain(id: str, state: str) -> str { asking(id, state, "{}", "send_mail") }
+
+fn waiting_call(request: Option<WaitingRequest>) -> str {
+    let .Some(found) = request else { return "-" }
+    "${found.message_id}/${found.call_id}"
+}
+
+fn arguments_of(request: Option<WaitingRequest>) -> str {
+    let .Some(found) = request else { return "-" }
+    let .Permission { tool, arguments } = found.ask else { return "-" }
+    let out: Vec<str> = []
+    for a in arguments { out.push("${a.name}=${a.value}") }
+    "$tool(${std.text.join(out, ", ")})"
+}
+
+const QUESTIONS: str = r#"{"allow_other":true,"questions":[
+    {"id":"q1","header":"H1","question":"Q1","allow_other":false,"options":[
+        {"label":"Train","description":"d1"},{"label":"Car","description":"d2"},{"label":"Bus"}]},
+    {"id":"q2","question":"Which day?","options":[{"label":"Today","description":"Now"}]}]}"#
+
+test "R-166 R-168 R-171 reads a question and its own allow_other wins" {
+    let .Some(request) = pending(asking("c", "pending", QUESTIONS, "ask_user")) else {
+        assert false
+        return
+    }
+    assert request.chat_id == "chat"
+    assert request.message_id == "m"
+    assert request.call_id == "c"
+    assert request.ask == .Questions { list: [
+        Question {
+            id: "q1",
+            header: "H1",
+            text: "Q1",
+            options: [Choice { label: "Train", description: "d1" }, Choice { label: "Car", description: "d2" }, Choice { label: "Bus", description: "" }],
+            other: false,
+        },
+        Question { id: "q2", header: "", text: "Which day?", options: [Choice { label: "Today", description: "Now" }], other: true },
+    ] }
+    // Given as an object, and refused by the request.
+    let object = "{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"ask_user\",\"status\":\"pending\",\"arguments\":{\"allow_other\":false,\"questions\":[{\"id\":\"q\",\"question\":\"?\"}]}}"
+    let .Some(other) = pending(object) else {
+        assert false
+        return
+    }
+    assert other.ask == .Questions { list: [Question { id: "q", header: "", text: "?", options: [], other: false }] }
+}
+
+test "R-168 only the call that waits is read" {
+    let done = r#"{"type":"function_call_output","call_id":"a","output":[]}"#
+    assert waiting_call(pending("${plain("a", "pending")},$done,${plain("b", "pending")},${plain("c", "queued")}")) == "m/b"
+    assert waiting_call(pending("${plain("c", "queued")},${plain("d", "approved")}")) == "-"
+    assert waiting_call(pending(r#"{"type":"function_call","id":"i","name":"n","status":"pending"}"#)) == "m/i"
+    let approved = r#"{"type":"function_call","call_id":"a","name":"n","status":"pending","approved":true}"#
+    assert waiting_call(pending(approved)) == "-"
+    assert waiting_call(pending("$approved,${plain("c", "requires_approval")}")) == "m/c"
+}
+
+test "R-168 R-169 a call without name or call_id stays visible" {
+    let request = pending(r#"{"type":"function_call","call_id":"","id":"i","status":"pending"}"#)
+    assert waiting_call(request) == "m/i"
+    assert arguments_of(request) == "?()"
+    assert waiting_call(pending(r#"{"type":"function_call","status":"pending"}"#)) == "-"
+}
+
+fn shown_as(arguments: str) -> str {
+    let field = if arguments.is_empty() { "" } else { ",\"arguments\":$arguments" }
+    arguments_of(pending("{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"n\",\"status\":\"pending\"$field}"))
+}
+
+test "R-169 the arguments are shown in order, nested values as compact JSON, unreadable ones raw" {
+    assert shown_as(r#"{"to":"a","body":{ "x": 1.50 }}"#) == r#"n(to=a, body={"x":1.50})"#
+    assert shown_as(r#""{\"to\":\"a\",\"body\":{\"x\":1}}""#) == r#"n(to=a, body={"x":1})"#
+    assert shown_as(r#"["rm","-rf"]"#) == r#"n(arguments=["rm","-rf"])"#
+    assert shown_as("7") == "n(arguments=7)"
+    assert shown_as("\"[1]\"") == "n(arguments=[1])"
+    assert shown_as("\"{broken\"") == "n(arguments={broken)"
+    for none in ["", "null", "\" \""] {
+        assert shown_as(none) == "n()"
+    }
+}
+
+test "R-170 an unreadable or empty question is passed over and the search goes on" {
+    for broken in ["{broken", r#"{"questions":[]}"#, r#"{"questions":[{"id":"q"}]}"#, r#"{"questions":[{"id":"q","question":"?","options":[{}]}]}"#] {
+        assert waiting_call(pending(asking("q", "pending", broken, "ask_user"))) == "-"
+        assert waiting_call(pending("${asking("q", "pending", broken, "ask_user")},${plain("c", "pending")}")) == "m/c"
+    }
+}
+
+fn message_with(id: str, parent: str, call_id: str, more: str) -> str {
+    let calls = if call_id.is_empty() { "" } else { plain(call_id, "pending") }
+    "\"$id\":{\"id\":\"$id\",\"parentId\":\"$parent\",\"role\":\"assistant\",$more\"output\":[$calls]}"
+}
+
+test "R-166 the current branch comes first, newest first, then the other messages, last first" {
+    let root = message_with("r", "", "", "")
+    let a = message_with("a", "r", "ca", "")
+    let b = message_with("b", "r", "cb", "")
+    assert waiting_call(pending_of("$root,$a,$b", "a", "")) == "a/ca"
+    assert waiting_call(pending_of("$root,$a,$b", "b", "")) == "b/cb"
+    assert waiting_call(pending_of("$root,$a", "r", "")) == "a/ca"
+    assert waiting_call(pending_of("$root,$a,$b", "r", "")) == "b/cb"
+    let child = message_with("c", "a", "cc", "")
+    assert waiting_call(pending_of("$child,$a,$root", "c", "")) == "c/cc"
+}
+
+test "R-167 a finished message, one of the user or of another author is passed over" {
+    assert waiting_call(pending_of(message_with("m", "", "c", "\"done\":true,"), "m", "")) == "-"
+    let user = "\"m\":{\"id\":\"m\",\"role\":\"user\",\"output\":[${plain("c", "pending")}]}"
+    assert waiting_call(pending_of(user, "m", "")) == "-"
+    let mine = message_with("a", "", "ca", "\"user_id\":\"me\",")
+    let theirs = message_with("b", "a", "cb", "\"user_id\":\"other\",")
+    let owner = "\"user_id\":\"me\","
+    assert waiting_call(pending_of("$mine,$theirs", "b", owner)) == "a/ca"
+    assert waiting_call(pending_of("$mine,$theirs", "b", "")) == "b/cb"
+    let unnamed = message_with("c", "b", "cc", "")
+    assert waiting_call(pending_of("$mine,$theirs,$unnamed", "c", owner)) == "c/cc"
+    assert waiting_call(pending_request("chat", json("{}"))) == "-"
+}

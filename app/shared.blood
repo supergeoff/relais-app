@@ -1,0 +1,57 @@
+/// What the threads of Android and that of the engine share. The class `App` keeps its handle.
+namespace app
+
+pub struct Shared {
+    ctx: droid.Context
+    sink: std.sync.Sink<Event>
+    /// Taken by the engine when it starts.
+    inbox: Option<std.sync.Channel<Event>>
+    screen: Option<core.ScreenModel>
+    dark: bool = false
+    /// The activity on the screen and its view, or nothing.
+    activity: droid.Obj = droid.NULL
+    view: droid.Obj = droid.NULL
+}
+
+/// Made once, when the process starts.
+pub fn open(ctx: droid.Context) -> u64 {
+    let inbox: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    let sink = inbox.sink()
+    let made = std.hot.try_box_new_shared<Shared>(Shared { ctx, sink: move sink, inbox: .Some(move inbox), screen: .None })
+    let handle: u64 = match move made {
+        .Ok(handle) => handle
+        .Err(back) => {
+            shut(move back)
+            0
+        }
+    }
+    assert handle != 0
+    handle
+}
+
+/// Short and without any call to Java: another thread may be turning here until it can enter.
+pub fn with<R: ?Discard>(handle: u64, f: |mut Shared| -> R from { f }) -> R {
+    loop {
+        if std.hot.try_with_box_mut<Shared, R>(handle, f) is .Some(r) { return r }
+    }
+}
+
+pub fn context(handle: u64) -> droid.Context { with(handle, { mut s => s.ctx }) }
+
+pub fn post(handle: u64, move event: Event) {
+    let sink = with(handle, { mut s => s.sink.share() })
+    let _ = sink.send(move event)
+    sink.release()
+}
+
+priv fn shut(move s: Shared) {
+    let Shared { sink, inbox, .. } = move s
+    sink.release()
+    match move inbox {
+        .Some(open) => open.release()
+        .None => ()
+    }
+}
+
+/// What the view draws, and whether the theme is dark.
+pub fn shown(handle: u64) -> (Option<core.ScreenModel>, bool) { with(handle) { mut s => (s.screen.clone(), s.dark) } }

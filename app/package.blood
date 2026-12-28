@@ -1,0 +1,12 @@
+/// The application: its engine, its service and its life cycle. Its manifest and its resources are here.
+Package {
+    name: "app"
+    deps: [
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "droid", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["@indirect"]
+    }
+}

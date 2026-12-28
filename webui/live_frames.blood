@@ -1,0 +1,172 @@
+/// Reads the frames of the server as kotlinx does.
+namespace webui.live
+
+/// The delays that the opening announces, added. None when they cannot be read.
+priv fn silence_allowed(open: str) -> Option<i64> {
+    let json = parsed(open[1..])?
+    .Some(delay(json, "pingInterval")?.wrapping_add(delay(json, "pingTimeout")?))
+}
+
+/// A whole number, quoted or not.
+priv fn delay(json: std.json.Value, name: str) -> Option<i64> {
+    let text = match account.member(json, name)? {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        _ => return .None
+    }
+    try {
+        Option.Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed {} => Option.None
+        std.Overflow {} => Option.None
+    }
+}
+
+/// The array after the packet type and its acknowledgement number.
+priv fn arguments(frame: str) -> Option<std.json.Value> {
+    let at: u64 = 2
+    while at < frame.len() && frame.byte(at) >= '0' && frame.byte(at) <= '9' { at += 1 }
+    let json = parsed(frame[at..])?
+    if json is .List { .. } { .Some(json) } else { .None }
+}
+
+/// Whether the server answered a join with the account. None when the answer cannot be read.
+priv fn accepted(frame: str) -> Option<bool> {
+    let json = arguments(frame)?
+    let .List { items } = json else { return .None }
+    if items.len() == 0 { return .Some(false) }
+    .Some(std.buf.get(items, 0) is .Object { .. })
+}
+
+priv fn changed(frame: str) -> Option<Signal> {
+    let json = arguments(frame)?
+    let .List { items } = json else { return .None }
+    if items.len() < 2 { return .None }
+    let .Str { value: name } = std.buf.get(items, 0) else { return .None }
+    if name != "events" { return .None }
+    let event = std.buf.get(items, 1).clone()
+    // The server marks what its own pages must not show.
+    if flag(event, "internal") == .Some(true) || flag(event, "shared") == .Some(true) { return .None }
+    let data = child(event, "data")?
+    let inner = child(data, "data")
+    let kind = account.string(data, "type")
+    let listed: Option<str> = match inner {
+        .Some(value) if kind == .Some("chat:list") => account.string(value, "chat_id")
+        _ => .None
+    }
+    let chat_id = match listed {
+        .Some(id) => id.clone()
+        .None => account.string(event, "chat_id")?
+    }
+    let change = change_of(kind?, inner)?
+    .Some(.Changed { chat_id, message_id: account.string(event, "message_id"), change })
+}
+
+priv fn change_of(kind: str, inner: Option<std.json.Value>) -> Option<Change> {
+    match kind {
+        "chat:active" => {
+            if says(inner, "pending_approval", true) {
+                .Some(.Blocked)
+            } else if says(inner, "active", false) {
+                .Some(.Finished)
+            } else {
+                .None
+            }
+        }
+        "chat:completion" => {
+            if says(inner, "done", true) {
+                .Some(.Finished)
+            } else if has(inner, "output") {
+                .Some(.Output)
+            } else {
+                .None
+            }
+        }
+        // The server says the same when a page only opens the chat.
+        "chat:list" => .Some(if has(inner, "last_read_at") { .Read } else { .Finished })
+        "chat:message:error" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+priv fn says(inner: Option<std.json.Value>, name: str, value: bool) -> bool {
+    if inner is .Some(json) { flag(json, name) == .Some(value) } else { false }
+}
+
+priv fn has(inner: Option<std.json.Value>, name: str) -> bool {
+    if inner is .Some(json) { account.member(json, name).is_some() } else { false }
+}
+
+/// The member when it is an object.
+priv fn child(json: std.json.Value, name: str) -> Option<std.json.Value> {
+    let value = account.member(json, name)?
+    if value is .Object { .. } { .Some(value) } else { .None }
+}
+
+/// `true` or `false` in any case, quoted or not.
+priv fn flag(json: std.json.Value, name: str) -> Option<bool> {
+    match account.member(json, name)? {
+        .Bool { value } => .Some(value)
+        .Str { value } => word(value)
+        _ => .None
+    }
+}
+
+priv fn word(text: str) -> Option<bool> {
+    if std.text.eq_ignore_ascii_case(text, "true") {
+        .Some(true)
+    } else if std.text.eq_ignore_ascii_case(text, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// kotlinx takes any unquoted word as a value, such as the `NaN` that a Python server writes: the words that
+/// are not JSON become `null`, which reads the same here.
+priv fn parsed(text: str) -> Option<std.json.Value> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        if text.byte(at) == '"' {
+            while end < text.len() && text.byte(end) != '"' {
+                end += if text.byte(end) == '\\' { 2 } else { 1 }
+            }
+            end = std.num.min(end + 1, text.len())
+            out.push_str(text[at..end])
+        } else if delimits(text.byte(at)) {
+            out.push_str(text[at..end])
+        } else {
+            while end < text.len() && text.byte(end) != '"' && !delimits(text.byte(end)) { end += 1 }
+            out.push_str(literal(text[at..end]))
+        }
+        at = end
+    }
+    strict(out.view_of())
+}
+
+priv fn delimits(byte: u8) -> bool {
+    match byte {
+        ' ' | '\t' | '\r' | '\n' | ',' | ':' | '{' | '}' | '[' | ']' => true
+        _ => false
+    }
+}
+
+priv fn literal(token: str) -> view str {
+    if word(token) is .Some(value) {
+        if value { "true" } else { "false" }
+    } else if strict(std.bytes.of_str(token).view_of()).is_some() {
+        token
+    } else {
+        "null"
+    }
+}
+
+priv fn strict(bytes: [u8]) -> Option<std.json.Value> {
+    try {
+        Option.Some(std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad {} => Option.None
+    }
+}

@@ -1,0 +1,117 @@
+/// The engine: one thread that owns the state of the application and handles the events in their order.
+namespace app
+
+pub enum Event {
+    /// An activity was made.
+    Opened
+    Resumed
+    Paused
+    Act { action: core.Action }
+}
+
+pub struct Engine {
+    handle: u64
+    page: core.Page = .Home
+    sheet: Option<core.Sheet> = .None
+    address: Option<str> = .None
+    shown: Option<core.ScreenModel> = .None
+}
+
+/// What Android calls before anything else.
+pub fn create(ctx: droid.Context, this: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.parent(this, "android/app/Application.onCreate()V", [])?
+    droid.Java.set_static_long("top/supergeoff/relais/App.engine:J", open(ctx).to_i64())?
+    let thread = droid.Java.make("java/lang/Thread(Ljava/lang/Runnable;Ljava/lang/String;)", [.Obj { o: task(ENGINE)? }, .Text { s: "engine" }])?
+    droid.unit(thread, "java/lang/Thread.start()V", [])?
+}
+
+/// Runs until the process ends.
+pub fn run(handle: u64) needs { droid.Java, core.Prefs, core.Zone, net.Time } {
+    let .Some(inbox) = with(handle, { mut s => std.mem.replace(mut s.inbox, .None) }) else { return }
+    defer inbox.release()
+    let e = Engine { handle }
+    loop {
+        let event = try { inbox.recv()? } catch { std.sync.ChannelClosed {} => return }
+        droid.Java.enter()
+        e.handle(move event)
+        droid.Java.leave()
+    }
+}
+
+fn Engine.handle(mut e: Engine, move event: Event) needs { droid.Java, core.Prefs, core.Zone, net.Time } {
+    match move event {
+        .Act { action } => e.act(move action)
+        _ => ()
+    }
+    e.show()
+}
+
+fn Engine.act(mut e: Engine, move action: core.Action) needs { core.Prefs } {
+    match move action {
+        .Open { page } => {
+            e.page = page
+            e.sheet = .None
+        }
+        .Sheet { sheet } => e.sheet = sheet
+        .Answer { answer } => core.set(.Answer { answer })
+        .Beep { beep } => core.set(.Beep { beep })
+        .Idle { seconds } => core.set(.IdleSeconds { seconds })
+        _ => ()
+    }
+}
+
+/// Publishes what the screen shows, if it changed.
+fn Engine.show(mut e: Engine) needs { droid.Java, core.Prefs, core.Zone, net.Time } {
+    let next = e.model()
+    if e.shown is .Some(last) { if last == next { return } }
+    let copy = next.clone()
+    e.shown = .Some(move next)
+    let view = with(e.handle) { mut s =>
+        s.screen = .Some(copy.clone())
+        s.view
+    }
+    try { tell_view(view, VIEW_DRAW, [])? } catch { thrown => droid.died(thrown) }
+}
+
+fn Engine.model(e: Engine) -> core.ScreenModel needs { core.Prefs, core.Zone, net.Time } {
+    let settings = core.Settings.read()
+    let account: core.Account = .None
+    let status = core.idle_status(settings)
+    let health = core.Health { bluetooth: false, notifications: true, battery: true }
+    let now = net.Time.now().wall_ms
+    core.ScreenModel {
+        page: e.page
+        sheet: e.sheet
+        home: core.home(account, status, settings, .None, health, now)
+        account
+        status
+        problem: .None
+        sign_in_error: .None
+        connecting: false
+        pairing_notice: core.badge_notice(status, settings)
+        version: .None
+        version_detail: .None
+        health
+        server: settings.server.clone()
+        address: if e.address is .Some(typed) { typed.clone() } else { (settings.server ?? "").clone() }
+        has_badge: settings.badge.is_some()
+        needs_repair: settings.needs_repair
+        badge_without_voice: settings.badge_without_voice
+        associating: core.associating(status, settings)
+        link_on: settings.link_on
+        link_detail: core.badge_detail(settings, status, now)
+        battery: settings.battery
+        beep: settings.beep
+        answer: settings.answer
+        model: settings.model.clone()
+        device: settings.device.clone()
+        idle_seconds: settings.idle_seconds
+        trial: .Idle
+        levels: []
+        link_test: .Idle
+        last_error: core.last_error_text(settings.last_error, now)
+        models: .Loading
+        outputs: []
+        font_scale: 1.0
+    }
+}

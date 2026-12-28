@@ -1,0 +1,609 @@
+namespace webui
+
+const VOICE: str = r#"{"call_id":"k","input_item_id":"i","model":"voice"}"#
+const RECENT: str = "GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true"
+const C: str = "GET /api/v1/chats/c"
+const POST_C: str = "POST /api/v1/chats/c"
+const NEW: str = "POST /api/v1/chats/new"
+const ASK: str = "POST /api/chat/completions"
+const SETTINGS: str = "GET /api/v1/users/user/settings"
+
+/// The chat `c`, as the server answers it.
+fn chat_of(current: str, messages: str, runs: str, more: str) -> str {
+    "{\"id\":\"c\",\"title\":\"New Chat\",\"run_ids\":$runs,\"chat\":{$more\"history\":{\"currentId\":\"$current\",\"messages\":{$messages}}}}"
+}
+
+const MODELS_M: str = r#""models":["m"],"#
+const Q: str = r#""1":{"id":"1","parentId":null,"role":"user","content":"q"}"#
+/// A question, two answers and a next question.
+const THREAD: str = r#""1":{"id":"1","parentId":null,"role":"user","content":"q"},"2":{"id":"2","parentId":"1","role":"assistant","content":"r","done":true},"3":{"id":"3","parentId":"2","role":"assistant","content":"r","done":true},"4":{"id":"4","parentId":"3","role":"user","content":"q"}"#
+
+/// The chat `c` with one answer `2` to the question.
+fn answered(fields: str, runs: str) -> str {
+    chat_of("2", "$Q,\"2\":{\"id\":\"2\",\"parentId\":\"1\",\"role\":\"assistant\",$fields}", runs, MODELS_M)
+}
+
+fn account_of(ui: str, model: str, features: str, user: str) needs { Server } {
+    on("GET /api/models", ["{\"data\":[$model]}"])
+    on(SETTINGS, ["{\"ui\":$ui}"])
+    on("GET /api/config", ["{\"features\":$features}"])
+    on("GET /api/v1/auths/", [user.clone()])
+}
+
+fn plain_account() needs { Server } {
+    account_of("{}", r#"{"id":"m"}"#, "{}", r#"{"name":"Ann","role":"user"}"#)
+}
+
+fn failure<T>(result: Result<T, net.Problem>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(problem) => match problem {
+            .SessionExpired => "expired",
+            .Unreachable { unsent } => if unsent { "unsent" } else { "lost" },
+            .Server { status } => "http $status",
+            .Broken => "broken",
+        },
+    }
+}
+
+fn ask_result(result: AskResult) -> str {
+    match result {
+        .Asked { chat_id, message_id } => "asked $chat_id $message_id",
+        .Busy => "busy",
+        .Unsupported => "unsupported",
+    }
+}
+
+test "R-104 R-105 a refusal keeps its status, a 401 is not the end of the session and JSON is required" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        for code in [401u64, 302, 204, 500] {
+            Server.plan("GET /api/config", [status(code)])
+            assert failure(try config()) == "http $code"
+        }
+        on("GET /api/config", ["{\"a\":1} z"])
+        assert failure(try config()) == "http 200"
+        // As kotlinx, a bare word is a value: it holds nothing.
+        on("GET /api/config", ["x"])
+        assert compact(config()?) == "{}"
+        // A GET whose reply is lost is sent once more.
+        Server.plan("GET /api/config", [.Lost, .Lost, status(401)])
+        assert failure(try config()) == "lost"
+        assert failure(try config()) == "http 401"
+        Server.expire()
+        assert failure(try config()) == "expired"
+    }
+}
+
+test "R-106 ids in a path are encoded as Java encodes them" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on("GET /api/v1/chats/c+2%2F%C3%A9-a.b*_%7E", ["{}"])
+        assert compact(chat("c 2/é-a.b*_~")?) == "{}"
+    }
+}
+
+test "R-107 R-116 the configuration, the settings, the models and the waiting chats have their paths" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on("GET /api/config", [r#"{"features":{}}"#])
+        on(SETTINGS, [r#"{"ui":{"autoTags":false}}"#, "[]"])
+        on("GET /api/models", [r#"{"data":[{"id":"m"}]}"#])
+        on("GET /api/v1/activity/waiting?limit=50", [r#"{"items":[{"id":"c2","title":"Two"},{"id":"c1"},{"id":3}],"more":false}"#])
+        assert compact(config()?) == r#"{"features":{}}"#
+        assert compact(settings()?) == r#"{"autoTags":false}"#
+        assert compact(settings()?) == "{}"
+        assert models(false)?.listed == ["m"]
+        assert waiting()? == ["c2", "c1"]
+        assert Server.asked().len() == 5
+    }
+}
+
+test "R-108 a passing failure is no reply or a status from 500" {
+    assert is_passing(.Unreachable { unsent: false })
+    assert is_passing(.Server { status: 500 })
+    assert !is_passing(.Server { status: 499 })
+    assert !is_passing(.SessionExpired)
+}
+
+test "R-114 R-115 the recent chats, with the ones that are pinned or in a folder" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(RECENT, [r#"[{"id":"c1","title":"One","updated_at":5,"last_read_at":3},{"title":"x"},3,{"id":"b","title":3,"updated_at":"5","last_read_at":null},{"id":"c","updated_at":1.5}]"#, "{}"])
+        assert recent(10)? == [
+            ChatSummary { id: "c1", title: "One", updated_at: 5, last_read_at: 3 },
+            ChatSummary { id: "b", title: "", updated_at: 5, last_read_at: 0 },
+            ChatSummary { id: "c", title: "", updated_at: 0, last_read_at: 0 },
+        ]
+        assert recent(10)?.len() == 0
+        on(C, [r#"{"b":1.50,"a":[]}"#])
+        assert compact(chat("c")?) == r#"{"b":1.50,"a":[]}"#
+    }
+}
+
+const LISTED: str = r#"{"data":[{"id":"m"},{"id":"h","info":{"meta":{"hidden":true}}},{"id":"agent:x"},{"id":" n "},{"id":3},{"id":""},{"id":"z"}]}"#
+
+fn defaults(ui: str, config_text: str) -> str needs { Web, Server } fails { net.Problem } {
+    on("GET /api/models", [LISTED])
+    on(SETTINGS, [ui.clone()])
+    on("GET /api/config", [config_text.clone()])
+    let found = models(true)?
+    let passed: Vec<str> = []
+    for d in found.discarded { passed.push("${d.model}:${d.why}") }
+    "${found.chosen ?? "-"} ${std.text.join(passed, " ")}"
+}
+
+test "R-112 R-113 the default model is the account's, else the server's, else the first usable one" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        assert defaults(r#"{"ui":{"models":["z"]}}"#, "{}")? == "z "
+        assert defaults(r#"{"ui":{"models":["agent:x","h","gone"," z "]}}"#, "{}")? == "z agent:x:agent h:caché gone:absent de la liste"
+        assert defaults(r#"{"ui":{"models":["gone","gone"]}}"#, r#"{"default_models":" gone2 , ,h, n"}"#)? == "n gone:absent de la liste gone2:absent de la liste h:caché"
+        assert defaults(r#"{"ui":{"models":"z"}}"#, r#"{"default_models":3}"#)? == "m "
+        let found = models(false)?
+        assert found.listed == ["m", "h", "agent:x", "n", "z"]
+        assert found.usable == ["m", "n", "z"]
+        assert found.chosen is .None
+        on("GET /api/models", ["{}"])
+        assert models(true)?.chosen is .None
+    }
+}
+
+fn request() -> WaitingRequest {
+    WaitingRequest { chat_id: "c1", message_id: "m1", call_id: "c", ask: .Questions { list: [] } }
+}
+
+const RESOLVE: str = "POST /api/v1/chats/c1/messages/m1/resolve"
+
+test "R-117 R-118 a decision and answers to questions are written as the page writes them" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        on(RESOLVE, ["{}"])
+        assert resolve(request(), .Approve)?
+        assert last_body(RESOLVE) == r#"{"call_id":"c","action":"approve"}"#
+        assert resolve(request(), .Reject)?
+        assert last_body(RESOLVE) == r#"{"call_id":"c","action":"reject"}"#
+        let answers: Reply = .Answers { values: [
+            Answered { question: "q1", answer: .Choice { index: 1, option: Choice { label: "Deux", description: "d Deux" } } },
+            Answered { question: "q2", answer: .Other { text: "libre \"é\"" } },
+        ] }
+        assert resolve(request(), answers)?
+        assert last_body(RESOLVE) == r#"{"call_id":"c","action":"answer","answers":{"q1":{"type":"option","option_index":1,"label":"Deux","description":"d Deux"},"q2":{"type":"other","text":"libre \"é\""}}}"#
+    }
+}
+
+test "R-119 a handled request is not an error and a lost decision is not sent twice" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        Server.plan(RESOLVE, [status(409)])
+        assert !resolve(request(), .Approve)?
+        Server.plan(RESOLVE, [status(500)])
+        assert failure(try resolve(request(), .Approve)) == "http 500"
+        Server.plan(RESOLVE, [.Lost, ok("{}")])
+        assert failure(try resolve(request(), .Approve)) == "lost"
+        assert Server.count(RESOLVE) == 3
+    }
+}
+
+fn voice() -> std.json.Value { json(VOICE) }
+
+fn first_message() -> str {
+    "{\"id\":\"w1\",\"parentId\":null,\"childrenIds\":[],\"role\":\"user\",\"content\":\"x\",\"done\":true,\"timestamp\":1798027200,\"meta\":{\"voice\":$VOICE}}"
+}
+
+test "R-120 R-121 a first question creates the chat" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        account_of(r#"{"system":"Sois bref"}"#, r#"{"id":"m"}"#, "{}", "{}")
+        on(NEW, [r#"{"id":"chat1"}"#])
+        assert create("x", voice(), "m")? == Added { chat_id: "chat1", message_id: "w1" }
+        let first = first_message()
+        assert last_body(NEW) == "{\"chat\":{\"title\":\"New Chat\",\"models\":[\"m\"],\"machine_id\":null,\"working_directory\":\"\",\"system\":\"Sois bref\",\"params\":{},\"history\":{\"currentId\":\"w1\",\"messages\":{\"w1\":$first}},\"messages\":[$first],\"files\":[],\"tags\":[],\"timestamp\":1798027200000},\"folder_id\":null,\"variables\":null,\"task_id\":null}"
+        assert Server.asked() == ["GET /api/models", "GET /api/config", SETTINGS, NEW]
+    }
+}
+
+fn created_machine(meta: str, features: str, machines: Step) -> str needs { Web, Server } fails { net.Problem } {
+    on("GET /api/models", ["{\"data\":[{\"id\":\"m\",\"info\":{\"meta\":$meta}}]}"])
+    on("GET /api/config", ["{\"features\":$features}"])
+    on(SETTINGS, ["{}"])
+    on(NEW, [r#"{"id":"chat1"}"#])
+    Server.plan("GET /api/v1/machines/", [machines.clone()])
+    let _ = create("x", voice(), "m")?
+    let created = sent(NEW, "chat.machine_id")
+    let target = call_target(.None, "m")?
+    let .Some(found) = target else { return "no target" }
+    assert found.model == "m"
+    "$created ${found.machine ?? "-"}"
+}
+
+const SERVERS: str = r#"{"enable_tool_servers":true}"#
+
+test "R-123 the machine of a new chat is the model's, when allowed and listed" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let listed = r#"[{"id":"mac1"}]"#
+        let named = r#"{"machineId":" mac1 "}"#
+        assert created_machine(named, SERVERS, ok(listed))? == "\"mac1\" mac1"
+        assert created_machine(r#"{"terminalId":"mac1"}"#, SERVERS, ok(listed))? == "\"mac1\" mac1"
+        assert created_machine(named, "{}", ok(listed))? == "null -"
+        assert created_machine(named, SERVERS, ok(r#"[{"id":"zz"}]"#))? == "null -"
+        assert created_machine(r#"{"machineId":"mac1","capabilities":{"terminal":false}}"#, SERVERS, ok(listed))? == "null -"
+        // A `machineId` that is not a text hides the `terminalId`.
+        assert created_machine(r#"{"machineId":3,"terminalId":"mac1"}"#, SERVERS, ok(listed))? == "null -"
+    }
+}
+
+test "R-124 a list that is refused is empty, a lost network is not" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let named = r#"{"machineId":"mac1"}"#
+        assert created_machine(named, SERVERS, status(403))? == "null -"
+        assert failure(try created_machine(named, SERVERS, .Lost)) == "lost"
+    }
+}
+
+fn target(content: str, model: str, features: str) -> str needs { Web, Server } fails { net.Problem } {
+    on(C, ["{\"chat\":{$content}}"])
+    on("GET /api/models", ["{\"data\":[$model]}"])
+    on("GET /api/config", ["{\"features\":$features}"])
+    on("GET /api/v1/machines/", [r#"[{"id":"mac1"}]"#])
+    let .Some(found) = call_target(.Some("c"), "fallback")? else { return "-" }
+    "${found.model} ${found.machine ?? "-"}"
+}
+
+test "R-125 a call takes the model and the machine of the chat, else the default ones" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let m = r#"{"id":"m"}"#
+        assert target(r#""models":["m"]"#, m, "{}")? == "m -"
+        assert target(r#""models":["m","n"]"#, m, "{}")? == "-"
+        assert target(r#""models":["gone"]"#, m, "{}")? == "fallback -"
+        assert target(r#""models":["agent:a"]"#, m, "{}")? == "fallback -"
+        assert target(r#""models":["agent:a"],"machine_id":"mac1""#, m, SERVERS)? == "agent:a mac1"
+        assert target(r#""models":["agent:a"],"machine_id":"other""#, m, SERVERS)? == "fallback -"
+        assert target(r#""models":["m"],"terminal_id":"mac1""#, m, SERVERS)? == "m mac1"
+        assert target(r#""models":["m"],"machine_id":"mac1""#, r#"{"id":"m","info":{"meta":{"capabilities":{"terminal":false}}}}"#, SERVERS)? == "m -"
+        assert target(r#""models":["", " ","m"]"#, m, "{}")? == "m -"
+        assert target(r#""models":[]"#, m, "{}")? == "fallback -"
+    }
+}
+
+/// The body sent when a message is added to a chat that holds `THREAD`.
+fn added(current: str, role: str, parent: Option<str>) -> str needs { Web, Server } fails { net.Problem } {
+    on(C, [chat_of(current, THREAD, "[]", MODELS_M)])
+    on(POST_C, ["{}"])
+    let id = add_message("c", role, "x", voice(), parent)?
+    last_body(POST_C).replace(id, "new")
+}
+
+fn written(parent: str, children: str) -> str {
+    "{\"id\":\"new\",\"parentId\":\"$parent\",\"childrenIds\":$children,\"role\":\"assistant\",\"content\":\"x\",\"done\":true,\"timestamp\":1798027200,\"meta\":{\"voice\":$VOICE},\"model\":\"voice\",\"modelName\":\"voice\",\"modelIdx\":0}"
+}
+
+fn update(current: str, messages: str) -> str {
+    "{\"chat\":{\"history\":{\"currentId\":\"$current\",\"messages\":{$messages}}}}"
+}
+
+test "R-126 R-127 a spoken reply follows the answers already there and goes before the next question" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let moved = r#""4":{"id":"4","parentId":"new","role":"user","content":"q"}"#
+        assert added("4", "assistant", .Some("1"))? == update("4", "\"new\":${written("3", "[\"4\"]")},$moved")
+        assert added("4", "assistant", .Some("2"))? == update("4", "\"new\":${written("3", "[\"4\"]")},$moved")
+        assert added("4", "assistant", .None)? == update("new", "\"new\":${written("4", "[]")}")
+        assert added("3", "assistant", .Some("1"))? == update("new", "\"new\":${written("3", "[]")}")
+        assert added("4", "assistant", .Some("zz"))? == update("4", "\"new\":${written("zz", "[]")}")
+        assert added("4", "user", .Some("2"))?.contains("\"parentId\":\"2\",\"childrenIds\":[],\"role\":\"user\"")
+        assert Server.asked()[0] == C
+    }
+}
+
+test "R-109 R-126 a lost message is read back and never written twice" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let bare = chat_of("1", Q, "[]", MODELS_M)
+        let held = chat_of("w1", "$Q,\"w1\":{\"id\":\"w1\"}", "[]", MODELS_M)
+        on(C, [bare.clone(), held])
+        Server.plan(POST_C, [.Lost])
+        assert add_message("c", "user", "One", voice(), .None)? == "w1"
+        assert Server.count(POST_C) == 1
+
+        // Not there: the same body goes once more.
+        on(C, [bare.clone()])
+        Server.plan(POST_C, [.Lost, ok("{}")])
+        assert add_message("c", "user", "Two", voice(), .None)? == "w2"
+        let bodies = Server.bodies(POST_C)
+        assert bodies.len() == 3
+        assert bodies[1] == bodies[2]
+    }
+}
+
+test "R-109 nothing is sent again when the chat cannot be read, and a refusal is not read back" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let bare = chat_of("1", Q, "[]", MODELS_M)
+        Server.plan(C, [ok(bare), .Lost])
+        Server.plan(POST_C, [.Lost])
+        assert failure(try add_message("c", "user", "x", voice(), .None)) == "lost"
+        assert Server.count(POST_C) == 1
+
+        Server.plan(C, [ok(bare), status(404)])
+        Server.plan(POST_C, [status(503)])
+        assert failure(try add_message("c", "user", "x", voice(), .None)) == "http 503"
+
+        on(C, [bare])
+        Server.plan(POST_C, [status(403)])
+        let reads = Server.count(C)
+        assert failure(try add_message("c", "user", "x", voice(), .None)) == "http 403"
+        assert Server.count(C) == reads + 1
+
+        // Lost twice, then absent: the second failure.
+        Server.plan(POST_C, [.Lost, status(500)])
+        assert failure(try add_message("c", "user", "x", voice(), .None)) == "http 500"
+    }
+}
+
+test "R-128 the voice is merged by item before it is sent, and nothing for a message that is gone" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let meta = r#""done":true,"meta":{"x":1,"voice":{"z":1.5,"model":"old","speech":[{"item_id":"a","transcript":"1"},{"item_id":"b","transcript":"2"},{"transcript":"sans"}]}}"#
+        on(C, [answered(meta, "[]")])
+        on("POST /api/v1/chats/c/messages/2", ["{}"])
+        save_voice("c", "2", json(r#"{"call_id":"k","input_item_id":"i","model":"voice","speech":[{"item_id":"b","transcript":"3","interrupted":true},{"item_id":"c","transcript":"4"}]}"#))?
+        assert last_body("POST /api/v1/chats/c/messages/2") == r#"{"voice":{"z":1.5,"model":"voice","speech":[{"item_id":"a","transcript":"1"},{"item_id":"b","transcript":"3","interrupted":true},{"transcript":"sans"},{"item_id":"c","transcript":"4"}],"call_id":"k","input_item_id":"i"}}"#
+        save_voice("c", "9", voice())?
+        assert Server.count("POST /api/v1/chats/c/messages/9") == 0
+    }
+}
+
+test "R-109 R-128 a lost voice is sent once more only when the message does not hold it" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let key = "POST /api/v1/chats/c/messages/2"
+        let bare = answered("\"done\":true", "[]")
+        let held = answered("\"done\":true,\"meta\":{\"voice\":{\"model\":\"voice\",\"input_item_id\":\"i\",\"call_id\":\"k\"},\"run_id\":\"r\"}", "[]")
+        on(C, [bare.clone(), held])
+        Server.plan(key, [.Lost])
+        save_voice("c", "2", voice())?
+        assert Server.count(key) == 1
+
+        on(C, [bare])
+        Server.plan(key, [.Lost, ok("{}")])
+        save_voice("c", "2", voice())?
+        assert Server.count(key) == 3
+    }
+}
+
+fn asks(chat_text: str) -> str needs { Web, Server } fails { net.Problem } {
+    on(C, [chat_text.clone()])
+    ask_result(ask("c", "1")?)
+}
+
+test "R-129 R-165 several models, a busy chat, a missing question or model" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        on(ASK, [r#"{"run_ids":["r1"]}"#])
+        assert asks(chat_of("1", Q, "[]", r#""models":["m","n"],"#))? == "unsupported"
+        assert Server.asked() == [C]
+        assert failure(try asks(chat_of("1", "", "[]", MODELS_M))) == "http 404"
+        assert asks(answered("\"done\":false", r#"["r"]"#))? == "busy"
+        let waits = "\"done\":false,\"output\":[${plain("t", "pending")}]"
+        assert asks(answered(waits, "[]"))? == "busy"
+        assert Server.count(ASK) == 0
+        // A dead answer does not make the chat busy.
+        assert asks(answered("\"done\":false,\"content\":\"Be\"", "[]"))?.starts_with("asked c ")
+        on("GET /api/models", [r#"{"data":[]}"#])
+        assert failure(try asks(chat_of("1", Q, "[]", ""))) == "http 404"
+    }
+}
+
+test "R-130 a queued request is busy and an error is a server error" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        let open_chat = chat_of("1", Q, "[]", MODELS_M)
+        on(ASK, [r#"{"queued":true}"#])
+        assert asks(open_chat)? == "busy"
+        on(ASK, [r#"{"error":"x"}"#])
+        assert failure(try asks(open_chat)) == "http 200"
+        on(ASK, [r#"{"error":null,"queued":"true"}"#])
+        assert asks(open_chat)? == "asked c w4"
+    }
+}
+
+const RICH_UI: str = r#"{"params":{"top_p":1.0,"stop":["z"],"model_controls":{"a":1}},"memory":false,"title":{"auto":false},"autoTags":false,"autoFollowUps":false,"webSearch":"always"}"#
+const RICH_MODEL: str = r#"{"id":"m","filters":[{"id":"f1"},{"id":"f2"}],"info":{"params":{"stream_response":false},"meta":{"capabilities":{"image_generation":true},"defaultFeatureIds":["web_search","image_generation","video_generation","code_interpreter"],"imageModelId":" im ","toolIds":["t1","server:s","t1","gone"],"skillIds":["s1","s2"],"defaultFilterIds":["f2","f2","zz"]}}}"#
+const RICH_FEATURES: str = r#"{"enable_web_search":true,"enable_image_generation":true,"enable_video_generation":true,"enable_code_interpreter":true,"enable_tools":true,"enable_tool_servers":true,"enable_functions":true,"enable_memories":true}"#
+const RICH_USER: str = r#"{"name":"Ann \"A\"","email":"a@example.invalid","role":"admin"}"#
+
+fn rich(ui: str, features: str, user: str) needs { Server } {
+    account_of(ui, RICH_MODEL, features, user)
+    on("GET /api/config", ["{\"features\":$features,\"code\":{\"interpreter_engine\":\"jupyter\"}}"])
+    on("GET /api/v1/tools/", [r#"[{"id":"t1"},{"id":"server:s"}]"#])
+    on("GET /api/v1/skills/", [r#"[{"id":"s1","is_active":true},{"id":"s2","is_active":false}]"#])
+    on(ASK, ["{}"])
+}
+
+test "R-131 R-132 R-133 R-134 R-135 R-136 R-137 R-139 R-140 R-141 R-142 R-143 the request of the bench case ask_rich" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        Server.lives_in("Europe/Paris", 3600)
+        rich(RICH_UI, RICH_FEATURES, RICH_USER)
+        let question = r#"{"id":"1","parentId":null,"role":"user","content":"q","files":[{"id":"g","type":"image","url":"x"},{"id":"d","type":"file","content_type":"text/plain"},{"id":"p","type":"file","content_type":"image/PNG; q=1"},{"id":"v","type":"file","content_type":"image/svg+xml"},{"id":"n","type":"note"},{"type":"collection"}]}"#
+        let params = r#""files":[{"id":"g","k":1},{"id":"h"},{"k":2}],"params":{"system":"S","temperature":0.7,"stop":"a, b,\\n","x":null},"machine_id":"mac""#
+        on(C, ["{\"chat\":{\"models\":[\"m\"],\"history\":{\"currentId\":\"1\",\"messages\":{\"1\":$question}},$params}}"])
+        assert ask_result(ask("c", "1")?) == "asked c w2"
+        assert last_body(ASK) == r##"{"stream":false,"model":"m","messages":[{"role":"system","content":"S"}],"params":{"top_p":1.0,"stop":["a","b","\n"],"model_controls":{"a":1},"system":"S","temperature":0.7},"files":[{"id":"g","k":1},{"k":2},{"id":"d","type":"file","content_type":"text/plain"},{"id":"v","type":"file","content_type":"image/svg+xml"},{"id":"n","type":"note"},{"type":"collection"}],"filter_ids":["f2"],"tool_ids":["t1","server:s"],"skill_ids":["s1"],"machine_id":"mac","features":{"voice":true,"image_generation":{"model":"im"},"video_generation":true,"code_interpreter":false,"web_search":true},"variables":{"{{USER_NAME}}":"Ann \"A\"","{{USER_EMAIL}}":"a@example.invalid","{{USER_LOCATION}}":"Unknown","{{CURRENT_DATETIME}}":"2026-12-23 13:00:00","{{CURRENT_DATE}}":"2026-12-23","{{CURRENT_TIME}}":"13:00:00","{{CURRENT_WEEKDAY}}":"Wednesday","{{CURRENT_TIMEZONE}}":"Europe/Paris","{{USER_LANGUAGE}}":"en-US"},"session_id":"w1","chat_id":"c","id":"w2","message_ids":[{"model_id":"m","message_id":"w2","modelIdx":0}],"parent_id":null,"user_message":{"id":"1","parentId":null,"role":"user","content":"q","files":[{"id":"g","type":"image","url":"x"},{"id":"d","type":"file","content_type":"text/plain"},{"id":"p","type":"file","content_type":"image/PNG; q=1"},{"id":"v","type":"file","content_type":"image/svg+xml"},{"id":"n","type":"note"},{"type":"collection"}],"models":["m"]},"background_tasks":{"title_generation":false,"tags_generation":false,"follow_up_generation":false}}"##
+        assert Server.asked() == [C, "GET /api/models", SETTINGS, "GET /api/config", "GET /api/v1/auths/", "GET /api/v1/tools/", "GET /api/v1/skills/", ASK]
+        // The same session id for every request of this memory.
+        assert ask_result(ask("c", "1")?) == "asked c w3"
+        assert sent(ASK, "session_id") == "\"w1\""
+    }
+}
+
+fn request_for(content: str) -> str needs { Web, Server } fails { net.Problem } {
+    let _ = asks("{\"chat\":{$content\"history\":{\"currentId\":\"1\",\"messages\":{$Q}}}}")?
+    last_body(ASK)
+}
+
+fn member_of(path: str) -> str needs { Web, Server } fails { net.Problem } {
+    let _ = request_for(MODELS_M)?
+    sent(ASK, path)
+}
+
+test "R-132 R-133 R-134 R-137 no machine, no parameters, no prompt" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        rich("{}", RICH_FEATURES, RICH_USER)
+        let _ = request_for(MODELS_M)?
+        assert sent(ASK, "machine_id") == "null"
+        assert sent(ASK, "params") == r#"{"model_controls":{}}"#
+        assert sent(ASK, "messages") == "-"
+        assert sent(ASK, "files") == "-"
+        assert sent(ASK, "features.code_interpreter") == "true"
+        assert sent(ASK, "features.memory") == "true"
+    }
+}
+
+fn show(stop: Option<std.json.Value>) -> str {
+    if stop is .Some(value) { compact(value) } else { "-" }
+}
+
+test "R-133 stop is a list, or a text cut at its commas with its escapes read" {
+    assert show(stop_tokens(json(r#"["a",3,""," b "]"#))) == r#"["a"," b "]"#
+    assert show(stop_tokens(json(r#"" a ,, \\t,x\\q,\"""#))) == r#"["a","\t","x\\q","\""]"#
+    assert show(stop_tokens(json("\"\""))) == "-"
+    assert show(stop_tokens(json("3"))) == "-"
+}
+
+test "R-137 R-138 a feature needs the server, the rights of the user and the model" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let user = r#"{"name":"Ann","role":"user","permissions":{"features":{"web_search":true,"image_generation":true,"code_interpreter":false}}}"#
+        rich("{}", RICH_FEATURES, user)
+        assert member_of("features")? == r#"{"voice":true,"image_generation":{"model":"im"},"video_generation":false,"code_interpreter":false,"web_search":true,"memory":true}"#
+        rich("{}", "{}", user)
+        assert member_of("features")? == r#"{"voice":true,"image_generation":false,"video_generation":false,"code_interpreter":false,"web_search":false}"#
+        assert sent(ASK, "tool_ids") == "[]"
+        assert sent(ASK, "filter_ids") == "-"
+        rich(r#"{"webSearch":"always"}"#, r#"{"enable_web_search":true,"enable_web_search_confirmation":true}"#, RICH_USER)
+        assert member_of("features.web_search")? == "false"
+        // The model cannot search, so `always` does not make it.
+        rich(r#"{"webSearch":"always"}"#, r#"{"enable_web_search":true}"#, RICH_USER)
+        on("GET /api/models", [r#"{"data":[{"id":"m","info":{"meta":{"capabilities":{"web_search":false}}}}]}"#])
+        assert member_of("features.web_search")? == "false"
+    }
+}
+
+test "R-135 R-137 R-139 the account's tools, the interpreter without machine, the memory setting" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        let features = r#"{"enable_code_interpreter":true,"enable_tool_servers":true,"enable_memories":true}"#
+        let model = r#"{"id":"m","info":{"meta":{"defaultFeatureIds":["code_interpreter"]}}}"#
+        account_of(r#"{"tools":["server:x","plain","server:x"],"memory":false}"#, model, features, RICH_USER)
+        on("GET /api/config", ["{\"features\":$features,\"code\":{\"interpreter_engine\":\"jupyter\"}}"])
+        on(ASK, ["{}"])
+        let _ = request_for(MODELS_M)?
+        assert sent(ASK, "tool_ids") == r#"["server:x"]"#
+        assert sent(ASK, "features.code_interpreter") == "true"
+        assert sent(ASK, "features.memory") == "-"
+        let _ = request_for("\"models\":[\"m\"],\"machine_id\":\"box\",")?
+        assert sent(ASK, "features.code_interpreter") == "false"
+        assert sent(ASK, "machine_id") == "\"box\""
+        assert Server.count("GET /api/v1/tools/") == 0
+        assert Server.count("GET /api/v1/skills/") == 0
+        on("GET /api/config", ["{\"features\":$features,\"code\":{\"interpreter_engine\":\"pyodide\"}}"])
+        assert member_of("features.code_interpreter")? == "false"
+    }
+}
+
+test "R-131 the system prompt is the chat's parameter or the account's, stream the model's first" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        on(SETTINGS, [r#"{"ui":{"system":"Account.","params":{"stream_response":false}}}"#])
+        on(ASK, ["{}"])
+        let _ = request_for("\"models\":[\"m\"],\"system\":\"Old.\",")?
+        assert sent(ASK, "messages") == r#"[{"role":"system","content":"Account."}]"#
+        assert sent(ASK, "stream") == "false"
+        let _ = request_for("\"models\":[\"m\"],\"params\":{\"stream_response\":true,\"system\":\"Mine\"},")?
+        assert sent(ASK, "messages") == r#"[{"role":"system","content":"Mine"}]"#
+        assert sent(ASK, "stream") == "true"
+    }
+}
+
+test "R-138 R-140 R-142 a later question of a user in another zone" {
+    provide { Server.Fake, Memory.Live("fr-FR") } {
+        plain_account()
+        Server.lives_in("Pacific/Auckland", 46800)
+        on(ASK, ["{}"])
+        let history = "$Q,\"2\":{\"id\":\"2\",\"parentId\":\"1\",\"role\":\"assistant\",\"done\":true},\"3\":{\"id\":\"3\",\"parentId\":\"2\",\"role\":\"user\",\"content\":\"And?\"}"
+        on(C, [chat_of("3", history, "[]", MODELS_M)])
+        assert ask_result(ask("c", "3")?) == "asked c w2"
+        assert sent(ASK, "background_tasks") == r#"{"follow_up_generation":true}"#
+        assert sent(ASK, "parent_id") == "\"2\""
+        assert sent(ASK, "variables") == r#"{"{{USER_NAME}}":"Ann","{{USER_EMAIL}}":"Unknown","{{USER_LOCATION}}":"Unknown","{{CURRENT_DATETIME}}":"2026-12-24 01:00:00","{{CURRENT_DATE}}":"2026-12-24","{{CURRENT_TIME}}":"01:00:00","{{CURRENT_WEEKDAY}}":"Thursday","{{CURRENT_TIMEZONE}}":"Pacific/Auckland","{{USER_LANGUAGE}}":"fr-FR"}"#
+    }
+}
+
+fn open_chat() -> str { chat_of("1", Q, "[]", MODELS_M) }
+
+fn accepted_chat() -> str {
+    chat_of("w2", "$Q,\"w2\":{\"id\":\"w2\",\"parentId\":\"1\",\"role\":\"assistant\",\"done\":false}", r#"["r1"]"#, MODELS_M)
+}
+
+test "R-110 a request that never left is sent once more" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        on(C, [open_chat()])
+        on(ASK, ["{}"])
+        Server.refuse_once(ASK)
+        assert ask_result(ask("c", "1")?) == "asked c w2"
+        assert Server.count(ASK) == 1
+        assert Server.elapsed() == 0
+        Server.plan(ASK, [.Unsent])
+        assert failure(try ask("c", "1")) == "unsent"
+        assert Server.count(ASK) == 3
+        assert Server.elapsed() == 0
+    }
+}
+
+test "R-111 a request whose reply is lost but arrived is found and not sent again" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        on(C, [open_chat(), accepted_chat()])
+        Server.plan(ASK, [.Lost])
+        assert ask_result(ask("c", "1")?) == "asked c w2"
+        assert Server.count(ASK) == 1
+        assert Server.elapsed() == 1_000
+    }
+}
+
+test "R-111 a request without reply is read back after 1, 2 and 2 seconds and never sent again" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        on(C, [open_chat(), open_chat(), open_chat(), accepted_chat()])
+        Server.plan(ASK, [.Lost])
+        assert ask_result(ask("c", "1")?) == "asked c w2"
+        assert Server.elapsed() == 5_000
+        assert Server.count(ASK) == 1
+
+        on(C, [open_chat()])
+        Server.plan(ASK, [status(504)])
+        assert failure(try ask("c", "1")) == "http 504"
+        assert Server.count(ASK) == 2
+        assert Server.elapsed() == 10_000
+
+        // The chat cannot be read at all: still the first failure.
+        Server.plan(C, [ok(open_chat()), .Lost])
+        Server.plan(ASK, [.Lost])
+        assert failure(try ask("c", "1")) == "lost"
+        assert Server.count(ASK) == 3
+
+        on(C, [open_chat()])
+        Server.plan(ASK, [status(400)])
+        assert failure(try ask("c", "1")) == "http 400"
+        assert Server.elapsed() == 15_000
+    }
+}
+
+test "R-122 a lost new chat is looked for in the recent ones" {
+    provide { Server.Fake, Memory.Live("en-US") } {
+        plain_account()
+        on(RECENT, [r#"[{"id":"old"},{"id":"c"}]"#])
+        on("GET /api/v1/chats/old", [open_chat()])
+        on(C, [chat_of("w1", r#""w1":{"id":"w1","role":"user"}"#, "[]", "")])
+        Server.plan(NEW, [.Lost])
+        assert create("x", voice(), "m")? == Added { chat_id: "c", message_id: "w1" }
+        assert Server.count(NEW) == 1
+
+        on(C, [open_chat()])
+        assert failure(try create("x", voice(), "m")) == "lost"
+        assert Server.count(NEW) == 2
+
+        on(NEW, ["{}"])
+        assert failure(try create("x", voice(), "m")) == "http 200"
+        on(NEW, [r#"{"id":"c10"}"#])
+        Server.refuse_once(NEW)
+        assert create("x", voice(), "m")?.chat_id == "c10"
+    }
+}

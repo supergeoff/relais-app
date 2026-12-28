@@ -1,0 +1,44 @@
+/// The preferences of the app, in the file of version 2.3.
+namespace droid
+
+priv const PREFS: str = "android/content/SharedPreferences"
+priv const EDITOR: str = "android/content/SharedPreferences$$Editor"
+
+pub layer Prefs.Live: core.Prefs needs { Java } {
+    // A value of another type throws `ClassCastException`: it reads as absent.
+    fn text(key: str) -> Option<str> {
+        scoped() { try { if has(key)? { text(file()?, "$PREFS.getString(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", [.Text { s: key.clone() }, .MaybeText { s: .None }])? } else { .None } } catch { Thrown {} => .None } }
+    }
+    fn int(key: str) -> Option<i32> {
+        scoped() { try { if has(key)? { .Some(int(file()?, "$PREFS.getInt(Ljava/lang/String;I)I", [.Text { s: key.clone() }, .Int { v: 0 }])?) } else { .None } } catch { Thrown {} => .None } }
+    }
+    fn long(key: str) -> Option<i64> {
+        scoped() { try { if has(key)? { .Some(long(file()?, "$PREFS.getLong(Ljava/lang/String;J)J", [.Text { s: key.clone() }, .Long { v: 0 }])?) } else { .None } } catch { Thrown {} => .None } }
+    }
+    fn flag(key: str) -> Option<bool> {
+        scoped() { try { if has(key)? { .Some(bool(file()?, "$PREFS.getBoolean(Ljava/lang/String;Z)Z", [.Text { s: key.clone() }, .Bool { v: false }])?) } else { .None } } catch { Thrown {} => .None } }
+    }
+    fn write(changes: Vec<core.Change>) {
+        scoped() { try { write_all(changes)? } catch { e => died(e) } }
+    }
+}
+
+priv fn file() -> Obj needs { Java } fails { Thrown } {
+    obj(Java.app(), "android/content/Context.getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;", [.Text { s: "relais" }, .Int { v: 0 }])?
+}
+
+priv fn has(key: str) -> bool needs { Java } fails { Thrown } { bool(file()?, "$PREFS.contains(Ljava/lang/String;)Z", [.Text { s: key.clone() }])? }
+
+priv fn write_all(changes: Vec<core.Change>) needs { Java } fails { Thrown } {
+    let edit = obj(file()?, "$PREFS.edit()L$EDITOR;", [])?
+    for change in changes {
+        let _ = match change {
+            .Text { key, value } => obj(edit, "$EDITOR.putString(Ljava/lang/String;Ljava/lang/String;)L$EDITOR;", [.Text { s: key.clone() }, .Text { s: value.clone() }])?
+            .Int { key, value } => obj(edit, "$EDITOR.putInt(Ljava/lang/String;I)L$EDITOR;", [.Text { s: key.clone() }, .Int { v: value }])?
+            .Long { key, value } => obj(edit, "$EDITOR.putLong(Ljava/lang/String;J)L$EDITOR;", [.Text { s: key.clone() }, .Long { v: value }])?
+            .Flag { key, value } => obj(edit, "$EDITOR.putBoolean(Ljava/lang/String;Z)L$EDITOR;", [.Text { s: key.clone() }, .Bool { v: value }])?
+            .Remove { key } => obj(edit, "$EDITOR.remove(Ljava/lang/String;)L$EDITOR;", [.Text { s: key.clone() }])?
+        }
+    }
+    unit(edit, "$EDITOR.apply()V", [])?
+}
