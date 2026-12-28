@@ -85,3 +85,9 @@ pub fn activity_stop(env: u64, this: u64) {
         }
     } }
 }
+
+/// The phone has started again, or the app was updated.
+@export("Java_top_supergeoff_relais_BootReceiver_onReceive")
+pub fn boot_received(env: u64, _this: u64, _context: u64, _intent: u64) {
+    provide { std.Unsafe } { app.post(droid.static_long(env, "engine"), .Booted) }
+}
