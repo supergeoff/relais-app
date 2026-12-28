@@ -145,6 +145,11 @@ fn secured(move fd: std.os.Fd, host: str, deadline: u64) -> http.Socket
         }
         .Ok(pair) => {
             let (config, seed) = move pair
+            // A read with a deadline only keeps it on a socket that never blocks.
+            if (try std.sys.Net.set_nonblocking(fd, true)) is .Err { .. } {
+                std.sys.Net.close(move fd) ?? ()
+                fail http.WsConnError.Transport(.Short)
+            }
             let hello = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
             try { http.Socket.handshake(move hello, deadline)? } catch {
                 // Whatever it is, the link reports a lost network.

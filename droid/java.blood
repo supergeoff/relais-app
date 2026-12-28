@@ -163,6 +163,7 @@ pub layer Java.Live(ctx: Context): Java needs { jni.JniCall } {
         try {
             if kind == "I" { Val.Int { v: jni.get_int_field(env, o, id)? } }
             else if kind == "J" { Val.Long { v: jni.get_long_field(env, o, id)? } }
+            else if kind == "F" { Val.Float { v: jni.get_float_field(env, o, id)? } }
             else { Val.Obj { o: Obj { raw: jni.get_object_field(env, o, id)?.raw() } } }
         } catch { e => broke(env, e) }
     }
@@ -372,10 +373,15 @@ pub fn died<T>(e: Thrown) -> T needs { Java } {
 }
 
 /// A call that JNI could not even make is a mistake of this package: it ends the process. A trap alone would
-/// only make the exported function return zero.
+/// only make the exported function return zero. What Java says of it goes to the log.
 priv fn broke<T>(env: jni.JniEnv, _e: jni.JniError) -> T needs { jni.JniCall } {
     try {
-        jni.exception_clear(env)?
+        if jni.exception_check(env)? {
+            let t = jni.exception_occurred(env)?
+            jni.exception_clear(env)?
+            let c = jni.get_object_class(env, t)?
+            jni.call_void_method_a(env, t, jni.get_method_id(env, c, "printStackTrace", "()V")?, [])?
+        }
         let system = jni.find_class(env, "java/lang/System")?
         let exit = jni.get_static_method_id(env, system, "exit", "(I)V")?
         jni.call_static_void_method_a(env, system, exit, [jni.JValue.from_i32(EXIT)])?

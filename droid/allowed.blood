@@ -44,6 +44,6 @@ pub fn permissions_for(action: Action) -> Vec<str> needs { Java, core.Prefs } {
     }
 }
 
-priv fn sdk() -> i32 needs { Java } {
+pub fn sdk() -> i32 needs { Java } {
     scoped() { try { Java.static_field("android/os/Build$$VERSION.SDK_INT:I")?.as_int() } catch { e => died(e) } }
 }

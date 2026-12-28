@@ -14,7 +14,7 @@ priv enum Mode {
     Unsent
 }
 
-priv struct Fault { key: str, mode: Mode, times: u64 }
+priv struct Fault { key: str, mode: Mode, times: u64, skip: u64 = 0 }
 
 priv struct Chat {
     id: str
@@ -45,6 +45,11 @@ priv shareable service Fake {
     fn seed(id: str, busy: bool);
     fn fail_on(key: str, mode: Mode, times: u64);
     fn heal();
+    /// Fails after `skip` requests of this key went through.
+    fn fail_after(key: str, skip: u64, mode: Mode, times: u64);
+    fn rename(chat: str, title: str);
+    fn say(id: str, text: str);
+    fn log() -> Vec<str>;
     fn set_models(models: str);
     fn break_cancel();
     fn finish(id: str, text: str);
@@ -222,6 +227,10 @@ fn serve(mut w: World, request: net.Request) -> (Option<(u64, str)>, bool) {
     let fault: Option<Mode> = .None
     for f in mut w.faults {
         if f.key == key && f.times > 0 {
+            if f.skip > 0 {
+                f.skip -= 1
+                continue
+            }
             f.times -= 1
             fault = .Some(f.mode)
             break
@@ -303,6 +312,18 @@ layer Fake.Memory: net.Http, net.Time, net.Pause, net.Ids, account.Session, call
     fn fail_on(key: str, mode: Mode, times: u64) {
         std.sync.Shared.with_mutex(world, { mut w => w.faults.push(Fault { key: key.clone(), mode, times }) })
     }
+    fn fail_after(key: str, skip: u64, mode: Mode, times: u64) {
+        std.sync.Shared.with_mutex(world, { mut w => w.faults.push(Fault { key: key.clone(), mode, times, skip }) })
+    }
+    fn rename(chat: str, title: str) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            if chat_at(w, chat) is .Some(c) { w.chats[c].title = title.clone() }
+        })
+    }
+    fn say(id: str, text: str) {
+        std.sync.Shared.with_mutex(world, { mut w => change(mut w, id, "{\"content\":${quote(text)}}") })
+    }
+    fn log() -> Vec<str> { std.sync.Shared.with_mutex(world, { mut w => w.requests.clone() }) }
     fn heal() { std.sync.Shared.with_mutex(world, { mut w => w.faults.clear() }) }
     fn set_models(models: str) { std.sync.Shared.with_mutex(world, { mut w => w.models = models.clone() }) }
     fn break_cancel() { std.sync.Shared.with_mutex(world, { mut w => w.cancel_works = false }) }
@@ -386,8 +407,11 @@ priv struct Rig {
     jobs: Vec<Waiting> = []
     held: Vec<Waiting> = []
     hold_next: bool = false
-    /// Keeps the titling of a new chat back.
-    hold_title: bool = false
+    /// Keeps back the next job of this kind, as a request that hangs.
+    hold_kind: str = ""
+    /// The chat of each opening of the call.
+    opened: Vec<Option<str>> = []
+    heard: u64 = 0
     forgotten: Vec<u64> = []
     timers: Vec<Timer> = []
     events: Vec<(u64, TurnEvent)> = []
@@ -399,6 +423,20 @@ priv struct Rig {
 }
 
 priv struct Asked { number: u64, item: str }
+
+fn kind(job: Job) -> str {
+    match job {
+        .Ask { .. } => "ask"
+        .Read { .. } => "read"
+        .Title { .. } => "title"
+        .Reply { .. } => "reply"
+        .Save { .. } => "save"
+        .Message { .. } => "message"
+        .Stop { .. } => "stop"
+        .Submit { .. } => "submit"
+        .Poll { .. } => "poll"
+    }
+}
 
 fn rig_on(chat_id: Option<str>) -> Rig needs { Env } {
     let out: Vec<Effect> = []
@@ -415,14 +453,18 @@ fn Rig.at(r: Rig) -> net.Now { net.Now { wall_ms: r.now, ticks_ms: r.now } }
 fn Rig.apply(mut r: Rig, effects: Vec<Effect>) needs { Env } {
     for effect in effects {
         match effect {
-            .Open { link, .. } => r.due.push(link)
+            .Open { link, chat_id } => {
+                r.due.push(link)
+                r.opened.push(chat_id.clone())
+            }
             .Send { command, .. } => r.sent.push(command.to_json())
             .Close { link } => r.closed_links.push(link)
             .Taken { take, .. } => r.taken.push(take.clone())
             .Job { id, job } => {
                 let waiting = Waiting { id, job: job.clone() }
-                let title = r.hold_title && waiting.job is .Title { .. }
-                if title || r.hold_next {
+                let chosen = kind(waiting.job) == r.hold_kind
+                if chosen { r.hold_kind = "" }
+                if chosen || r.hold_next {
                     r.hold_next = false
                     r.held.push(move waiting)
                 } else {
@@ -437,7 +479,7 @@ fn Rig.apply(mut r: Rig, effects: Vec<Effect>) needs { Env } {
             .After { ms, id } => r.timers.push(Timer { at: r.now + ms, id })
             .Turn { turn, event } => r.events.push((turn, event.clone()))
             .TurnOver { turn } => r.over.push(turn)
-            .Heard { .. } => {}
+            .Heard { .. } => r.heard += 1
             .Approval { chat_id } => r.approvals.push(chat_id.clone())
             .Closed => r.closed += 1
         }
@@ -770,7 +812,7 @@ test "R-249 the title does not delay the answer and its failure is ignored" {
     provide { Fake.Memory, webui.Memory.Live("en-US") } {
         // A slow title holds nothing back, but the turn is not over before it.
         let r = rig()
-        r.hold_title = true
+        r.hold_kind = "title"
         let turn = r.ask("Again?")
         r.answers(turn, "r1", "Yes.")
         r.finish_speaker()
@@ -804,6 +846,7 @@ test "R-251 R-255 R-257 R-264 a delegated request submits the take and says the 
         r.follow_up("r2", "call-1", "It is sunny.")
         assert speech(answer, "transcript") == ["Let me look.", "It is sunny."]
         assert r.closed(turn)
+        dbg(r.spoken(turn))
         assert r.spoken(turn) == [true, false, true, false]
         // The voice of a delegated turn adds no message.
         assert Fake.contents("chat1").len() == 2
@@ -922,6 +965,13 @@ test "R-265 mute stops the sound and keeps the response, which still gets writte
         assert count(Fake.contents("chat1"), "longer") == 1
         assert r.spoken(turn) == [true, false]
         assert r.closed(turn)
+        // The end of the playback was told to the call: what waited for it is sent.
+        let out: Vec<Effect> = []
+        let told: Vec<call.Effect> = []
+        r.talk.call.announce("working", r.at(), mut told)
+        r.talk.relay(move told, mut out)
+        r.apply(out)
+        assert r.sent_of("bridge.status").len() == 1
     }
 }
 
@@ -994,6 +1044,8 @@ test "R-260 a new delegation stops the old work, even during a tool" {
         assert r.answers_of(first).is_empty()
         assert r.last_is(first, .Replaced)
         assert voice_field(old, "superseded") == "true"
+        // "Superseded" is a result the voice never says.
+        for command in r.sent_of("bridge.respond") { assert !command.contains("call-1") }
     }
 }
 
@@ -1472,7 +1524,7 @@ test "R-269 a second mute keeps the first position" {
         r.speak("r1", "long", 5000)
         Fake.hear_millis(3000)
         r.mute()
-        r.pass(500)
+        r.pass(2000)
         Fake.hear_millis(1000)
         r.mute()
         r.interrupt()
@@ -1635,5 +1687,832 @@ test "R-248 R-270 a call is opened with the model of the chat, not for several m
             .Err(cause) => cause == .SeveralModels
         }
         assert several
+    }
+}
+
+test "R-273 after a change of conversation the question goes to a new chat" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let a = r.ask("one")
+        r.answers(a, "r1", "A.")
+        r.finish_speaker()
+        r.select(.None)
+        let b = r.ask("two")
+        r.answers(b, "r2", "B.")
+        assert Fake.contents("chat1") == ["one", "A."]
+        assert Fake.contents("chat2") == ["two", "B."]
+        assert r.talk.chat_id() == .Some("chat2")
+        assert r.has(b, .Current { id: "chat2", title: "Sky" })
+    }
+}
+
+test "R-247 R-273 a question being written when the conversation changes stays in its chat" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let out: Vec<Effect> = []
+        let _ = r.talk.start_take(r.at(), mut out)
+        r.apply(out)
+        r.run()
+        r.hold_next = true
+        let a = r.ask("one")
+        assert r.held.len() == 1
+        r.select(.None)
+        r.release()
+        assert Fake.contents("chat1") == ["one"]
+        assert r.talk.chat_id() is .None
+        assert r.failures(a) == [.VoiceUnavailable]
+        assert r.closed(a)
+        let b = r.ask("two")
+        assert Fake.contents("chat2") == ["two"]
+        assert !r.closed(b)
+    }
+}
+
+test "R-267 a direct reply cut by the loss is written then failed" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let a = r.ask("one")
+        r.created("r1", "input_item_id", a.item)
+        r.sound("r1", 100)
+        r.draft("r1", "Half")
+        r.lose(network_lost())
+        r.run()
+        assert Fake.contents("chat1") == ["one", "Half"]
+        assert speech(Fake.last_id("chat1"), "interrupted") == ["true"]
+        assert r.failures(a) == [.NoNetwork]
+        assert r.answers_of(a).is_empty()
+        assert r.closed(a)
+    }
+}
+
+test "R-268 a take whose voice is speaking is not replaced" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let a = r.ask("one")
+        r.created("r1", "input_item_id", a.item)
+        r.speak("r1", "Because.", 100)
+        let _ = r.ask("two")
+        assert !r.has(a, .Replaced)
+        r.done("r1", "completed")
+        r.run()
+        assert r.answers_of(a) == ["Because."]
+    }
+}
+
+test "R-260 a delegation of another conversation leaves the first work" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, wa) = r.working("one", "call-1")
+        r.select(.None)
+        let (b, wb) = r.working("two", "call-2")
+        assert Fake.cancels() == 0
+        Fake.finish(wa, "A.")
+        Fake.finish(wb, "B.")
+        r.pass(3000)
+        assert r.answers_of(a) == ["A."]
+        assert r.answers_of(b) == ["B."]
+        assert r.results() == ["call-2 completed"]
+    }
+}
+
+test "R-266 an approval of a cut voice is told but not said" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, w) = r.working("one", "call-1")
+        r.interrupt()
+        Fake.tool(w, "pending")
+        r.pass(3000)
+        assert r.has(a, .Approval)
+        assert r.approvals == ["chat1"]
+        assert r.sent_of("bridge.status").is_empty()
+    }
+}
+
+test "R-262 after an unconfirmed stop the old work is again the one the next delegation stops" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, _) = r.working("one", "call-1")
+        Fake.fail_on("POST /api/v1/chats/chat1/runs/cancel", .Refuse, 1)
+        r.interrupt()
+        let _ = r.working("two", "call-2")
+        r.interrupt()
+        let (c, w) = r.working("three", "call-3")
+        assert Fake.cancels() == 1
+        assert r.last_is(a, .Replaced)
+        assert Fake.asked() == ["one", "three"]
+        Fake.finish(w, "C.")
+        r.pass(3000)
+        assert r.answers_of(c) == ["C."]
+    }
+}
+
+test "R-252 the reply of a failed response is written and failed" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let a = r.ask("one")
+        r.created("r1", "input_item_id", a.item)
+        r.speak("r1", "Part", 100)
+        r.done("r1", "failed")
+        r.run()
+        assert Fake.contents("chat1") == ["one", "Part"]
+        assert r.failures(a) == [.VoiceUnavailable]
+    }
+}
+
+test "R-246 of two takes before the chat exists only the newer one is answered" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let out: Vec<Effect> = []
+        let _ = r.talk.start_take(r.at(), mut out)
+        r.apply(out)
+        r.run()
+        r.hold_next = true
+        let a = r.ask("one")
+        let b = r.ask("two")
+        assert r.held.len() == 1
+        r.release()
+        assert Fake.chat_count() == 1
+        assert Fake.contents("chat1") == ["one", "two"]
+        assert r.last_is(a, .Replaced) || r.has(a, .Replaced)
+        assert r.sent_of("bridge.respond").len() == 1
+        assert r.sent_of("bridge.respond")[0].contains(b.item)
+        r.answers(b, "r1", "Both.")
+        assert r.answers_of(b) == ["Both."]
+        assert r.closed(a)
+    }
+}
+
+test "R-265 the work of an ended call is said by no later call" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, w) = r.working("one", "call-1")
+        r.lose(network_lost())
+        r.run()
+        let b = r.ask("two")
+        r.answers(b, "r2", "Two.")
+        r.finish_speaker()
+        Fake.finish(w, "Late.")
+        r.pass(3000)
+        assert r.answers_of(a) == ["Late."]
+        assert r.closed(a)
+        assert r.results().is_empty()
+    }
+}
+
+test "R-272 close during a stop ends every turn" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, _) = r.working("one", "call-1")
+        r.interrupt()
+        let b = r.ask("two")
+        r.created("r2", "input_item_id", b.item)
+        r.hold_next = true
+        r.delegate("r2", "call-2")
+        assert r.held.len() == 1
+        r.close()
+        r.pass(6000)
+        assert r.closed == 1
+        assert r.held.is_empty()
+        assert r.last_is(a, .Replaced)
+        assert r.last_is(b, .Replaced)
+        assert r.closed(a)
+        assert r.closed(b)
+        assert Fake.asked() == ["one"]
+    }
+}
+
+test "R-272 R-273 closing or leaving cancels the voice under way" {
+    for leave in [true, false] {
+        provide { Fake.Memory, webui.Memory.Live("en-US") } {
+            let r = rig()
+            let a = r.ask("one")
+            r.created("r1", "input_item_id", a.item)
+            r.speak("r1", "Long", 500)
+            if leave { r.select(.None) } else { r.close() }
+            assert r.sent_of("response.cancel").len() == 1
+            assert Fake.stops() == 1
+            assert r.spoken(a) == [true, false]
+        }
+    }
+}
+
+test "R-261 a work finished before the stop is completed once" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, w) = r.working("one", "call-1")
+        let b = r.ask("two")
+        Fake.finish(w, "Full.")
+        r.delegates(b, "r2", "call-2", "")
+        assert r.answers_of(a) == ["Full."]
+        assert r.results()[0] == "call-1 completed"
+        r.pass(3000)
+        assert r.answers_of(a).len() == 1
+    }
+}
+
+test "R-265 a result asked to the voice then a lost or cut voice still ends the turn" {
+    for lost in [true, false] {
+        provide { Fake.Memory, webui.Memory.Live("en-US") } {
+            let r = rig()
+            let (a, w) = r.working("one", "call-1")
+            Fake.finish(w, "Sunny.")
+            r.pass(1000)
+            assert !r.closed(a)
+            if lost { r.lose(network_lost()) } else { r.interrupt() }
+            r.run()
+            assert r.closed(a)
+            assert r.answers_of(a) == ["Sunny."]
+        }
+    }
+}
+
+test "R-266 the announcement belongs to the work under way" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, w) = r.working("one", "call-1")
+        Fake.tool(w, "pending")
+        r.pass(3000)
+        r.created("s1", "status", "approval")
+        r.speak("s1", "Approve it.", 100)
+        r.done("s1", "completed")
+        r.run()
+        r.finish_speaker()
+        assert r.spoken(a) == [true, false]
+        assert speech(w, "transcript") == ["Approve it."]
+        assert Fake.contents("chat1").len() == 2
+        // Nobody asked for this one: it is about no take.
+        r.created("s2", "x", "y")
+        r.speak("s2", "Hm.", 100)
+        r.done("s2", "completed")
+        r.run()
+        r.finish_speaker()
+        assert r.spoken(a) == [true, false]
+        assert speech(w, "transcript") == ["Approve it."]
+    }
+}
+
+test "R-263 a work whose server is gone fails for want of network" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, _) = r.working("one", "call-1")
+        Fake.fail_on("GET /api/v1/chats/chat1", .LostBefore, 9999)
+        r.pass(40000)
+        assert r.failures(a) == [.NoNetwork]
+        assert r.results() == ["call-1 failed"]
+    }
+}
+
+test "R-263 a work that the model stopped is cancelled" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, w) = r.working("one", "call-1")
+        Fake.break_cancel()
+        r.interrupt()
+        let _ = r.working("two", "call-2")
+        Fake.finish(w, "Late.")
+        r.pass(3000)
+        assert r.failures(a) == [.ModelFailed]
+        assert r.answers_of(a).is_empty()
+        assert r.results() == ["call-2 failed", "call-1 cancelled"]
+    }
+}
+
+test "R-260 a reading under way when the work is stopped is given up" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (a, _) = r.working("one", "call-1")
+        r.interrupt()
+        let b = r.ask("two")
+        r.hold_next = true
+        r.pass(3000)
+        assert r.held.len() == 1
+        r.delegates(b, "r2", "call-2", "")
+        assert r.held.is_empty()
+        assert r.last_is(a, .Replaced)
+        assert r.failures(b).is_empty()
+    }
+}
+
+test "R-262 a stop whose request hangs is given up at 15 s and its late result is ignored" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, old) = r.working("one", "call-1")
+        r.interrupt()
+        let second = r.ask("two")
+        r.hold_kind = "stop"
+        r.delegates(second, "r2", "call-2", "")
+        assert r.held.len() == 1
+        let read = Fake.requests("GET /api/v1/chats/chat1")
+        r.pass(14999)
+        assert Fake.requests("GET /api/v1/chats/chat1") == read
+        assert r.failures(second).is_empty()
+        r.pass(1)
+        assert r.failures(second) == [.ModelFailed]
+        assert r.results() == ["call-2 failed"]
+        // The request stays under way: it is only ignored.
+        assert r.forgotten.is_empty()
+        Fake.finish(old, "Late.")
+        r.pass(3000)
+        assert r.answers_of(first) == ["Late."]
+        let events = r.events.len()
+        r.release()
+        assert r.events.len() == events
+        assert r.results() == ["call-2 failed", "call-1 completed"]
+    }
+}
+
+test "R-249 a title read again goes to the take that made the chat" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        r.hold_kind = "title"
+        let first = r.ask("one")
+        r.answers(first, "r1", "A.")
+        let second = r.ask("two")
+        r.release()
+        assert r.has(first, .Current { id: "chat1", title: "Sky" })
+        assert !r.has(second, .Current { id: "chat1", title: "Sky" })
+    }
+}
+
+test "R-249 R-273 a title that changes is told to the last take of its conversation, once known" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, work) = r.working("one", "call-1")
+        r.select(.None)
+        let second = r.ask("two")
+        Fake.rename("chat1", "Renamed")
+        Fake.finish(work, "Done.")
+        r.pass(3000)
+        assert r.has(first, .Current { id: "chat1", title: "Renamed" })
+        assert !r.has(second, .Current { id: "chat1", title: "Renamed" })
+    }
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        // A first reading of the title tells nothing.
+        Fake.seed("chat1", false)
+        Fake.fail_on("GET /api/v1/chats/chat1", .LostBefore, 2)
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        assert !r.has(turn, .Current { id: "chat1", title: "Seeded" })
+    }
+}
+
+test "R-267 a reply cut by the loss that cannot be written fails as the writing does" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.draft("r1", "Half")
+        Fake.fail_on("GET /api/v1/chats/chat1", .Refuse, 9)
+        r.lose(.Bridge { code: .None, refusal: .Some(.ProviderLost), loss: .Refused })
+        r.run()
+        assert r.failures(turn) == [.ModelFailed]
+    }
+}
+
+test "R-252 a reply cut by a mute is answered though its response was cancelled" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Part", 100)
+        r.mute()
+        r.done("r1", "cancelled")
+        r.run()
+        assert r.answers_of(turn) == ["Part"]
+    }
+}
+
+test "R-269 a reply written as interrupted is not written again" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.draft("r1", "Half")
+        r.lose(network_lost())
+        r.run()
+        let reply = Fake.last_id("chat1")
+        assert Fake.requests("POST /api/v1/chats/chat1/messages/$reply") == 0
+    }
+}
+
+test "R-268 a take whose question is still being written is not yet replaced" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        r.hold_kind = "ask"
+        let first = r.ask("one")
+        let _ = r.ask("two")
+        assert !r.has(first, .Replaced)
+        r.release()
+        assert r.has(first, .Replaced)
+    }
+}
+
+test "R-269 a new take forgets the voice that was muted" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("one")
+        r.created("r1", "input_item_id", first.item)
+        r.speak("r1", "Because.", 500)
+        r.done("r1", "completed")
+        r.run()
+        r.mute()
+        let reply = Fake.last_id("chat1")
+        let _ = r.ask("two")
+        r.interrupt()
+        assert speech(reply, "interrupted") == ["false"]
+    }
+}
+
+test "R-269 a second mute still aims at the voice the first one cut" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "long", 5000)
+        r.done("r1", "completed")
+        r.run()
+        Fake.hear_millis(3000)
+        r.mute()
+        r.mute()
+        r.interrupt()
+        assert member(parse(r.sent_of("conversation.item.truncate")[0]), "audio_end_ms").encode() == "3000"
+    }
+}
+
+test "R-265 R-269 a mute before the first sound aims at the response under way, which stays silent" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.mute()
+        r.sound("r1", 100)
+        assert Fake.queued() == 0
+        r.interrupt()
+        assert member(parse(r.sent_of("conversation.item.truncate")[0]), "audio_end_ms").encode() == "0"
+    }
+}
+
+test "R-265 a take muted before its response began is not heard, nor is a muted announcement" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.mute()
+        r.created("r1", "input_item_id", turn.item)
+        r.sound("r1", 100)
+        assert Fake.queued() == 0
+        r.done("r1", "completed")
+        r.created("s1", "x", "y")
+        r.mute()
+        r.sound("s1", 100)
+        assert Fake.queued() == 0
+    }
+}
+
+test "R-272 close also writes what its own last writing asked for" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 500)
+        r.hold_kind = "reply"
+        r.done("r1", "completed")
+        r.run()
+        r.close()
+        r.release()
+        assert speech(Fake.last_id("chat1"), "interrupted") == ["true"]
+        assert r.closed == 1
+    }
+}
+
+test "R-272 close gives up the title under way, and nothing leaves the conversation closing" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        r.hold_kind = "title"
+        let turn = r.ask("one")
+        r.hold_kind = "reply"
+        r.answers(turn, "r1", "A.")
+        r.close()
+        r.select(.None)
+        assert r.talk.chat_id() == .Some("chat1")
+        r.pass(5000)
+        assert r.closed == 1
+        assert r.forgotten.len() == 2
+        assert r.held.is_empty()
+    }
+}
+
+test "R-273 what the lost call left is written before the next conversation is read" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", false)
+        Fake.seed("chat2", false)
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.draft("r1", "Half")
+        r.select(.Some("chat2"))
+        assert r.talk.call.context.len() == 1
+        assert r.talk.call.context[0].content == "Earlier"
+        let log = Fake.log()
+        let written: u64 = 0
+        let read: u64 = 0
+        for i in 0..log.len() {
+            if log[i] == "POST /api/v1/chats/chat1" { written = i }
+            if log[i] == "GET /api/v1/chats/chat2" { read = i }
+        }
+        assert written > 0 && written < read
+    }
+}
+
+test "R-265 a work delegated on a later call is said" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let _ = r.ask("one")
+        r.lose(network_lost())
+        r.run()
+        let (second, work) = r.working("two", "call-2")
+        Fake.finish(work, "Said.")
+        r.pass(1000)
+        let respond = r.sent_of("bridge.respond")
+        assert respond[respond.len() - 1].contains("call-2")
+    }
+}
+
+test "R-266 a finished work no longer receives the announcements" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (turn, work) = r.working("one", "call-1")
+        Fake.finish(work, "Done.")
+        r.pass(1000)
+        r.follow_up("r2", "call-1", "Done.")
+        let out: Vec<Effect> = []
+        let told: Vec<call.Effect> = []
+        r.talk.call.announce("working", r.at(), mut told)
+        r.talk.relay(move told, mut out)
+        r.apply(out)
+        r.created("s1", "status", "working")
+        r.speak("s1", "Still working.", 100)
+        r.done("s1", "completed")
+        r.run()
+        assert speech(work, "transcript") == ["Done."]
+    }
+}
+
+test "R-257 a delegation whose question was never written holds no other back" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        Fake.fail_on("POST /api/v1/chats/new", .Refuse, 1)
+        let first = r.ask("one")
+        r.created("r1", "input_item_id", first.item)
+        r.delegate("r1", "call-1")
+        r.done("r1", "completed")
+        r.run()
+        let second = r.ask("two")
+        r.delegates(second, "r2", "call-2", "")
+        assert Fake.asked() == ["two"]
+    }
+}
+
+test "R-261 R-264 a work finished before the stop is answered once the chat was read again" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, work) = r.working("one", "call-1")
+        let second = r.ask("two")
+        Fake.finish(work, "Full.")
+        r.created("r2", "input_item_id", second.item)
+        r.hold_kind = "read"
+        r.delegate("r2", "call-2")
+        r.run()
+        assert r.held.len() == 1
+        assert r.answers_of(first).is_empty()
+        r.release()
+        assert r.answers_of(first) == ["Full."]
+    }
+}
+
+test "R-262 a stop refused for want of a session fails the new request as such" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let _ = r.working("one", "call-1")
+        let second = r.ask("two")
+        r.hold_kind = "stop"
+        r.delegates(second, "r2", "call-2", "")
+        r.event(.Job { id: r.held[0].id, done: .Stopped { result: .Err(.SessionExpired) } })
+        assert r.failures(second) == [.SessionExpired]
+    }
+}
+
+test "R-260 a stop the server does not confirm is asked again every half second for 15 s" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let _ = r.working("one", "call-1")
+        let second = r.ask("two")
+        Fake.break_cancel()
+        let before = Fake.requests("GET /api/v1/chats/chat1")
+        let started = Fake.time()
+        r.delegates(second, "r2", "call-2", "")
+        assert Fake.time() - started == 15000
+        assert Fake.requests("GET /api/v1/chats/chat1") - before >= 30
+        assert r.results() == ["call-2 failed"]
+    }
+}
+
+test "R-251 a delegation without words saves no voice, and words cut after their saving are marked" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (_, work) = r.working("one", "call-1")
+        assert Fake.requests("POST /api/v1/chats/chat1/messages/$work") == 0
+        r.interrupt()
+        let second = r.ask("two")
+        r.created("r2", "input_item_id", second.item)
+        r.speak("r2", "Let me look.", 500)
+        r.delegate("r2", "call-2")
+        r.done("r2", "completed")
+        r.run()
+        let next = Fake.last_id("chat1")
+        assert speech(next, "interrupted") == ["false"]
+        r.interrupt()
+        assert speech(next, "interrupted") == ["true"]
+    }
+}
+
+test "R-262 an old reading that comes back does not end the new follow-up" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, work) = r.working("one", "call-1")
+        Fake.fail_on("POST /api/v1/chats/chat1/runs/cancel", .Refuse, 9)
+        let second = r.ask("two")
+        r.created("r2", "input_item_id", second.item)
+        Fake.stall(work)
+        r.hold_kind = "read"
+        r.pass(3000)
+        assert r.held.len() == 1
+        r.delegate("r2", "call-2")
+        r.run()
+        r.release()
+        Fake.finish(work, "Late.")
+        r.pass(3000)
+        assert r.answers_of(first) == ["Late."]
+    }
+}
+
+test "R-266 an approval is reported once even as its text changes" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (_, work) = r.working("one", "call-1")
+        Fake.tool(work, "pending")
+        r.pass(3000)
+        Fake.say(work, "Waiting for you.")
+        r.pass(3000)
+        assert r.approvals == ["chat1"]
+    }
+}
+
+test "R-270 a call lost before the question is written fails once the voice is asked" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        r.hold_kind = "ask"
+        let turn = r.ask("one")
+        r.lose(network_lost())
+        r.run()
+        assert r.failures(turn).is_empty()
+        r.release()
+        assert r.failures(turn) == [.VoiceUnavailable]
+    }
+}
+
+test "R-252 a voice that starts takes the speaker from the one before" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("one")
+        r.created("r1", "input_item_id", first.item)
+        r.sound("r1", 500)
+        r.created("s1", "x", "y")
+        r.sound("s1", 100)
+        assert r.spoken(first) == [true, false]
+    }
+}
+
+test "R-252 a voice is over once it is done and heard, not at a pause of its sound" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.sound("r1", 100)
+        // A pause in the stream is no end.
+        r.finish_speaker()
+        assert r.spoken(turn) == [true]
+        Fake.hear_all()
+        r.done("r1", "completed")
+        r.run()
+        assert r.spoken(turn) == [true, false]
+    }
+}
+
+test "R-252 R-265 the sound of the conversation learns the call, and ends what discreet mode counts as heard" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.talk.sound.expect(turn.item)
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 500)
+        r.done("r1", "completed")
+        r.run()
+        assert r.talk.sound.remembers()
+        assert r.heard > 0
+        let _ = r.talk.sound.set_discreet(true)
+        let out: Vec<Effect> = []
+        r.talk.audio(Vec.filled(2, 0u8).view_of(), r.at(), mut out)
+        r.apply(out)
+        assert r.spoken(turn) == [true, false]
+    }
+}
+
+test "R-264 the voice reads the chat again when the call opens and after each response" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", false)
+        let r = rig_on(.Some("chat1"))
+        Fake.say("old", "Changed")
+        let out: Vec<Effect> = []
+        let _ = r.talk.start_take(r.at(), mut out)
+        r.apply(out)
+        r.run()
+        assert r.opened == [Option.Some("chat1")]
+        assert r.talk.call.context[0].content == "Changed"
+        Fake.say("old", "Again")
+        r.created("s1", "x", "y")
+        r.done("s1", "completed")
+        r.run()
+        assert r.talk.call.context[0].content == "Again"
+    }
+}
+
+test "R-271 exactly 20 turns are kept, whose responses may still come" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let items: Vec<str> = []
+        for i in 0..21 {
+            let turn = r.ask("q$i")
+            r.answers(turn, "a$i", "yes")
+            r.finish_speaker()
+            items.push(turn.item.clone())
+        }
+        // Sound of a response whose turn is forgotten is still handled.
+        r.sound("a0", 100)
+        r.done("a0", "completed")
+        r.created("x", "input_item_id", items[0])
+        r.delegate("x", "call-x")
+        r.done("x", "completed")
+        r.run()
+        assert r.results() == ["call-x failed"]
+        r.created("y", "input_item_id", items[1])
+        r.delegate("y", "call-y")
+        r.run()
+        assert Fake.asked() == ["q1"]
+    }
+}
+
+test "R-267 the reply of a lost call is written though a new take came meanwhile" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 100)
+        r.hold_kind = "reply"
+        r.done("r1", "completed")
+        r.run()
+        r.lose(network_lost())
+        let _ = r.ask("two")
+        r.release()
+        assert r.answers_of(turn) == ["Because."]
+    }
+}
+
+test "R-258 a turn stays open while the explanation of its refusal is written" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", true)
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        r.delegates(turn, "r1", "call-1", "")
+        r.hold_kind = "reply"
+        r.follow_up("r2", "call-1", "Another answer is running.")
+        assert !r.closed(turn)
+        r.release()
+        assert r.closed(turn)
+    }
+}
+
+test "R-268 a response announced twice is one response" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("wave")
+        r.created("r1", "input_item_id", first.item)
+        r.created("r1", "input_item_id", first.item)
+        r.function("r1", "g", "play_animation")
+        r.done("r1", "completed")
+        r.run()
+        r.interrupt()
+        let _ = r.ask("two")
+        assert r.last_is(first, .Replaced)
+        assert r.closed(first)
     }
 }

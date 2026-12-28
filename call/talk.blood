@@ -104,6 +104,8 @@ pub enum Effect {
 priv const KEPT_TURNS: u64 = 20
 /// How long [Talk.close] waits for what is being written.
 priv const CLOSING_MS: i64 = 5000
+/// How long a stop may take, its requests included.
+priv const STOP_MS: i64 = 15000
 /// The timers of the conversation are numbered above those of the call.
 priv const OWN: u64 = 1u64 << 62
 
@@ -221,6 +223,8 @@ struct Delegation {
     previous: Option<u64>
     stage: Stage = .Waiting
     job: u64 = 0
+    /// The end of the time given to a stop.
+    timer: u64 = 0
     /// The answer of a previous work that was already complete.
     text: str = ""
 }
@@ -837,6 +841,11 @@ fn Talk.on_timer(mut t: Talk, id: u64, now: net.Now, mut out: Vec<Effect>) {
         t.shut(mut out)
         return
     }
+    // A stop that hangs counts as not confirmed; its late result is ignored.
+    if !t.delegations.is_empty() && t.delegations[0].stage == .Stopping && t.delegations[0].timer == id {
+        t.delegation_job(.Stopped { result: .Ok(false) }, now, mut out)
+        return
+    }
     for i in 0..t.turns.len() {
         if t.turns[i].follower is .Some(follower) && follower.timer == id {
             let n = t.turns[i].n
@@ -949,7 +958,7 @@ fn Talk.question_written(mut t: Talk, turn: u64, move result: Result<Question, n
     let thread = t.turns[i].thread
     t.turns[i].written = .Some(.Some(move added))
     // The reading goes before what is queued.
-                    t.writes.push_front(.Read { thread, tell: .None, next: .Asked { turn } })
+    t.writes.push_front(.Read { thread, tell: .None, next: .Asked { turn } })
 }
 
 /// The question is in the chat: the voice is asked, unless a newer take asks instead, as it hears this one too.
@@ -1414,6 +1423,8 @@ fn Talk.delegation_job(mut t: Talk, move done: Done, now: net.Now, mut out: Vec<
                 let .Some(added) = t.question_of() else { return }
                 t.delegations[0].stage = .Stopping
                 t.delegations[0].job = t.launch(.Stop { chat_id: added.chat_id.clone() }, mut out)
+                t.delegations[0].timer = OWN + t.number()
+                out.push(.After { ms: STOP_MS, id: t.delegations[0].timer })
             }
         }
         .Stopped { result } => {

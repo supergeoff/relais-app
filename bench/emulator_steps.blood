@@ -1,0 +1,215 @@
+/// The three steps of the emulator bench. Each gives the lines it saw.
+namespace bench
+
+/// What a step needs: the running site, where to put files, and the report being written.
+pub struct Run {
+    pub dir: str
+    pub port: u16
+    pub lines: Vec<str> = []
+}
+
+priv fn server_address(run: Run) -> str { "https://10.0.2.2:${run.port}" }
+
+priv fn record_screen(mut run: Run, name: str, screen: Vec<Element>) {
+    run.lines.push("== $name ==")
+    for line in lines_of(screen) { run.lines.push(line.clone()) }
+}
+
+priv fn capture(mut run: Run, name: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    record_screen(mut run, name, settled()?)
+}
+
+/// A page reached from the home page.
+priv fn visit(mut run: Run, row: str, name: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    open_page("HOME")?
+    tap(row)?
+    capture(mut run, name)?
+}
+
+priv fn badge() -> Vec<Pref> {
+    [Pref { kind: "string", name: "badge", value: "AA:BB:CC:DD:EE:FF" }, Pref { kind: "boolean", name: "linkOn", value: "true" }]
+}
+
+/// The browser of the emulator is not driven: the approval is read at the site, and its callback played here.
+priv fn approve(site: std.sync.Mutex<Site>) needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { Broken } {
+    let end = after_ms(60000)
+    let redirect = ""
+    let path = ""
+    while redirect.is_empty() {
+        if std.sys.Clock.now() >= end { fail Broken { what: "l'application n'a demandé aucune autorisation au site" } }
+        pause(500)
+        site.with { mut s =>
+            if s.asked is .Some(asked) {
+                redirect = asked.redirect.clone()
+                path = asked.callback()
+            }
+        }
+    }
+    let port = redirect.replace("http://127.0.0.1:", "").split("/")[0].clone()
+    let local: Option<u64> = try std.num.parse_u64(adb(["forward", "tcp:0", "tcp:$port"])?.trim())
+    let .Some(local) = local else { fail Broken { what: "adb forward n'a pas donné de port" } }
+    pause(1000)
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(local.to_u16()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of())?
+        let reply = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut reply)? > 0 {}
+        if !std.text.from_utf8_lossy(reply.view_of()).starts_with("HTTP/1.1 200") {
+            fail Broken { what: "l'application a refusé le retour du navigateur" }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Broken { what: "retour du navigateur : $kind" }
+        _ => ?
+    }
+    let _ = adb(["forward", "--remove", "tcp:$local"])?
+}
+
+priv fn sign_in(run: Run, site: std.sync.Mutex<Site>)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { Broken } {
+    open_page("ACCOUNT")?
+    let _ = wait_for("Se connecter")?
+    fill_field(server_address(run))?
+    tap("Se connecter")?
+    approve(site)?
+    // The browser may still be in front.
+    open_page("ACCOUNT")?
+    let _ = wait_for("Se déconnecter")?
+}
+
+/// Choices of the conversation page, then the sheets that open from it.
+priv fn settings(mut run: Run) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    open_page("HOME")?
+    tap("Conversation")?
+    tap("Modèle")?
+    capture(mut run, "feuille du modèle")?
+    tap(SITE_MODEL)?
+    capture(mut run, "conversation, modèle choisi")?
+    tap("Réponse, Téléphone")?
+    tap("Appareil")?
+    capture(mut run, "feuille de l'appareil")?
+    tap("Haut-parleur intégré")?
+    for choice in ["Réponse, Silence", "Réponse, Badge", "Bip, Aucun", "Bip, Badge", "Bip, Téléphone", "Réponse, Téléphone", "Fermer l'appel après, 10 s", "Fermer l'appel après, 20 s", "Fermer l'appel après, 60 s", "Fermer l'appel après, 40 s"] {
+        tap(choice)?
+        capture(mut run, "conversation, $choice")?
+    }
+}
+
+/// The six pages without an account and with one, the sheets and each setting, then the preferences.
+pub fn screens_step(mut run: Run, apk: str, site: std.sync.Mutex<Site>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Broken } {
+    install_fresh(apk)?
+    open_page("HOME")?
+    capture(mut run, "accueil sans compte ni badge")?
+    open_page("ACCOUNT")?
+    capture(mut run, "compte sans compte")?
+    write_prefs(run.dir, badge())?
+    open_page("HOME")?
+    capture(mut run, "accueil sans compte, badge")?
+    visit(mut run, "Badge", "badge sans compte")?
+    visit(mut run, "Aide", "aide sans compte")?
+
+    install_fresh(apk)?
+    sign_in(run, site)?
+    open_page("HOME")?
+    capture(mut run, "accueil avec compte, sans badge")?
+    visit(mut run, "Conversation", "conversation")?
+    settings(mut run)?
+    visit(mut run, "Diagnostic", "diagnostic sans badge")?
+    visit(mut run, "Aide", "aide avec compte, sans badge")?
+
+    write_prefs(run.dir, badge())?
+    open_page("HOME")?
+    capture(mut run, "accueil prêt")?
+    open_page("ACCOUNT")?
+    capture(mut run, "compte")?
+    visit(mut run, "Conversation", "conversation réglée")?
+    visit(mut run, "Diagnostic", "diagnostic")?
+    visit(mut run, "Aide", "aide")?
+    visit(mut run, "Badge", "badge")?
+    tap("Garder la liaison")?
+    capture(mut run, "badge, liaison coupée")?
+    run.lines.push("== préférences ==")
+    for line in pref_lines(read_prefs()?) { run.lines.push(line.clone()) }
+}
+
+/// The alerts, once `wanted` is in one of them.
+priv fn alerts(wanted: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let end = after_ms(60000)
+    loop {
+        let found = alerts_of(shell("dumpsys notification --noredact")?, APP)
+        for line in found {
+            if line.contains(wanted) { return move found }
+        }
+        if std.sys.Clock.now() >= end {
+            fail Broken { what: "aucune notification « $wanted » : ${std.text.join(found, "\n")}" }
+        }
+        pause(1000)
+    }
+}
+
+/// Signing in, a voice trial with its answer shown, the two alerts, signing out.
+pub fn journey_step(mut run: Run, apk: str, site: std.sync.Mutex<Site>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Broken } {
+    install_fresh(apk)?
+    // The app follows the live signals only with a badge.
+    open_page("HOME")?
+    write_prefs(run.dir, badge())?
+    sign_in(run, site)?
+    open_page("HOME")?
+    capture(mut run, "accueil après connexion")?
+    tap("Diagnostic")?
+    tap("Essayer")?
+    let _ = wait_for("Envoyer")?
+    pause(2000)
+    tap("Envoyer")?
+    site.with { mut s => s.utterance = .Some(HEARD) }
+    let _ = wait_for("Réussi")?
+    capture(mut run, "essai d'appel réussi")?
+    let _ = shell("input keyevent KEYCODE_HOME")?
+    site.with { mut s => s.ask_permission("chat-1", "Courses", now_s()) }
+    let _ = alerts("Courses")?
+    site.with { mut s => s.finish_answer("chat-2", "Sauvegarde", "La sauvegarde est faite.", now_s()) }
+    run.lines.push("== notifications ==")
+    for line in alerts("Sauvegarde")? { run.lines.push(line.clone()) }
+    open_page("ACCOUNT")?
+    tap("Se déconnecter")?
+    capture(mut run, "déconnexion demandée")?
+    let end = after_ms(30000)
+    while !site.with({ mut s => s.revoked }) {
+        if std.sys.Clock.now() >= end { fail Broken { what: "la session n'a pas été fermée sur le serveur" } }
+        pause(500)
+    }
+    open_page("ACCOUNT")?
+    capture(mut run, "compte après déconnexion")?
+}
+
+/// The new APK over the old one: the session, the settings and the badge stay.
+pub fn update_step(mut run: Run, old_apk: str, apk: str, site: std.sync.Mutex<Site>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Broken } {
+    install_fresh(old_apk)?
+    sign_in(run, site)?
+    open_page("HOME")?
+    tap("Conversation")?
+    tap("Modèle")?
+    tap(SITE_MODEL)?
+    tap("Réponse, Téléphone")?
+    tap("Fermer l'appel après, 40 s")?
+    write_prefs(run.dir, badge())?
+    let before = pref_lines(read_prefs()?)
+    let _ = adb(["install", "-r", apk.clone()])?
+    open_page("HOME")?
+    capture(mut run, "accueil après la mise à jour")?
+    open_page("ACCOUNT")?
+    let _ = wait_for(SITE_ACCOUNT)?
+    capture(mut run, "compte après la mise à jour")?
+    visit(mut run, "Conversation", "conversation après la mise à jour")?
+    visit(mut run, "Badge", "badge après la mise à jour")?
+    let after = pref_lines(read_prefs()?)
+    for line in before {
+        if !after.contains(line.clone()) { fail Broken { what: "préférence perdue par la mise à jour : $line" } }
+    }
+    if site.with({ mut s => s.revoked }) { fail Broken { what: "la session a été fermée par la mise à jour" } }
+    run.lines.push("== préférences ==")
+    for line in after { run.lines.push(line.clone()) }
+}

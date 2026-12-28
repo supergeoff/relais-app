@@ -1,0 +1,49 @@
+/// What the tasks of the engine run. Each one ends by itself, by its order or with the engine.
+namespace app
+
+/// The relay speaks to the engine through the same channel as Android.
+fn forward(handle: u64, told: std.sync.Channel<RelayEvent>) {
+    loop {
+        let event = try { told.recv()? } catch { std.sync.ChannelClosed {} => return }
+        post(handle, .Relay { event })
+    }
+}
+
+/// Runs one order: any task may take any of them.
+fn obey(handle: u64, orders: std.sync.Channel<TaskOrder>, guard: std.sync.Shared<std.sync.Mutex<Guard>>, tell: std.sync.Sink<RelayEvent>,
+    turn: std.sync.Shared<std.sync.Mutex<bool>>, language: str) needs { Machine } {
+    let order = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+    match move order {
+        .Worker { generation, jobs } =>
+            run_worker(generation, move jobs, Wiring { guard: guard.share(), tell: tell.share(), turn: turn.share(), language: language.clone() })
+        .SignIn { attempt, address } => run_sign_in(attempt, address, guard, tell)
+        .Revoke { session } => run_revoke(move session)
+        .Listen { run, stop } => {
+            listen(handle, run, stop)
+            stop.release()
+        }
+    }
+}
+
+fn drop_waiting(move order: TaskOrder) {
+    match move order {
+        .Worker { jobs, .. } => jobs.release()
+        .Listen { stop, .. } => stop.release()
+        .SignIn { .. } | .Revoke { .. } => ()
+    }
+}
+
+/// Opens, reads and closes the microphone of a trial.
+fn listen(handle: u64, run: u64, stop: std.sync.Channel<()>) needs { droid.Audio } {
+    match move try droid.mic_open() {
+        .Err(why) => post(handle, .Trial { event: .MicFailed { run, denied: why == .Denied } })
+        .Ok(mic) => {
+            while !stop.is_closed() {
+                let pcm = try { mic.read()? } catch { droid.MicStopped {} => break }
+                if !pcm.is_empty() { post(handle, .Trial { event: .Sound { run, pcm } }) }
+            }
+            mic.close()
+            post(handle, .Trial { event: .MicClosed { run } })
+        }
+    }
+}

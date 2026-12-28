@@ -1,15 +1,19 @@
-/// The engine: one thread that owns the state of the application and handles the events in their order.
+/// The engine: one thread that owns the state of the application and handles the events in their order. It does
+/// the effects of the machines, and gives what waits or blocks to tasks that answer with events.
 namespace app
 
 pub enum Event {
-    /// An activity was made.
-    Opened
-    Resumed
-    Paused
-    Booted
+    /// An activity was made: `me` is a reference that the engine releases.
+    Here { activity: u64, me: droid.Obj, font_scale: f32 }
+    Page { event: PagesEvent }
+    /// From the view of the activity in front.
+    Act { action: core.Action }
+    Service { event: ServiceEvent }
+    Relay { event: RelayEvent }
+    Trial { event: core.TrialEvent }
     /// The alarm of the live link rang.
     Alarm
-    /// The phone has a network again.
+    /// The phone has a network.
     Online
     ScreenOn
     DevicesAdded
@@ -17,15 +21,75 @@ pub enum Event {
     /// Earphones were pulled out.
     Noisy
     Ble { event: droid.ble.Event }
-    Act { action: core.Action }
 }
 
-pub struct Engine {
+/// What the engine does with Android and the network.
+pub bundle Machine = {
+    droid.Java, droid.Audio, droid.ble.Radio, core.Prefs, core.Zone, net.Http, net.Time, net.Ids, account.Store,
+    account.Secrets, phone.alerts.Audible, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns
+}
+
+/// What waits for its time, on a clock that stops while the phone sleeps, as the timers of the original.
+@derive(Copy)
+enum Awaited { Relay { generation: u64, id: u64 }, Trial { id: u64 }, Ble { instance: u64, id: u64 }, Second }
+
+@derive(Copy)
+struct Due { at_ns: u64, what: Awaited }
+
+/// What a task does.
+enum TaskOrder {
+    Worker { generation: u64, jobs: std.sync.Channel<Work> }
+    SignIn { attempt: u64, address: str }
+    Revoke { session: account.Stored }
+    /// Reads the microphone until `stop` closes.
+    Listen { run: u64, stop: std.sync.Channel<()> }
+}
+
+struct ToWorker { generation: u64, sink: std.sync.Sink<Work> }
+struct ToMic { run: u64, stop: std.sync.Sink<()> }
+
+/// The badge or the trial that a link of the relay serves.
+@derive(Copy)
+enum Side { Badge { link: u64 }, Trial { run: u64 } }
+@derive(Copy)
+struct Serving { at: u64, side: Side }
+
+@derive(Copy)
+struct Owned { activity: u64, me: droid.Obj }
+@derive(Copy)
+struct Asked { activity: u64, asked: u64 }
+
+linear struct Engine {
     handle: u64
-    page: core.Page = .Home
-    sheet: Option<core.Sheet> = .None
-    address: Option<str> = .None
+    relay: Relay
+    pages: Pages
+    service: Service
+    trial: core.Trial
+    vigil: core.Vigil
+    wake: droid.Wake
+    notices: droid.Notices
+    sound: std.sync.Shared<droid.Sound>
+    /// The link of the last instance of the service, kept once destroyed for the number of the next one.
+    link: Option<droid.ble.Link> = .None
+    instance: u64 = 0
+    sdk: i32
+    font_scale: f32 = 1.0
+    activities: Vec<Owned> = []
+    dues: Vec<Due> = []
+    served: Vec<Serving> = []
+    asked: Vec<Asked> = []
+    workers: Vec<ToWorker>
+    mics: Vec<ToMic>
+    orders: std.sync.Sink<TaskOrder>
+    /// Orders not yet given to a task.
+    waiting: u64 = 0
+    /// Something shown may have changed.
+    changed: bool = false
+    /// What the service and the notices last heard of.
+    heard: ServiceInputs
     shown: Option<core.ScreenModel> = .None
+    noticed: Option<ServiceNotice> = .None
 }
 
 /// What Android calls before anything else.
@@ -36,93 +100,60 @@ pub fn create(ctx: droid.Context, this: droid.Obj) needs { droid.Java } fails { 
     droid.unit(thread, "java/lang/Thread.start()V", [])?
 }
 
+/// What the voice says to the badge goes to its link, behind what already waits.
+layer app.ToLink(handle: u64): droid.SoundEvents {
+    fn badge(message: core.ToBadge) {
+        let event: droid.ble.Event = match message {
+            .Say { frame } => .Say { frame: frame.clone() }
+            .Hush { stream, stop } => .Hush { stream, stop: stop.clone() }
+        }
+        post(handle, .Ble { event })
+    }
+}
+
 /// Runs until the process ends.
-pub fn run(handle: u64) needs { droid.Java, core.Prefs, core.Zone, net.Time } {
+pub fn run(handle: u64) needs { Machine } {
     let .Some(inbox) = with(handle, { mut s => std.mem.replace(mut s.inbox, .None) }) else { return }
     defer inbox.release()
-    let e = Engine { handle }
-    loop {
-        let event = try { inbox.recv()? } catch { std.sync.ChannelClosed {} => return }
-        droid.Java.enter()
-        e.handle(move event)
-        droid.Java.leave()
-    }
-}
-
-fn Engine.handle(mut e: Engine, move event: Event) needs { droid.Java, core.Prefs, core.Zone, net.Time } {
-    match move event {
-        .Act { action } => e.act(move action)
-        _ => ()
-    }
-    e.show()
-}
-
-fn Engine.act(mut e: Engine, move action: core.Action) needs { core.Prefs } {
-    match move action {
-        .Open { page } => {
-            e.page = page
-            e.sheet = .None
+    let sound = std.sync.Shared.new(droid.Sound.new())
+    let speaker = std.sync.Shared.new(call.SpeakerQueue.new())
+    let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
+    let turn = std.sync.Shared.new_mutex<bool>(false)
+    let told: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+    let tell = told.sink()
+    let orders: std.sync.Channel<TaskOrder> = std.sync.Channel.unbounded()
+    let language = droid.language()
+    provide { app.ToLink(handle) } { provide { droid.Outputs.Live(sound.share()) } { provide { call.Speaker.Queued(speaker.share()) } {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            tasks.push_linear(fork { call.drive_speaker(speaker, { => post(handle, .Relay { event: .SpeakerIdle }) }) })
+            tasks.push_linear(fork { droid.drive_beeps(sound) })
+            tasks.push_linear(fork { forward(handle, told) })
+            let e = begin(handle, sound.share(), guard.share(), orders.sink())
+            loop {
+                while e.waiting > 0 {
+                    e.waiting -= 1
+                    tasks.push_linear(fork { obey(handle, orders, guard, tell, turn, language) })
+                }
+                match move inbox.recv_timeout(e.patience()) {
+                    .Ok(event) => framed(mut e, move event)
+                    .Err(why) => if why is .Closed { break }
+                }
+                e.ring()
+            }
+            e.end()
+            std.sync.Shared.with_mutex(guard, { mut g => g.attempt += 1 })
+            sound.with({ s => s.close() })
+            speaker.with({ s => s.close() })
+            told.close()
+            tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
         }
-        .Sheet { sheet } => e.sheet = sheet
-        .Answer { answer } => core.set(.Answer { answer })
-        .Beep { beep } => core.set(.Beep { beep })
-        .Idle { seconds } => core.set(.IdleSeconds { seconds })
-        _ => ()
-    }
-}
-
-/// Publishes what the screen shows, if it changed.
-fn Engine.show(mut e: Engine) needs { droid.Java, core.Prefs, core.Zone, net.Time } {
-    let next = e.model()
-    if e.shown is .Some(last) { if last == next { return } }
-    let copy = next.clone()
-    e.shown = .Some(move next)
-    let view = with(e.handle) { mut s =>
-        s.screen = .Some(copy.clone())
-        s.view
-    }
-    try { tell_view(view, VIEW_DRAW, [])? } catch { thrown => droid.died(thrown) }
-}
-
-fn Engine.model(e: Engine) -> core.ScreenModel needs { core.Prefs, core.Zone, net.Time } {
-    let settings = core.Settings.read()
-    let account: core.Account = .None
-    let status = core.idle_status(settings)
-    let health = core.Health { bluetooth: false, notifications: true, battery: true }
-    let now = net.Time.now().wall_ms
-    core.ScreenModel {
-        page: e.page
-        sheet: e.sheet
-        home: core.home(account, status, settings, .None, health, now)
-        account
-        status
-        problem: .None
-        sign_in_error: .None
-        connecting: false
-        pairing_notice: core.badge_notice(status, settings)
-        version: .None
-        version_detail: .None
-        health
-        server: settings.server.clone()
-        address: if e.address is .Some(typed) { typed.clone() } else { (settings.server ?? "").clone() }
-        has_badge: settings.badge.is_some()
-        needs_repair: settings.needs_repair
-        badge_without_voice: settings.badge_without_voice
-        associating: core.associating(status, settings)
-        link_on: settings.link_on
-        link_detail: core.badge_detail(settings, status, now)
-        battery: settings.battery
-        beep: settings.beep
-        answer: settings.answer
-        model: settings.model.clone()
-        device: settings.device.clone()
-        idle_seconds: settings.idle_seconds
-        trial: .Idle
-        levels: []
-        link_test: .Idle
-        last_error: core.last_error_text(settings.last_error, now)
-        models: .Loading
-        outputs: []
-        font_scale: 1.0
-    }
+    } } }
+    tell.release()
+    told.close_drain({ move left => let _ = left })
+    orders.close_drain({ move left => drop_waiting(move left) })
+    droid.drop_sound(move sound)
+    call.drop_queue(move speaker)
+    std.sync.Shared.release_mutex(move guard)
+    std.sync.Shared.release_mutex(move turn)
 }

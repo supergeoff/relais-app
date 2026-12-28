@@ -11,16 +11,19 @@ pub fn app_create(env: u64, this: u64) {
     } }
 }
 
+/// The engine keeps its thread for the whole life of the process.
 @export("Java_top_supergeoff_relais_Task_run")
 pub fn task_run(env: u64, this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } {
             let id = try { app.task_id(droid.Obj.from_raw(this))? } catch { e => droid.died(e) }
+            if id == app.HELLO { try { app.hello(engine)? } catch { e => droid.died<()>(e) } }
+            if id == app.CHORES { try { app.do_chores(engine)? } catch { e => droid.died<()>(e) } }
             if id == app.ENGINE {
-                provide { droid.Prefs.Live, droid.Zone.Live, droid.Time.Live } { app.run(engine) }
-            } else {
-                try { app.hello(engine)? } catch { e => droid.died(e) }
+                provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+                    droid.Prefs.Live, droid.Zone.Live, droid.Time.Live, net.Ids.Live, account.Secrets.Live, droid.Vault.Live,
+                    droid.Audible.Live, droid.Audio.Live, droid.ble.Radio.Live } { app.run(engine) }
             }
         }
     } }
@@ -36,6 +39,46 @@ pub fn activity_create(env: u64, this: u64, bundle: u64) {
     } }
 }
 
+@export("Java_top_supergeoff_relais_MainActivity_onStart")
+pub fn activity_start(env: u64, this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { app.activity_step(engine, droid.Obj.from_raw(this), .Start)? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_MainActivity_onResume")
+pub fn activity_resume(env: u64, this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { app.activity_step(engine, droid.Obj.from_raw(this), .Resume)? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_MainActivity_onPause")
+pub fn activity_pause(env: u64, this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { app.activity_step(engine, droid.Obj.from_raw(this), .Pause)? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_MainActivity_onStop")
+pub fn activity_stop(env: u64, this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { app.activity_step(engine, droid.Obj.from_raw(this), .Stop)? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
 @export("Java_top_supergeoff_relais_MainActivity_onDestroy")
 pub fn activity_destroy(env: u64, this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
@@ -46,48 +89,77 @@ pub fn activity_destroy(env: u64, this: u64) {
     } }
 }
 
-@export("Java_top_supergeoff_relais_MainActivity_onStart")
-pub fn activity_start(env: u64, this: u64) {
+@export("Java_top_supergeoff_relais_MainActivity_onNewIntent")
+pub fn activity_intent(env: u64, this: u64, intent: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } {
-            try { app.activity_step(engine, droid.Obj.from_raw(this), "onStart", .Opened)? } catch { e => droid.died(e) }
+            try { app.activity_intent(engine, droid.Obj.from_raw(this), droid.Obj.from_raw(intent))? } catch { e => droid.died(e) }
         }
     } }
 }
 
-@export("Java_top_supergeoff_relais_MainActivity_onResume")
-pub fn activity_resume(env: u64, this: u64) {
+@export("Java_top_supergeoff_relais_MainActivity_onSaveInstanceState")
+pub fn activity_save(env: u64, this: u64, bundle: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } {
-            try { app.activity_step(engine, droid.Obj.from_raw(this), "onResume", .Resumed)? } catch { e => droid.died(e) }
+            try { app.activity_save(engine, droid.Obj.from_raw(this), droid.Obj.from_raw(bundle))? } catch { e => droid.died(e) }
         }
     } }
 }
 
-@export("Java_top_supergeoff_relais_MainActivity_onPause")
-pub fn activity_pause(env: u64, this: u64) {
+@export("Java_top_supergeoff_relais_MainActivity_onRequestPermissionsResult")
+pub fn activity_permissions(env: u64, this: u64, code: i32, permissions: u64, results: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } {
-            try { app.activity_step(engine, droid.Obj.from_raw(this), "onPause", .Paused)? } catch { e => droid.died(e) }
+            app.activity_permissions(engine, droid.Obj.from_raw(this), code, droid.Obj.from_raw(permissions), droid.Obj.from_raw(results))
         }
     } }
 }
 
-@export("Java_top_supergeoff_relais_MainActivity_onStop")
-pub fn activity_stop(env: u64, this: u64) {
+@export("Java_top_supergeoff_relais_RelayService_onCreate")
+pub fn service_create(env: u64, this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } {
-            try { app.activity_step(engine, droid.Obj.from_raw(this), "onStop", .Paused)? } catch { e => droid.died(e) }
+            try { app.service_create(engine, droid.Obj.from_raw(this))? } catch { e => droid.died(e) }
         }
     } }
 }
+
+@export("Java_top_supergeoff_relais_RelayService_onStartCommand")
+pub fn service_start(env: u64, this: u64, intent: u64, _flags: i32, start_id: i32) -> i32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } {
+            try { app.service_start(engine, droid.Obj.from_raw(this), droid.Obj.from_raw(intent), start_id)? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+@export("Java_top_supergeoff_relais_RelayService_onDestroy")
+pub fn service_destroy(env: u64, this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { app.service_destroy(engine, droid.Obj.from_raw(this))? } catch { e => droid.died(e) }
+        }
+    } }
+}
+
+/// Nothing binds to the service.
+@export("Java_top_supergeoff_relais_RelayService_onBind")
+pub fn service_bind(_env: u64, _this: u64, _intent: u64) -> u64 { 0 }
 
 /// The phone has started again, or the app was updated.
 @export("Java_top_supergeoff_relais_BootReceiver_onReceive")
-pub fn boot_received(env: u64, _this: u64, _context: u64, _intent: u64) {
-    provide { std.Unsafe } { provide { jni.JniCall } { app.post(droid.static_long(env, "engine"), .Booted) } }
+pub fn boot_received(env: u64, _this: u64, _context: u64, intent: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } {
+            try { app.boot_heard(engine, droid.Obj.from_raw(intent))? } catch { e => droid.died(e) }
+        }
+    } }
 }

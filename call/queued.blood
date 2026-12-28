@@ -77,7 +77,8 @@ pub layer Speaker.Queued(move q: std.sync.Shared<SpeakerQueue>): Speaker needs {
     fn available() -> bool { q.with({ queue => queue.speaker.with({ mut s => s.available() }) }) }
 }
 
-fn drop_queue(move q: std.sync.Shared<SpeakerQueue>) {
+/// Gives back one reference to a shared queue.
+pub fn drop_queue(move q: std.sync.Shared<SpeakerQueue>) {
     std.sync.Shared.release_with(move q) { move queue =>
         let SpeakerQueue { speaker, wake } = move queue
         let _ = std.sync.Mutex.into_inner(move speaker)

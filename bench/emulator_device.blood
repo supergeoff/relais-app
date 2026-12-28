@@ -1,0 +1,189 @@
+/// The emulator, driven through `adb`: it must be a `default` `userdebug` image, so that `adb` is root.
+namespace bench
+
+pub const APP: str = "top.supergeoff.relais"
+
+priv const PREFS: str = "/data/data/top.supergeoff.relais/shared_prefs/relais.xml"
+/// Tall enough for a whole page to be in the tree without scrolling.
+priv const SIZE: str = "1080x4800"
+priv const DENSITY: str = "420"
+priv const WAIT_MS: u64 = 60000
+
+/// Android 14 and later read the authorities in the Conscrypt module, which cannot be written to: a memory
+/// disk holding them and ours is mounted over it in the processes of the applications. `@HASH@` names ours.
+priv const AUTHORITY_SCRIPT: str = r#"set -e
+work=/data/local/tmp/relais-authorities
+rm -rf $work
+mkdir -p $work
+cp /apex/com.android.conscrypt/cacerts/* $work/
+cp /data/local/tmp/@HASH@.0 $work/
+mount -t tmpfs tmpfs /system/etc/security/cacerts
+cp $work/* /system/etc/security/cacerts/
+chown root:root /system/etc/security/cacerts/*
+chmod 644 /system/etc/security/cacerts/*
+chcon u:object_r:system_file:s0 /system/etc/security/cacerts/*
+zygotes=$(pidof zygote zygote64 || true)
+[ -n "$zygotes" ]
+for zygote in $zygotes; do
+  for pid in $zygote $(ps -A -o PID,PPID | awk -v p=$zygote '$2 == p { print $1 }'); do
+    nsenter --mount=/proc/$pid/ns/mnt -- /system/bin/mount --bind /system/etc/security/cacerts /apex/com.android.conscrypt/cacerts
+  done
+done
+"#
+
+pub fn adb(args: Vec<str>) -> str needs { std.sys.Process } fails { Broken } {
+    let command = std.sys.command("adb")
+    for a in args { std.sys.arg(mut command, a) }
+    std.sys.timeout(mut command, 300_000_000_000)
+    try {
+        std.sys.Process.run(command)?.stdout.clone()
+    } catch {
+        std.sys.IoError { kind, .. } => fail Broken { what: "adb: $kind" }
+        std.sys.Nonzero { output } => fail Broken { what: "adb ${std.text.join(args, " ")}: ${output.stderr}${output.stdout}" }
+    }
+}
+
+/// `adb shell`, which gives the whole script to the device's shell.
+pub fn shell(script: str) -> str needs { std.sys.Process } fails { Broken } { adb(["shell", script.clone()])? }
+
+pub fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+/// Root, a tall screen, no animation and the authority of the site.
+pub fn prepare(dir: str, certs: SiteCerts) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    let _ = adb(["wait-for-device"])?
+    let _ = adb(["root"])?
+    pause(2000)
+    let _ = adb(["wait-for-device"])?
+    try {
+        std.sys.write_text("$dir/authority.sh", AUTHORITY_SCRIPT.replace("@HASH@", certs.ca_hash))?
+    } catch {
+        std.sys.IoError { path, kind } => fail Broken { what: "$path: $kind" }
+    }
+    let _ = adb(["push", "$dir/ca.pem", "/data/local/tmp/${certs.ca_hash}.0"])?
+    let _ = adb(["push", "$dir/authority.sh", "/data/local/tmp/authority.sh"])?
+    let _ = shell("sh /data/local/tmp/authority.sh")?
+    let _ = shell("wm size $SIZE; wm density $DENSITY")?
+    for scale in ["window_animation_scale", "transition_animation_scale", "animator_duration_scale"] {
+        let _ = shell("settings put global $scale 0")?
+    }
+}
+
+/// Gives the screen back, whatever happened.
+pub fn restore_screen() needs { std.sys.Process } {
+    let done: Option<str> = try shell("wm size reset; wm density reset")
+    let _ = done
+}
+
+/// A first installation, with the permissions granted as after the questions of the app.
+pub fn install_fresh(apk: str) needs { std.sys.Process } fails { Broken } {
+    let _ = shell("pm uninstall $APP || true")?
+    let _ = adb(["install", "-g", apk.clone()])?
+}
+
+/// Opens the app on one of its pages: `HOME` or `ACCOUNT`.
+pub fn open_page(page: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let _ = shell("am start -W -a $APP.$page -n $APP/.MainActivity")?
+    pause(500)
+}
+
+pub fn stop_app() needs { std.sys.Process } fails { Broken } { let _ = shell("am force-stop $APP")? }
+
+priv fn dump() -> Vec<Element> needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    // `uiautomator` gives up while something moves.
+    for _ in 0..20 {
+        let found: Option<str> = try shell("uiautomator dump /data/local/tmp/window.xml >/dev/null 2>&1 && cat /data/local/tmp/window.xml")
+        if found is .Some(xml) && xml.contains("<hierarchy") { return screen_of(xml, APP) }
+        pause(500)
+    }
+    fail Broken { what: "uiautomator gives no tree" }
+}
+
+pub fn lines_of(screen: Vec<Element>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in screen { out.push(e.line.clone()) }
+    out
+}
+
+/// The screen once two readings agree.
+pub fn settled() -> Vec<Element> needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let last = dump()?
+    for _ in 0..10 {
+        pause(500)
+        let next = dump()?
+        let same = lines_of(next) == lines_of(last)
+        last = move next
+        if same { break }
+    }
+    last
+}
+
+/// The screen once it shows `wanted`.
+pub fn wait_for(wanted: str) -> Vec<Element> needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let end = after_ms(WAIT_MS)
+    loop {
+        let screen = dump()?
+        if find_element(screen, wanted).is_some() { return screen }
+        if std.sys.Clock.now() >= end {
+            fail Broken { what: "« $wanted » n'est pas apparu. Écran :\n${std.text.join(lines_of(screen), "\n")}" }
+        }
+        pause(500)
+    }
+}
+
+priv fn tap_at(x: u64, y: u64) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let _ = shell("input tap $x $y")?
+    pause(500)
+}
+
+pub fn tap(wanted: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let screen = wait_for(wanted)?
+    let .Some(at) = find_element(screen, wanted) else { fail Broken { what: "« $wanted » a disparu" } }
+    tap_at(screen[at].x, screen[at].y)?
+}
+
+/// Types `text` in the only field of the screen. `text` has no space nor quote.
+pub fn fill_field(text: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    for e in settled()? {
+        if e.field {
+            tap_at(e.x, e.y)?
+            let _ = shell("input keyevent KEYCODE_MOVE_END; input keyevent --longpress KEYCODE_DEL; input text '$text'")?
+            // Closes the keyboard, which would hide the button.
+            let _ = shell("input keyevent KEYCODE_ESCAPE")?
+            pause(500)
+            return
+        }
+    }
+    fail Broken { what: "aucun champ à l'écran" }
+}
+
+pub fn read_prefs() -> Vec<Pref> needs { std.sys.Process } fails { Broken } {
+    prefs_of(shell("cat $PREFS 2>/dev/null || true")?)
+}
+
+/// Sets these preferences in the file of the stopped app, keeping the others.
+pub fn write_prefs(dir: str, set: Vec<Pref>) needs { std.sys.Process, std.sys.Fs } fails { Broken } {
+    stop_app()?
+    let kept: Vec<Pref> = []
+    for p in read_prefs()? {
+        let replaced = false
+        for s in set {
+            if s.name == p.name { replaced = true }
+        }
+        if !replaced { kept.push(Pref { kind: p.kind.clone(), name: p.name.clone(), value: p.value.clone() }) }
+    }
+    for s in set { kept.push(Pref { kind: s.kind.clone(), name: s.name.clone(), value: s.value.clone() }) }
+    try {
+        std.sys.write_text("$dir/prefs.xml", prefs_xml(kept))?
+    } catch {
+        std.sys.IoError { path, kind } => fail Broken { what: "$path: $kind" }
+    }
+    let _ = adb(["push", "$dir/prefs.xml", "/data/local/tmp/prefs.xml"])?
+    let _ = shell("mkdir -p /data/data/$APP/shared_prefs && cat /data/local/tmp/prefs.xml > $PREFS && chown -R $$(stat -c %u:%g /data/data/$APP) /data/data/$APP/shared_prefs && restorecon -R /data/data/$APP/shared_prefs")?
+}
+
+/// Keeps what the screen showed when a step failed.
+pub fn screenshot(path: str) needs { std.sys.Process } {
+    let taken: Option<str> = try shell("screencap -p /data/local/tmp/failure.png")
+    let pulled: Option<str> = try adb(["pull", "/data/local/tmp/failure.png", path.clone()])
+    let _ = (taken, pulled)
+}

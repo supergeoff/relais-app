@@ -175,6 +175,12 @@ priv fn index_of(p: Pages, id: u64) -> Option<u64> {
     .None
 }
 
+/// The activity in front, or none.
+pub fn Pages.front(p: Pages) -> Option<u64> { if p.shown.is_empty() { .None } else { .Some(p.shown[p.shown.len() - 1]) } }
+
+/// Whether an activity is resumed: `.Tick` is then due each second.
+pub fn Pages.ticking(p: Pages) -> bool { p.activities.any({ a => a.resumed }) }
+
 /// What the activity in front shows. Nothing while none is started.
 pub fn Pages.screen(p: Pages, now: PagesInputs) -> Option<core.ScreenModel> needs { core.Prefs, core.Zone } {
     if p.shown.is_empty() { return .None }

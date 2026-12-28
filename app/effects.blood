@@ -1,0 +1,563 @@
+/// What the engine does for each effect of its machines.
+namespace app
+
+priv const SECOND_NS: u64 = 1_000_000_000
+/// How long the engine waits when nothing has its time.
+priv const IDLE_NS: u64 = 3_600_000_000_000
+priv const ASKED: [str; 4] = [
+    "android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT", "android.permission.POST_NOTIFICATIONS",
+    "android.permission.RECORD_AUDIO",
+]
+
+// --- The start, the end and the turns ---
+
+fn begin(handle: u64, move sound: std.sync.Shared<droid.Sound>, move guard: std.sync.Shared<std.sync.Mutex<Guard>>, move orders: std.sync.Sink<TaskOrder>)
+    -> Engine needs { Machine, call.Speaker } {
+    droid.Java.enter()
+    defer droid.Java.leave()
+    let before = with(handle) { mut s => std.mem.replace(mut s.sound, .Some(sound.share())) }
+    match move before {
+        .Some(old) => droid.drop_sound(move old)
+        .None => ()
+    }
+    let first = sound.with({ s => s.start() })
+    let told: Vec<droid.NoticeOrder> = []
+    let notices = droid.Notices.new(mut told)
+    // What still blocks is told again; a finished answer is not, so its notice stays.
+    notices.clear(true, mut told)
+    let out: Vec<RelayEffect> = []
+    let relay = Relay.new(move guard, droid.phone_name(), sound.with({ s => s.silent() }), net.Time.now(), mut out)
+    notices.account(relay.account, mut told)
+    droid.show_notices(told)
+    let heard = ServiceInputs { allowed: false, account: relay.account.clone(), trial: .Idle, voicing: false, calling: false, associating: false }
+    let e = Engine {
+        handle
+        relay
+        pages: Pages.new()
+        service: Service.new()
+        trial: core.Trial.new()
+        vigil: core.Vigil.new()
+        wake: droid.Wake.new()
+        notices
+        sound
+        sdk: droid.sdk()
+        workers: Vec.new_linear<ToWorker>()
+        mics: Vec.new_linear<ToMic>()
+        orders
+        heard
+    }
+    e.relay_did(move out)
+    e.reroute(move first)
+    e.serve(.Refresh)
+    e.settle()
+    e
+}
+
+fn Engine.end(move e: Engine) needs { droid.Java } {
+    let Engine { relay, wake, sound, workers, mics, orders, activities, .. } = move e
+    relay.drop()
+    wake.close()
+    droid.drop_sound(move sound)
+    workers.drain_with({ move worker =>
+        let ToWorker { sink, .. } = move worker
+        let _ = sink.send(.End)
+        sink.release()
+    })
+    mics.drain_with({ move mic =>
+        let ToMic { stop, .. } = move mic
+        stop.release()
+    })
+    orders.release()
+    for owned in activities { droid.Java.release(owned.me) }
+}
+
+/// The time until the first thing that waits.
+fn Engine.patience(e: Engine) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let least = IDLE_NS
+    for due in e.dues { least = std.num.min(least, if due.at_ns > now { due.at_ns - now } else { 0 }) }
+    least
+}
+
+fn Engine.after(mut e: Engine, ms: i64, what: Awaited) needs { std.sys.Clock } {
+    e.dues.push(Due { at_ns: std.sys.Clock.now() + std.num.max(ms, 0).to_u64() * 1_000_000, what })
+}
+
+/// Handles all that has its time, the earliest first.
+fn Engine.ring(mut e: Engine) needs { Machine, call.Speaker } {
+    loop {
+        let now = std.sys.Clock.now()
+        let first: Option<u64> = .None
+        for i in 0..e.dues.len() {
+            if e.dues[i].at_ns <= now && (first is .None || e.dues[i].at_ns < e.dues[first ?? 0].at_ns) { first = .Some(i) }
+        }
+        let .Some(i) = first else { return }
+        let due = try { e.dues.swap_remove(i)? } catch { std.NotFound { .. } => return }
+        let what = due.what
+        droid.Java.enter()
+        match what {
+            .Relay { generation, id } => e.relay_hears(.Timer { generation, id })
+            .Trial { id } => e.try_call(.Timer { id })
+            .Ble { instance, id } => if instance == e.instance { e.link_hears(.Timer { id }) }
+            .Second => if e.pages.ticking() {
+                e.turn_pages(.Tick)
+                e.after(1000, .Second)
+            }
+        }
+        e.settle()
+        droid.Java.leave()
+    }
+}
+
+/// One event, with the references of Java that it makes.
+fn framed(mut e: Engine, move event: Event) needs { Machine, call.Speaker } {
+    droid.Java.enter()
+    e.handle(move event)
+    e.settle()
+    droid.Java.leave()
+}
+
+fn Engine.handle(mut e: Engine, move event: Event) needs { Machine, call.Speaker } {
+    match move event {
+        .Here { activity, me, font_scale } => {
+            e.font_scale = font_scale
+            e.activities.push(Owned { activity, me })
+        }
+        .Page { event: told } => {
+            let ticking = e.pages.ticking()
+            let gone: Option<u64> = if told is .Gone { activity } { .Some(activity) } else { .None }
+            e.turn_pages(move told)
+            // The new second starts with the page that comes back.
+            if !ticking && e.pages.ticking() {
+                e.dues.retain({ due => !(due.what is .Second) })
+                e.after(1000, .Second)
+            }
+            if gone is .Some(number) {
+                for owned in e.activities { if owned.activity == number { droid.Java.release(owned.me) } }
+                e.activities.retain({ owned => owned.activity != number })
+            }
+        }
+        .Act { action } => if e.pages.front() is .Some(activity) { e.turn_pages(.Act { activity, action }) }
+        .Service { event: told } => e.serve(move told)
+        .Relay { event: told } => e.relay_hears(move told)
+        .Trial { event: told } => e.try_call(move told)
+        .Alarm => {
+            let out: Vec<core.Watch> = []
+            e.vigil.alarmed(mut out)
+            e.watch(move out)
+        }
+        .ScreenOn => {
+            let out: Vec<core.Watch> = []
+            e.vigil.check(mut out)
+            e.watch(move out)
+        }
+        .Online => {
+            let out: Vec<core.Watch> = []
+            e.vigil.available(e.relay.joined, mut out)
+            e.watch(move out)
+        }
+        .DevicesAdded => e.hear({ s => s.devices_added() })
+        .DevicesRemoved { ids } => e.hear({ s => s.devices_removed(ids) })
+        .Noisy => e.hear({ s => s.noisy() })
+        .Ble { event: told } => e.link_hears(move told)
+    }
+}
+
+/// Once everything of an event is done: what the service, the notification and the pages have to follow.
+fn Engine.settle(mut e: Engine) needs { Machine, call.Speaker } {
+    let now = e.service_inputs(false)
+    if refreshes(e.heard, now) {
+        e.heard = move now
+        e.serve(.Refresh)
+    }
+    if !e.changed { return }
+    e.turn_pages(.Changed)
+    e.changed = false
+    let notice = e.service.notice(e.service_inputs(false))
+    if e.noticed != .Some(notice.clone()) {
+        e.noticed = .Some(notice.clone())
+        with(e.handle) { mut s => s.notice = .Some(notice.clone()) }
+    }
+    e.show()
+}
+
+/// Publishes what the screen shows, if it changed.
+fn Engine.show(mut e: Engine) needs { Machine } {
+    let .Some(next) = e.pages.screen(e.pages_inputs([], [])) else { return }
+    if e.shown is .Some(last) { if last == next { return } }
+    let copy = next.clone()
+    e.shown = .Some(move next)
+    with(e.handle) { mut s => s.screen = .Some(copy.clone()) }
+    chore(e.handle, .Draw)
+}
+
+// --- The relay ---
+
+fn Engine.relay_hears(mut e: Engine, move event: RelayEvent) needs { Machine, call.Speaker } {
+    let out: Vec<RelayEffect> = []
+    e.relay.step(move event, net.Time.now(), mut out)
+    e.relay_did(move out)
+}
+
+fn Engine.relay_did(mut e: Engine, move out: Vec<RelayEffect>) needs { Machine, call.Speaker } {
+    for effect in move out {
+        match move effect {
+            .Changed => e.relay_changed()
+            .Badge { at, message } => for one in e.served {
+                if one.at == at {
+                    // Behind what already waits, as the original posted it.
+                    match one.side {
+                        .Badge { link: number } => post(e.handle, .Ble { event: .Send { link: number, message: message.clone() } })
+                        .Trial { run } => post(e.handle, .Trial { event: .FromPhone { run, message: message.clone() } })
+                    }
+                }
+            }
+            .Replaced { at } => {
+                for one in e.served {
+                    if one.at == at && one.side is .Trial { run } { post(e.handle, .Trial { event: .Replaced { run } }) }
+                }
+                e.served.retain({ one => one.at != at })
+            }
+            .Cue { cue } => {
+                let chime: droid.Chime = match cue { .Open => .Open, .Sent => .Sent, .Cancelled => .Cancelled, .Alert => .Alert }
+                e.sound.with({ s => s.chime(chime) })
+            }
+            .Notice { notice } => {
+                let told: Vec<droid.NoticeOrder> = []
+                match move notice {
+                    .Alert { url, told: what } => e.notices.alert(url, what, mut told)
+                    .Gone { url } => e.notices.gone(url, mut told)
+                    .Cleared => e.notices.clear(false, mut told)
+                }
+                droid.show_notices(told)
+            }
+            .CallEnded => e.hear({ s => s.call_ended() })
+            .Live { signal } => {
+                let held: Vec<core.Watch> = []
+                e.vigil.event(signal, net.Time.now().ticks_ms, mut held)
+                e.watch(move held)
+            }
+            .Models { models } => {
+                // The pages know which question is the last one.
+                for one in std.mem.replace(mut e.asked, []) {
+                    let found: core.Models = match models { .Ok(ids) => .Listed { ids: ids.clone() }, .Err(_) => .Failed }
+                    e.turn_pages(.Models { activity: one.activity, asked: one.asked, models: move found })
+                }
+            }
+            .SignIn { attempt, address } => e.give(.SignIn { attempt, address })
+            .Revoke { session } => e.give(.Revoke { session })
+            .Start { generation } => {
+                let jobs: std.sync.Channel<Work> = std.sync.Channel.unbounded()
+                e.workers.push_linear(ToWorker { generation, sink: jobs.sink() })
+                e.give(.Worker { generation, jobs: move jobs })
+            }
+            .Work { generation, work } => for worker in e.workers {
+                if worker.generation == generation { let _ = worker.sink.send(work.clone()) }
+            }
+            .End { generation } => e.end_worker(generation)
+            .After { generation, ms, id } => e.after(ms, .Relay { generation, id })
+        }
+    }
+}
+
+fn Engine.relay_changed(mut e: Engine) needs { Machine } {
+    e.changed = true
+    let held: Vec<core.Watch> = []
+    e.vigil.live(e.relay.live, mut held)
+    e.vigil.delays(e.relay.delays, mut held)
+    e.watch(move held)
+    if e.relay.account != e.heard.account {
+        let told: Vec<droid.NoticeOrder> = []
+        e.notices.account(e.relay.account, mut told)
+        droid.show_notices(told)
+    }
+}
+
+fn Engine.give(mut e: Engine, move order: TaskOrder) {
+    match move e.orders.send(move order) {
+        .Ok(_) => e.waiting += 1
+        .Err(refused) => match move refused {
+            .Full { item } => drop_waiting(move item)
+            .Closed { item } => drop_waiting(move item)
+        }
+    }
+}
+
+fn Engine.end_worker(mut e: Engine, generation: u64) {
+    for i in 0..e.workers.len() {
+        if e.workers[i].generation == generation {
+            if (try e.workers.remove(i)) is .Ok(worker) {
+                let ToWorker { sink, .. } = move worker
+                sink.release()
+            }
+            return
+        }
+    }
+}
+
+/// The wake locks, the alarm and the network, then what they ask of the relay.
+fn Engine.watch(mut e: Engine, move orders: Vec<core.Watch>) needs { Machine } {
+    for ask in e.wake.apply(orders) {
+        post(e.handle, .Relay { event: match ask { .CheckLive => .CheckLive, .NetworkBack => .NetworkBack } })
+    }
+}
+
+// --- The sound ---
+
+fn Engine.hear(mut e: Engine, read: |droid.Sound| -> Vec<core.Reroute> from { read }) needs { Machine, call.Speaker } {
+    e.reroute(e.sound.with(read))
+}
+
+/// Entirely done before the next event: the conversation is told before the route is used.
+fn Engine.reroute(mut e: Engine, move steps: Vec<core.Reroute>) needs { Machine, call.Speaker } {
+    e.changed = true
+    for step in move steps {
+        match move step {
+            .Tell { silent } => e.relay_hears(.Output { discreet: silent })
+            .Use { route } => e.sound.with({ s => s.use(route.clone()) })
+        }
+    }
+}
+
+// --- The trial of a call ---
+
+fn Engine.try_call(mut e: Engine, move event: core.TrialEvent) needs { Machine, call.Speaker } {
+    e.changed = true
+    let out: Vec<core.TrialEffect> = []
+    e.trial.step(move event, net.Time.now().ticks_ms, mut out)
+    for effect in move out {
+        match move effect {
+            .Borrow { run } => {
+                let did: Vec<RelayEffect> = []
+                let link = e.relay.borrow(net.Ids.uuid(), net.Time.now(), mut did)
+                if link is .Some(at) { e.served.push(Serving { at, side: .Trial { run } }) }
+                e.relay_did(move did)
+                e.try_call(.Borrowed { run, link })
+            }
+            .OpenMic { run } => {
+                let stop: std.sync.Channel<()> = std.sync.Channel.new(1)
+                e.mics.push_linear(ToMic { run, stop: stop.sink() })
+                e.give(.Listen { run, stop: move stop })
+            }
+            .CloseMic { run } => e.close_mic(run)
+            .Receive { link: at, message } => {
+                let did: Vec<RelayEffect> = []
+                e.relay.receive(at, move message, net.Time.now(), mut did)
+                e.relay_did(move did)
+            }
+            .Audio { link: at, turn, pcm16k } => {
+                let did: Vec<RelayEffect> = []
+                e.relay.audio(at, turn, move pcm16k, net.Time.now(), mut did)
+                e.relay_did(move did)
+            }
+            .Leave { link: at } => e.leave(at)
+            .Failed { text } => core.set(.LastError { error: .Some(core.Said { at_ms: net.Time.now().wall_ms, text }) })
+            .After { ms, id } => e.after(ms, .Trial { id })
+        }
+    }
+}
+
+fn Engine.close_mic(mut e: Engine, run: u64) {
+    for i in 0..e.mics.len() {
+        if e.mics[i].run == run {
+            if (try e.mics.remove(i)) is .Ok(mic) {
+                let ToMic { stop, .. } = move mic
+                stop.release()
+            }
+            return
+        }
+    }
+}
+
+fn Engine.leave(mut e: Engine, at: u64) needs { Machine, call.Speaker } {
+    let did: Vec<RelayEffect> = []
+    e.relay.leave(at, net.Time.now(), mut did)
+    e.relay_did(move did)
+    e.served.retain({ one => one.at != at })
+}
+
+// --- The link of the badge ---
+
+/// Does `ask` with the link of the service that runs, then what it wants.
+fn Engine.link_do(mut e: Engine, ask: |mut droid.ble.Link, i64, mut Vec<droid.ble.Out>| -> () from { ask }) needs { Machine, call.Speaker } {
+    let .Some(link) = std.mem.replace(mut e.link, .None) else { return }
+    let out: Vec<droid.ble.Out> = []
+    ask(mut link, net.Time.now().wall_ms, mut out)
+    e.link = .Some(move link)
+    e.link_did(move out)
+}
+
+fn Engine.link_hears(mut e: Engine, move event: droid.ble.Event) needs { Machine, call.Speaker } {
+    let .Some(link) = std.mem.replace(mut e.link, .None) else {
+        if event is .Found { device, .. } { droid.ble.Radio.release_device(device) }
+        return
+    }
+    let out: Vec<droid.ble.Out> = []
+    link.step(move event, net.Time.now().wall_ms, mut out)
+    e.link = .Some(move link)
+    e.link_did(move out)
+}
+
+fn Engine.link_did(mut e: Engine, move out: Vec<droid.ble.Out>) needs { Machine, call.Speaker } {
+    let instance = e.instance
+    for item in move out {
+        match move item {
+            .Status { status } => e.serve(.Link { instance, status })
+            .Test { result } => e.serve(.Test { result })
+            .Ended => e.serve(.Ended { instance })
+            .Problem { text } => e.serve(.Problem { text })
+            .ClearProblem { text } => e.serve(.ClearProblem { text })
+            .Attach => e.hear({ s => s.badge(true) })
+            .Detach => e.hear({ s => s.badge(false) })
+            .Join { link: number, session } => {
+                let did: Vec<RelayEffect> = []
+                let at = e.relay.take(session, net.Time.now(), mut did)
+                e.served.push(Serving { at, side: .Badge { link: number } })
+                e.relay_did(move did)
+            }
+            .Leave { link: number } => if e.at_of(number) is .Some(at) { e.leave(at) }
+            .Receive { link: number, message } => if e.at_of(number) is .Some(at) {
+                let did: Vec<RelayEffect> = []
+                e.relay.receive(at, move message, net.Time.now(), mut did)
+                e.relay_did(move did)
+            }
+            .Voice { link: number, turn, pcm } => if e.at_of(number) is .Some(at) {
+                let did: Vec<RelayEffect> = []
+                e.relay.audio(at, turn, move pcm, net.Time.now(), mut did)
+                e.relay_did(move did)
+            }
+            .After { ms, id } => e.after(ms, .Ble { instance, id })
+            .Post { id } => post(e.handle, .Ble { event: .Posted { id } })
+            // The settings already say that the badge is to be paired again.
+            .Forgotten => e.changed = true
+            // Done by the link itself.
+            .Write { .. } | .WriteVoice { .. } | .Stay { .. } | .Log { .. } => ()
+        }
+    }
+}
+
+fn Engine.at_of(e: Engine, link: u64) -> Option<u64> {
+    for one in e.served { if one.side is .Badge { link: number } && number == link { return .Some(one.at) } }
+    .None
+}
+
+// --- The service ---
+
+/// `asked`: with what Android grants, which only a step of the service reads.
+fn Engine.service_inputs(e: Engine, asked: bool) -> ServiceInputs needs { droid.ble.Radio } {
+    ServiceInputs {
+        allowed: asked && droid.ble.Radio.allowed()
+        account: e.relay.account.clone()
+        trial: e.trial.state.clone()
+        voicing: e.trial.voicing
+        calling: e.relay.calling
+        associating: if e.link is .Some(link) { link.associating() } else { false }
+    }
+}
+
+fn Engine.serve(mut e: Engine, move event: ServiceEvent) needs { Machine, call.Speaker } {
+    e.changed = true
+    let out: Vec<ServiceEffect> = []
+    e.service.step(move event, e.service_inputs(true), mut out)
+    for effect in move out {
+        match move effect {
+            .StartService { action } => if !droid.start_service(action.intent()) { e.serve(.StartRefused) }
+            .Notify { notice } => droid.show_permanent(NOTICE_ID, channel().id, notice.title, notice.starts(), ACTION_HOME)
+            .Stop { instance, start_id } => chore(e.handle, .Stop { instance, start_id })
+            .StopSelf { start_id } => chore(e.handle, .StopSelf { start_id })
+            .Link { instance, order } => e.order_link(instance, move order)
+            .Unpair { address } => if !droid.ble.unpair(address) { e.serve(.UnpairRefused) }
+            .Watch { on } => e.relay_hears(.Watch { on })
+        }
+    }
+}
+
+fn Engine.order_link(mut e: Engine, instance: u64, move order: LinkOrder) needs { Machine, call.Speaker } {
+    if order is .Create {
+        // A former instance that Android has not destroyed yet.
+        e.link_do({ mut link, now, mut out => link.destroy(now, mut out) })
+        let last: u64 = if e.link is .Some(old) { old.last_number() } else { 0 }
+        e.instance = instance
+        e.link = .Some(droid.ble.Link.new(last))
+        return
+    }
+    if instance != e.instance { return }
+    match move order {
+        .Create => ()
+        .Open => e.link_do({ mut link, now, mut out => link.open(now, mut out) })
+        .SettingsChanged => e.link_do({ mut link, now, mut out => link.settings_changed(now, mut out) })
+        .RequestAssociation => e.link_do({ mut link, now, mut out => link.request_association(now, mut out) })
+        .CancelAssociation => e.link_do({ mut link, now, mut out => link.cancel_association(now, mut out) })
+        .Forget { address } => e.link_do({ mut link, now, mut out => link.forget(address, now, mut out) })
+        .Test => e.link_do({ mut link, now, mut out => link.r#test(now, mut out) })
+        .Destroy => e.link_do({ mut link, now, mut out => link.destroy(now, mut out) })
+    }
+}
+
+// --- The pages ---
+
+fn Engine.pages_inputs(e: Engine, granted: Vec<str>, rationale: Vec<str>) -> PagesInputs needs { net.Time } {
+    PagesInputs {
+        now_ms: net.Time.now().wall_ms
+        account: e.relay.account.clone()
+        status: e.service.status
+        problem: e.service.problem.clone()
+        link_test: e.service.link_test.clone()
+        version: e.relay.version.clone()
+        sign_in_error: e.relay.sign_in_error.clone()
+        trial: e.trial.state.clone()
+        outputs: e.sound.with({ s => s.outputs() })
+        font_scale: e.font_scale
+        granted: granted.clone()
+        rationale: rationale.clone()
+        sdk: e.sdk
+    }
+}
+
+fn Engine.turn_pages(mut e: Engine, move event: PagesEvent) needs { Machine, call.Speaker } {
+    let granted: Vec<str> = []
+    let rationale: Vec<str> = []
+    // Only a request, or its answer, looks at the permissions.
+    let asking: Option<u64> = match event { .Act { activity, .. } => .Some(activity), .Permissions { activity, .. } => .Some(activity), _ => .None }
+    if asking is .Some(activity) {
+        for permission in ASKED {
+            if droid.granted(permission) { granted.push(permission.clone()) }
+            for owned in e.activities {
+                if owned.activity == activity && droid.explains(owned.me, permission) { rationale.push(permission.clone()) }
+            }
+        }
+    }
+    e.changed = true
+    let out: Vec<PagesEffect> = []
+    e.pages.step(move event, e.pages_inputs(granted, rationale), mut out)
+    for effect in move out {
+        match move effect {
+            .Ask { activity, code, permissions } => chore(e.handle, .Ask { activity, code, permissions })
+            .Open { activity, target } => chore(e.handle, .Open { activity, target })
+            .KeepScreenOn { activity, on } => chore(e.handle, .KeepScreenOn { activity, on })
+            .Save { activity, saved } => with(e.handle) { mut s =>
+                s.kept.retain({ kept => kept.number != activity })
+                // Not for an activity already gone.
+                if s.windows.any({ window => window.number == activity }) { s.kept.push(KeptPage { number: activity, saved: saved.clone() }) }
+            }
+            .SignIn { address } => e.relay_hears(.SignIn { address })
+            .CancelSignIn => e.relay_hears(.CancelSignIn)
+            .SignOut => e.relay_hears(.SignOut)
+            .RefreshVersion => e.relay_hears(.Refresh)
+            .AskModels { activity, asked } => {
+                e.asked.push(Asked { activity, asked })
+                e.relay_hears(.AskModels)
+            }
+            .StartTrial => e.try_call(.Start)
+            .SendTrial => e.try_call(.Send)
+            .CloseTrial => e.try_call(.Close)
+            .PauseTrial => e.try_call(.Pause)
+            .Associate => e.serve(.Associate)
+            .CancelAssociation => e.serve(.CancelAssociation)
+            .Forget => e.serve(.Forget)
+            .TryLink => e.serve(.TryLink { bluetooth_on: droid.ble.Radio.enabled() })
+            .Refresh => e.serve(.Refresh)
+            .SoundChanged => e.hear({ s => s.changed() })
+        }
+    }
+}

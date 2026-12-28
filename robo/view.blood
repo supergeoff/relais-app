@@ -1,0 +1,26 @@
+/// The view of `ui.android` without its Vulkan host, which this machine lacks: it opens, and takes every event.
+namespace robo
+
+@export("Java_org_bloodlang_ui_BloodView_open")
+pub fn view_open(_env: u64, _class: u64, _context: u64, _state: u64, _encoded: bool, _translucent: bool) -> i64 { 1 }
+
+@export("Java_org_bloodlang_ui_BloodView_typeface")
+pub fn view_typeface(_env: u64, _class: u64, _token: i64, _face: i32) -> u64 { 0 }
+
+@export("Java_org_bloodlang_ui_BloodView_close")
+pub fn view_close(_env: u64, _class: u64, _token: i64) {}
+
+@export("Java_org_bloodlang_ui_BloodView_window")
+pub fn view_window(_env: u64, _class: u64, _token: i64, _surface: u64, _w: i32, _h: i32, _scale: f32) -> bool { false }
+
+@export("Java_org_bloodlang_ui_BloodView_event")
+pub fn view_event(_env: u64, _class: u64, _token: i64, _kind: i32, _mods: i32, _a: i32, _b: i32, _ns: i64, _text: u64, _surface: u64, _reduced: bool) -> i32 { 0 }
+
+@export("Java_org_bloodlang_ui_BloodView_readerState")
+pub fn view_reader(_env: u64, _class: u64, _token: i64) -> u64 { 0 }
+
+@export("Java_org_bloodlang_ui_BloodView_editorState")
+pub fn view_editor(_env: u64, _class: u64, _token: i64) -> u64 { 0 }
+
+@export("Java_org_bloodlang_ui_BloodView_save")
+pub fn view_save(_env: u64, _class: u64, _token: i64) -> u64 { 0 }

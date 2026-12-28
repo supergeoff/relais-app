@@ -62,6 +62,7 @@ pub const SLOT_GET_FIELD_ID: u64 = 94;
 pub const SLOT_GET_OBJECT_FIELD: u64 = 95;
 pub const SLOT_GET_INT_FIELD: u64 = 100;
 pub const SLOT_GET_LONG_FIELD: u64 = 101;
+pub const SLOT_GET_FLOAT_FIELD: u64 = 102;
 pub const SLOT_GET_STATIC_METHOD_ID: u64 = 113;
 pub const SLOT_CALL_STATIC_OBJECT_METHOD_A: u64 = 116;
 pub const SLOT_CALL_STATIC_BOOLEAN_METHOD_A: u64 = 119;
@@ -307,6 +308,7 @@ pub shareable extern service JniCall {
     @indirect priv fn i32_call_a(fp: u64, env: u64, target: u64, mid: u64, @ptr args: Option<[JValue]>) -> i32;
     @indirect priv fn i64_call_a(fp: u64, env: u64, target: u64, mid: u64, @ptr args: Option<[JValue]>) -> i64;
     @indirect priv fn v_call_a(fp: u64, env: u64, target: u64, mid: u64, @ptr args: Option<[JValue]>);
+    @indirect priv fn f32_field(fp: u64, env: u64, obj: u64, field: u64) -> f32;
     @indirect priv fn f32_call_a(fp: u64, env: u64, target: u64, mid: u64, @ptr args: Option<[JValue]>) -> f32;
     @indirect priv fn v_parent_a(fp: u64, env: u64, obj: u64, cls: u64, mid: u64, @ptr args: Option<[JValue]>);
     @indirect priv fn i64_field(fp: u64, env: u64, cls: u64, field: u64) -> i64;
@@ -684,6 +686,11 @@ pub fn get_object_field(env: JniEnv, obj: JObject, field: JFieldId) -> JObject n
 pub fn get_int_field(env: JniEnv, obj: JObject, field: JFieldId) -> i32 needs { JniCall } fails { JniError } {
     let fp = field_slot(env, obj, field, SLOT_GET_INT_FIELD)?
     JniCall.i32_field(fp, env.raw, obj.raw, field.raw)
+}
+
+pub fn get_float_field(env: JniEnv, obj: JObject, field: JFieldId) -> f32 needs { JniCall } fails { JniError } {
+    let fp = field_slot(env, obj, field, SLOT_GET_FLOAT_FIELD)?
+    JniCall.f32_field(fp, env.raw, obj.raw, field.raw)
 }
 
 pub fn set_int_field(env: JniEnv, obj: JObject, field: JFieldId, value: i32) needs { JniCall } fails { JniError } {
