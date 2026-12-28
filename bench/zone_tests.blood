@@ -1,0 +1,13 @@
+namespace bench
+
+test "the zones of the scenarios and their summer time" {
+    // 2026-12-22 and 2026-07-01, at 12:00 UTC.
+    assert zone_offset_s("Europe/Paris", 1797940800000) == 3600
+    assert zone_offset_s("Europe/Paris", 1782907200000) == 7200
+    assert zone_offset_s("America/New_York", 1782907200000) == -14400
+    assert zone_offset_s("Pacific/Auckland", 1797940800000) == 46800
+    assert zone_offset_s("Pacific/Auckland", 1782907200000) == 43200
+    // The last Sunday of March 2026 is the 29th, at 01:00 UTC.
+    assert zone_offset_s("Europe/Paris", 1774745999000) == 3600
+    assert zone_offset_s("Europe/Paris", 1774746000000) == 7200
+}

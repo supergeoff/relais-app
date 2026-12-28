@@ -1,0 +1,82 @@
+/// The driver of `account`: the session over a store that writes down each change.
+namespace bench
+
+/// The session of a `store` operation; nothing when a member is missing.
+pub fn stored_of(v: std.json.Value) -> Option<account.Stored> {
+    for name in ["server", "session_id", "access_token", "expires_at", "refresh_token"] {
+        if !has(v, name) { return .None }
+    }
+    let pending: Option<str> = .None
+    if has(v, "pending_request_id") { pending = .Some(content(get(v, "pending_request_id"))) }
+    let ends: Option<i64> = .None
+    if has(v, "refresh_expires_at") { ends = .Some(num_of(get(v, "refresh_expires_at"))) }
+    .Some(account.Stored {
+        server: content(get(v, "server")),
+        session_id: content(get(v, "session_id")),
+        access_token: content(get(v, "access_token")),
+        expires_at: num_of(get(v, "expires_at")),
+        refresh_token: content(get(v, "refresh_token")),
+        pending_request_id: pending,
+        refresh_expires_at: ends,
+    })
+}
+
+pub fn account_case(w: Wires, mut r: Rig, c: Case) {
+    let now = if has(c.config, "now") { num_of(get(c.config, "now")) } else { 1000000 }
+    let down = flag_of(get(c.config, "down"))
+    r.verbose = true
+    std.sync.Shared.with_mutex(w.env) { mut e =>
+        e.origin = now * 1000
+        e.uuids = true
+        e.noted = ADDRESS
+    }
+    for op in c.ops {
+        let word = s(op, 0)
+        if word == "store" {
+            let address = if down { "http://127.0.0.1:1" } else { ADDRESS }
+            let stored = stored_of(parse(compact(at(op, 1)).replace("<server>", address)))
+            std.sync.Shared.with_mutex(w.env) { mut e => e.stored = stored.clone() }
+        } else if word == "plan" {
+            r.plan(op)
+        } else if word == "time" {
+            std.sync.Shared.with_mutex(w.env) { mut e => e.origin = n(op, 1) * 1000 - e.at }
+        } else {
+            r.start(w, .Account { op: op.clone() }, 0)
+            run_to_end(w, mut r)
+        }
+    }
+}
+
+/// Lets the time pass until the job started last is over.
+fn run_to_end(w: Wires, mut r: Rig) {
+    while r.next(w, now_at(w) + 3600000) is .Some(out) {
+        if out is .Done { .. } { break }
+    }
+}
+
+fn account_line(op: std.json.Value) -> str needs { account.Session, account.Store, net.Http, net.Time, net.Ids } fails { net.Problem } {
+    let word = s(op, 0)
+    if word == "token" { return account.Session.token(n(op, 1))? }
+    if word == "server" { return account.Session.server()? }
+    if word == "name" { return account.Session.account_name()? }
+    if word == "version" { return account.Session.server_version()? }
+    if word == "sign_out" { return "${account.Session.sign_out()}" }
+    assert word == "revoke"
+    let kept = try { account.Store.load()? } catch { account.NotKept {} => fail net.Problem.Broken }
+    match kept {
+        .Some(stored) => "${account.revoke(stored)}"
+        .None => fail net.Problem.SessionExpired
+    }
+}
+
+pub fn account_job(env: std.sync.Shared<std.sync.Mutex<Env>>, op: std.json.Value) needs { account.Session, account.Store, net.Http, net.Time, net.Ids } {
+    let line = try {
+        "= ${account_line(op)?}".replace(ADDRESS, "<server>")
+    } catch {
+        net.Problem.SessionExpired => "! ${problem_line(.SessionExpired)}"
+        net.Problem.Unreachable { unsent } => "! ${problem_line(.Unreachable { unsent })}"
+        net.Problem.Server { status } => "! ${problem_line(.Server { status })}"
+        net.Problem.Broken => "! ${problem_line(.Broken)}"
+    }
+    std.sync.Shared.with_mutex(env) { mut e => e.put(line) }
+}

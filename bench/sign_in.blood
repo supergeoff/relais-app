@@ -1,0 +1,96 @@
+/// The driver of `signin`: the sign-in waits in a job while the scenario plays the browser.
+namespace bench
+
+fn sign_in_problem(e: account.SignInFailed) -> str {
+    match e {
+        .BadAddress => "sign_in BAD_ADDRESS"
+        .Refused => "sign_in REFUSED"
+        .TimedOut => "sign_in TIMED_OUT"
+        .NotSaved => "sign_in NOT_SAVED"
+        .Cancelled => "sign_in CANCELLED"
+        .Net { problem } => problem_line(problem)
+    }
+}
+
+fn clean(text: str) -> str { text.replace(ADDRESS, "<server>").replace("54321", "<port>") }
+
+/// Begins, says the address of the approval page, then waits for the approval once the scenario asks.
+pub fn sign_in_job(env: std.sync.Shared<std.sync.Mutex<Env>>, up: std.sync.Shared<std.sync.Channel<Up>>, down: std.sync.Shared<std.sync.Channel<Down>>, address: str, name: str, back: str)
+    needs { net.Http, net.Time, net.Ids, account.Secrets, account.Callback, account.Store, account.Waiting }
+{
+    try {
+        let attempt = account.begin(address, name, back)?
+        std.sync.Shared.with_mutex(env) { mut e => e.put("= ${clean(attempt.url)}") }
+        send_up(up, .Await)
+        if !(answer_of(down) is .Wake) { return }
+        let line = try {
+            "= ${clean(attempt.wait()?.to_json())}"
+        } catch {
+            account.SignInFailed.Net { problem } => "! ${problem_line(problem)}"
+            e => "! ${sign_in_problem(e)}"
+        }
+        std.sync.Shared.with_mutex(env) { mut e => e.outcome = .Some(line.clone()) }
+    } catch {
+        e => { std.sync.Shared.with_mutex(env) { mut held => held.put("! ${sign_in_problem(e)}") } }
+    }
+}
+
+fn unanswered(w: Wires) -> bool { std.sync.Shared.with_mutex(w.env) { mut e => e.outcome is .None } }
+
+/// Answers the job's wait for the browser, if it is in one.
+fn browser(w: Wires, mut r: Rig, line: Option<str>) -> bool {
+    let .Some(worker) = r.waiting_for(.Next) else { return false }
+    let _ = r.wake(w, worker, .Line { line: line.clone() })
+    r.settle(w)
+    true
+}
+
+pub fn sign_in_case(w: Wires, mut r: Rig, c: Case) {
+    r.hidden = [(ADDRESS, "<server>"), ("54321", "<port>")]
+    std.sync.Shared.with_mutex(w.env) { mut e =>
+        e.origin = 1000000000
+        e.uuids = true
+        e.noted = "signin"
+    }
+    // The second random value of the case is the state.
+    let state: Vec<u8> = []
+    for i in 0u64..32 { state.push(((i * 7 + 2) & 255).to_u8()) }
+    let state_text = std.enc.base64_str(state, .UrlNoPad)
+    for op in c.ops {
+        let word = s(op, 0)
+        if word == "plan" {
+            r.plan(op)
+        } else if word == "begin" {
+            r.drain(w)
+            std.sync.Shared.with_mutex(w.env) { mut e => e.goes_on = true }
+            r.start(w, .SignIn { address: s(op, 1).replace("<server>", ADDRESS), name: s(op, 2), back: s(op, 3) }, 0)
+            r.settle(w)
+        } else if word == "await" {
+            std.sync.Shared.with_mutex(w.env) { mut e => e.save_fails = b(op, 1) }
+            if r.waiting_for(.Await) is .Some(worker) {
+                let _ = r.wake(w, worker, .Wake)
+                r.settle(w)
+            }
+        } else if word == "browser" {
+            let request = s(op, 1).replace("<state>", state_text)
+            let first: str = request.split("\n")[0].replace("\r", "")
+            if !browser(w, mut r, .Some(first)) {
+                std.sync.Shared.with_mutex(w.env) { mut e => e.put("! nothing listens") }
+            }
+        } else if word == "time" {
+            std.sync.Shared.with_mutex(w.env) { mut e => e.origin = n(op, 1) * 1000 - e.at }
+        } else if word == "result" {
+            let tries: u64 = 0
+            while tries < 50 && unanswered(w) && browser(w, mut r, .None) { tries += 1 }
+            std.sync.Shared.with_mutex(w.env) { mut e =>
+                let line = (e.outcome ?? "! hang").clone()
+                e.put(line)
+            }
+        } else {
+            assert word == "close"
+            std.sync.Shared.with_mutex(w.env) { mut e => e.goes_on = false }
+            let _ = browser(w, mut r, .None)
+            std.sync.Shared.with_mutex(w.env) { mut e => e.put("closed") }
+        }
+    }
+}

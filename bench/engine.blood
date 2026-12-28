@@ -1,0 +1,478 @@
+/// Virtual time and the tasks of the bench. A clock is a queue of events ordered by time, then by the
+/// order they were added, as the scheduler of the original. A job runs on a worker thread, and only one
+/// thread runs at a time: the driver waits until the job is over or waits for something of the scenario.
+namespace bench
+
+/// The server that the fake Open WebUI stands for.
+pub const ADDRESS: str = "http://127.0.0.1:8080"
+/// A job that cannot find a free worker is a bug of the bench or of the code under test.
+pub const WORKERS: u64 = 40
+
+/// What a worker runs.
+pub enum Work {
+    Web { op: std.json.Value }
+    Account { op: std.json.Value }
+    SignIn { address: str, name: str, back: str }
+    Phone { job: phone.Job }
+    /// The access token that the live link asked for.
+    Token { link: u64, ask: u64 }
+}
+
+/// What a job gives back to the driver.
+pub enum Done { Nothing, Phone { done: phone.Done }, Token { link: u64, ask: u64, token: Result<str, net.Problem> } }
+
+/// To a worker.
+pub enum Down {
+    Run { work: Work }
+    Http { status: u64, text: str }
+    Lost { unsent: bool }
+    Wake
+    Line { line: Option<str> }
+    Stop
+}
+
+/// From the worker that runs.
+pub enum Up {
+    Http { method: net.Method, url: str, bearer: Option<str>, body: Option<str> }
+    Sleep { ms: i64 }
+    /// The next request of the browser.
+    Next
+    /// The order to wait for the approval.
+    Await
+    Done { done: Done }
+}
+
+/// What the workers share with the driver.
+pub struct Wires {
+    pub env: std.sync.Shared<std.sync.Mutex<Env>>
+    up: std.sync.Shared<std.sync.Channel<Up>>
+    down: Vec<std.sync.Shared<std.sync.Channel<Down>>>
+}
+
+/// What a driver gets from the clock.
+pub enum Out {
+    Timer { id: u64 }
+    Done { tag: u64, done: Done }
+    Push { link: u64, event: std.json.Value }
+    Ready { link: u64 }
+    Refused { link: u64, cause: call.Cause }
+    Lost { link: u64, cause: call.Cause }
+    Signal { signal: webui.live.Signal }
+}
+
+pub enum Ev {
+    Start { work: Work, tag: u64 }
+    Exec { worker: u64, method: net.Method, url: str, bearer: Option<str>, body: Option<str> }
+    Resume { worker: u64, down: Down }
+    Out { out: Out }
+}
+
+struct Due { at: i64, seq: u64, ev: Ev }
+
+/// What a busy worker waits for.
+@derive(Copy, Eq)
+pub enum Parked { Http, Sleep { ms: i64 }, Next, Await }
+
+/// The driver's side of one case.
+pub struct Rig {
+    priv queue: Vec<Due> = []
+    priv seq: u64 = 0
+    priv idle: Vec<u64> = []
+    /// The busy workers, with the tag of their job and what they wait for.
+    pub parked: Map<u64, Parked> = Map.new()
+    priv tags: Map<u64, u64> = Map.new()
+    /// Jobs whose result no longer matters: they are not woken again.
+    pub forgotten: Set<u64> = Set.new()
+    pub fake: FakeWebUi = FakeWebUi {}
+    /// Replies planned by the scenario, which come before those of the fake server.
+    pub plans: Vec<Plan> = []
+    /// A list of chats given by the scenario.
+    pub chats: Option<str> = .None
+    pub verbose: bool = false
+    /// The time starts each line of a request.
+    pub stamp: bool = false
+    /// Requests are kept apart, to be sorted by the driver.
+    pub aside: bool = false
+    /// The original renews its session on a real thread, out of the virtual time: the reply is then kept in
+    /// `away`, until the driver has nothing else to do.
+    pub renews_away: bool = false
+    pub away: Option<(u64, Down)> = .None
+    pub silent: bool = false
+    /// Texts hidden in the lines of the requests.
+    pub hidden: Vec<(str, str)> = []
+}
+
+pub struct Plan { pub prefix: str, pub replies: Vec<std.json.Value>, pub used: u64 = 0 }
+
+pub fn Rig.new() -> Rig {
+    let rig = Rig {}
+    for i in 0..WORKERS { rig.idle.push(WORKERS - 1 - i) }
+    rig
+}
+
+pub fn Rig.plan(mut r: Rig, op: std.json.Value) {
+    let replies: Vec<std.json.Value> = []
+    for i in 2..list(op).len() { replies.push(at(op, i)) }
+    r.plans.push(Plan { prefix: s(op, 1), replies })
+}
+
+pub fn now_at(w: Wires) -> i64 { std.sync.Shared.with_mutex(w.env) { mut e => e.at } }
+
+fn set_at(w: Wires, ms: i64) { std.sync.Shared.with_mutex(w.env) { mut e => e.at = ms } }
+
+/// Adds an event after this delay.
+pub fn Rig.post(mut r: Rig, w: Wires, delay: i64, move ev: Ev) {
+    let due = now_at(w) + delay
+    r.seq += 1
+    // The queue holds the latest events first: the next one is at the end.
+    let place: u64 = 0
+    while place < r.queue.len() && r.queue[place].at > due { place += 1 }
+    let placed = try r.queue.insert(place, Due { at: due, seq: r.seq, ev: move ev })
+    assert placed is .Ok(_)
+}
+
+pub fn Rig.emit(mut r: Rig, w: Wires, move out: Out) { r.post(w, 0, .Out { out: move out }) }
+
+pub fn Rig.start(mut r: Rig, w: Wires, move work: Work, tag: u64) { r.post(w, 0, .Start { work: move work, tag }) }
+
+/// The next thing for the driver among the events due until this time; the clock then stands at its time,
+/// or at `until` when there is none.
+pub fn Rig.next(mut r: Rig, w: Wires, until: i64) -> Option<Out> {
+    loop {
+        let count = r.queue.len()
+        if count == 0 || r.queue[count - 1].at > until {
+            if until > now_at(w) { set_at(w, until) }
+            break .None
+        }
+        let .Ok(due) = try r.queue.pop() else { break .None }
+        let Due { at, ev, .. } = move due
+        set_at(w, at)
+        match move ev {
+            .Out { out } => { return .Some(move out) }
+            .Start { work, tag } => {
+                let .Ok(worker) = try r.idle.pop() else {
+                    assert false
+                    continue
+                }
+                r.tags.insert(worker, tag)
+                send_down(w, worker, .Run { work: move work })
+                if drive(mut r, w, worker) is .Some(out) { return .Some(move out) }
+            }
+            .Exec { worker, method, url, bearer, body } => {
+                let down = serve(mut r, w, method, url, bearer, body)
+                if r.renews_away && url.ends_with("/sessions/refresh") {
+                    r.away = .Some((worker, move down))
+                } else {
+                    r.post(w, 0, .Resume { worker, down: move down })
+                }
+            }
+            .Resume { worker, down } => {
+                if r.forgotten.contains(r.tags.lookup(worker) ?? 0) { continue }
+                send_down(w, worker, down)
+                if drive(mut r, w, worker) is .Some(out) { return .Some(move out) }
+            }
+        }
+    }
+}
+
+fn send_down(w: Wires, worker: u64, message: Down) {
+    w.down[worker].with { c => { let _ = c.send(message.clone()) } }
+}
+
+fn receive_up(w: Wires) -> Up {
+    w.up.with { c => c.recv() ?? .Done { done: .Nothing } }
+}
+
+/// Waits until the job of this worker is over or parked.
+fn drive(mut r: Rig, w: Wires, worker: u64) -> Option<Out> {
+    match receive_up(w) {
+        .Http { method, url, bearer, body } => {
+            r.parked.insert(worker, .Http)
+            r.post(w, 0, .Exec { worker, method, url, bearer, body })
+            .None
+        }
+        .Sleep { ms } => {
+            r.parked.insert(worker, .Sleep { ms })
+            r.post(w, ms, .Resume { worker, down: .Wake })
+            .None
+        }
+        .Next => {
+            r.parked.insert(worker, .Next)
+            .None
+        }
+        .Await => {
+            r.parked.insert(worker, .Await)
+            .None
+        }
+        .Done { done } => {
+            let _ = r.parked.remove(worker)
+            r.idle.push(worker)
+            let tag = r.tags.remove(worker) ?? 0
+            .Some(.Done { tag, done: move done })
+        }
+    }
+}
+
+/// Wakes a job that waits for the scenario, and lets it run.
+pub fn Rig.wake(mut r: Rig, w: Wires, worker: u64, move message: Down) -> Option<Out> {
+    send_down(w, worker, message)
+    drive(mut r, w, worker)
+}
+
+/// The worker whose job waits for this.
+pub fn Rig.waiting_for(r: Rig, what: Parked) -> Option<u64> {
+    for worker in r.parked.keys_view() {
+        if r.parked.lookup(worker) == .Some(what) { return .Some(worker) }
+    }
+    .None
+}
+
+/// The renewal kept away comes back.
+pub fn Rig.come_back(mut r: Rig, w: Wires) {
+    if r.away is .Some(reply) { r.post(w, 0, .Resume { worker: reply.0, down: reply.1.clone() }) }
+    r.away = .None
+}
+
+/// Runs what is due now.
+pub fn Rig.settle(mut r: Rig, w: Wires) {
+    while r.next(w, now_at(w)) is .Some(_) {}
+}
+
+/// Adds virtual time, the ends of the jobs being of no use to the driver.
+pub fn Rig.pass(mut r: Rig, w: Wires, ms: i64) {
+    let until = now_at(w) + ms
+    while r.next(w, until) is .Some(_) {}
+}
+
+/// Ends the jobs left by a case: nothing more reaches the server, a sleep passes at once.
+pub fn Rig.drain(mut r: Rig, w: Wires) {
+    r.queue.clear()
+    std.sync.Shared.with_mutex(w.env) { mut e => e.goes_on = false }
+    let left: Vec<u64> = []
+    for worker in r.parked.keys_view() { left.push(worker) }
+    for worker in left {
+        let steps: u64 = 0
+        while r.parked.lookup(worker) is .Some(parked) {
+            steps += 1
+            assert steps < 100000
+            let message: Down = match parked {
+                .Http => .Lost { unsent: false }
+                .Sleep { ms } => {
+                    set_at(w, now_at(w) + ms)
+                    .Wake
+                }
+                .Next => .Line { line: .None }
+                .Await => .Stop
+            }
+            let _ = r.wake(w, worker, move message)
+            r.queue.clear()
+        }
+    }
+}
+
+fn method_name(m: net.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Delete => "DELETE"
+    }
+}
+
+/// One request reaches the server.
+fn serve(mut r: Rig, w: Wires, method: net.Method, url: str, bearer: Option<str>, body: Option<str>) -> Down {
+    if !url.starts_with(ADDRESS) { return .Lost { unsent: true } }
+    let target: str = url[ADDRESS.len()..].clone()
+    if target.is_empty() { target = "/" }
+    let verb = method_name(method)
+    let text = (body ?? "").clone()
+    log_request(r, w, verb, target, bearer, text)
+    let key = "$verb $target"
+    for i in 0..r.plans.len() {
+        if !key.starts_with(r.plans[i].prefix) || r.plans[i].used >= r.plans[i].replies.len() { continue }
+        let next = r.plans[i].replies[r.plans[i].used].clone()
+        r.plans[i].used += 1
+        if next is .List { .. } {
+            let reply = at(next, 1)
+            let shown = if reply is .Object { .. } || reply is .List { .. } { compact(reply) } else { content(reply) }
+            return .Http { status: u(next, 0), text: shown }
+        }
+        let word = content(next)
+        if word == "lose" { return .Lost { unsent: false } }
+        if word == "late" {
+            let _ = r.fake.dispatch(verb, target, text)
+            return .Lost { unsent: false }
+        }
+        break
+    }
+    if target.starts_with("/api/v1/chats/?") {
+        if r.chats is .Some(chats) { return .Http { status: 200, text: chats.clone() } }
+    }
+    match r.fake.dispatch(verb, target, text) {
+        .Some(reply) => .Http { status: reply.status, text: reply.body.clone() }
+        .None => .Lost { unsent: false }
+    }
+}
+
+fn log_request(r: Rig, w: Wires, verb: str, target: str, bearer: Option<str>, body: str) {
+    if r.silent { return }
+    let line = "http $verb $target"
+    if r.verbose {
+        let auth = match bearer {
+            .Some(token) => "Bearer $token"
+            .None => "null"
+        }
+        let kind = if body.is_empty() { "null" } else { "application/json; charset=utf-8" }
+        line.push(" auth=$auth type=$kind agent=okhttp/5.3.2")
+    }
+    if !body.is_empty() { line.push(" $body") }
+    for pair in r.hidden { line = line.replace(pair.0, pair.1) }
+    std.sync.Shared.with_mutex(w.env) { mut e =>
+        if r.stamp { line = "${e.at} $line" }
+        if r.aside { e.http.push(line.clone()) } else { e.put(line) }
+    }
+}
+
+fn drop_channel(move c: std.sync.Shared<std.sync.Channel<Up>>) {
+    std.sync.Shared.release_with(move c) { move ch => std.sync.Channel.release(move ch) }
+}
+
+fn drop_down(move c: std.sync.Shared<std.sync.Channel<Down>>) {
+    std.sync.Shared.release_with(move c) { move ch => std.sync.Channel.release(move ch) }
+}
+
+fn send_up(up: std.sync.Shared<std.sync.Channel<Up>>, message: Up) {
+    up.with { c => { let _ = c.send(message.clone()) } }
+}
+
+fn answer_of(down: std.sync.Shared<std.sync.Channel<Down>>) -> Down {
+    down.with { c => c.recv() ?? .Stop }
+}
+
+pub layer net.Http.Rig(move up: std.sync.Shared<std.sync.Channel<Up>>, move down: std.sync.Shared<std.sync.Channel<Down>>): net.Http {
+    defer drop_channel(move up)
+    defer drop_down(move down)
+    fn once(request: net.Request) -> net.Reply fails { net.Problem } {
+        send_up(up, .Http {
+            method: request.method,
+            url: request.url.clone(),
+            bearer: request.bearer.clone(),
+            body: request.body.clone(),
+        })
+        match answer_of(down) {
+            .Http { status, text } => net.Reply { status, text: text.clone() }
+            .Lost { unsent } => fail net.Problem.Unreachable { unsent }
+            _ => fail net.Problem.Broken
+        }
+    }
+}
+
+pub layer net.Pause.Rig(move up: std.sync.Shared<std.sync.Channel<Up>>, move down: std.sync.Shared<std.sync.Channel<Down>>): net.Pause {
+    defer drop_channel(move up)
+    defer drop_down(move down)
+    fn sleep(ms: i64) {
+        send_up(up, .Sleep { ms })
+        let _ = answer_of(down)
+    }
+}
+
+/// The browser's side is played by the scenario; its lines are the raw answers.
+pub layer account.Callback.Rig(move up: std.sync.Shared<std.sync.Channel<Up>>, move down: std.sync.Shared<std.sync.Channel<Down>>, move env: std.sync.Shared<std.sync.Mutex<Env>>): account.Callback {
+    defer drop_channel(move up)
+    defer drop_down(move down)
+    defer drop_env(move env)
+    fn open() -> u16 fails { net.Problem } { CALLBACK_PORT }
+    fn next() -> Option<str> {
+        send_up(up, .Next)
+        match answer_of(down) {
+            .Line { line } => line.clone()
+            _ => .None
+        }
+    }
+    fn answer(status: str, page: str) {
+        let raw = "HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${page.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n$page"
+        std.sync.Shared.with_mutex(env) { mut e => e.put("page ${q(raw)}") }
+    }
+    fn close() {}
+}
+
+/// The threads of the jobs, until the wires are closed.
+fn worker(move env: std.sync.Shared<std.sync.Mutex<Env>>, move up: std.sync.Shared<std.sync.Channel<Up>>, move down: std.sync.Shared<std.sync.Channel<Down>>) {
+    provide {
+        net.Http.Rig(up.share(), down.share()),
+        net.Pause.Rig(up.share(), down.share()),
+        account.Callback.Rig(up.share(), down.share(), env.share()),
+        net.Time.Bench(env.share()),
+        webui.Memory.Bench(env.share()),
+        account.Store.Bench(env.share()),
+        // The original session draws its own UUIDs.
+        net.Ids.Bench(env.share(), "u"),
+        account.Session.Live,
+        account.Secrets.Bench(env.share()),
+        account.Waiting.Bench(env.share()),
+        call.talk.ModelChoice.Bench,
+    } {
+        loop {
+            match answer_of(down) {
+                .Run { work } => {
+                    let done = provide { net.Ids.Bench(env.share(), "w") } { perform(env, up, down, move work) }
+                    send_up(up, .Done { done: move done })
+                }
+                _ => break
+            }
+        }
+    }
+    drop_channel(move up)
+    drop_down(move down)
+    drop_env(move env)
+}
+
+fn perform(env: std.sync.Shared<std.sync.Mutex<Env>>, up: std.sync.Shared<std.sync.Channel<Up>>, down: std.sync.Shared<std.sync.Channel<Down>>, move work: Work) -> Done
+    needs { webui.Web, account.Store, account.Secrets, account.Callback, account.Waiting, call.talk.ModelChoice, net.Http, net.Time, net.Ids }
+{
+    match move work {
+        .Web { op } => {
+            web_job(env, op)
+            .Nothing
+        }
+        .Account { op } => {
+            account_job(env, op)
+            .Nothing
+        }
+        .SignIn { address, name, back } => {
+            sign_in_job(env, up, down, address, name, back)
+            .Nothing
+        }
+        .Phone { job } => .Phone { done: phone.run(job) }
+        .Token { link, ask } => .Token { link, ask, token: token_job() }
+    }
+}
+
+priv const CALLBACK_PORT: u16 = 54321
+
+/// Starts the workers, runs the command, then ends the workers.
+pub fn with_workers(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let env = std.sync.Shared.new_mutex(Env {})
+    let wires = Wires { env: env.share(), up: std.sync.Shared.new(std.sync.Channel.new(0)), down: Vec.new_linear() }
+    for _ in 0..WORKERS { wires.down.push_linear(std.sync.Shared.new(std.sync.Channel.new(0))) }
+    let result = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..WORKERS {
+            tasks.push_linear(fork { worker(env.share(), wires.up.share(), wires.down[i].share()) })
+        }
+        let done = run_command(wires, args)
+        for i in 0..WORKERS { send_down(wires, i, .Stop) }
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+        done
+    }
+    let Wires { env: held, up, down } = move wires
+    drop_env(move held)
+    drop_channel(move up)
+    Vec.drain_with(move down) { move c => drop_down(move c) }
+    drop_env(move env)
+    result
+}
+
+/// A new shared state for the next case.
+pub fn reset(w: Wires) {
+    std.sync.Shared.with_mutex(w.env) { mut e => e = Env {} }
+}

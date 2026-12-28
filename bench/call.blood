@@ -1,0 +1,189 @@
+/// The driver of `call`: the voice call over the fake server, in virtual time.
+namespace bench
+
+struct CallHost {
+    call: call.Call
+    voice: Voice = Voice {}
+    /// Why the next openings are refused.
+    failures: Vec<str> = []
+    refused: u64 = 0
+    events: Vec<str> = []
+    /// The last item of each take that was understood, with its text.
+    takes: Map<str, str> = Map.new()
+    context: Vec<webui.Line> = []
+}
+
+fn event_line(e: call.CallEvent) -> str {
+    match e {
+        .Opened { model, voice } => "opened ${q(model)} ${q(voice)}"
+        .Received { kind } => "received ${q(kind)}"
+        .SegmentStarted { item_id } => "segment ${q(item_id)}"
+        .ResponseStarted { response_id, item_id, call_id, requested } =>
+            "response ${q(response_id)} ${qn(item_id)} ${qn(call_id)} $requested"
+        .Said { response_id, item_id, text } => "said ${q(response_id)} ${q(item_id)} ${q(text)}"
+        .Audio { response_id, item_id, content_index, pcm } =>
+            "audio ${q(response_id)} ${q(item_id)} $content_index ${hash(pcm)}"
+        .ResponseDone { response_id, status, continues } => "done ${q(response_id)} ${q(status)} $continues"
+        .FunctionRequested { response_id, call_id, item_id, request } =>
+            "function ${q(response_id)} ${q(call_id)} ${qn(item_id)} ${q(request)}"
+        .Interrupted { response_id } => "interrupted ${q(response_id)}"
+        .Warning => "warning"
+        .Closed { cause } => {
+            let shown = match cause {
+                .Some(c) => cause_line(c)
+                .None => "null"
+            }
+            "closed $shown"
+        }
+    }
+}
+
+fn CallHost.note(mut h: CallHost, w: Wires, line: str) { h.events.push("${now_at(w)} $line") }
+
+fn CallHost.act(mut h: CallHost, w: Wires, mut r: Rig, effects: Vec<call.Effect>) {
+    for effect in effects {
+        match effect {
+            .Open { link } => {
+                let refusal: Option<call.Cause> = .None
+                if h.refused < h.failures.len() {
+                    refusal = .Some(failure_cause(h.failures[h.refused]))
+                    h.refused += 1
+                }
+                h.voice.open(w, mut r, link, refusal)
+                h.note(w, "open")
+            }
+            .Send { link, command } => h.voice.send(w, mut r, link, command)
+            .Close { link } => h.voice.close(link)
+            .After { ms, id } => r.post(w, ms, .Out { out: .Timer { id } })
+            .Tell { event } => h.note(w, event_line(event))
+            .Taken { take, .. } => {
+                let shown = match take {
+                    .Understood { text, last_item_id } => {
+                        h.takes.insert(last_item_id.clone(), text.clone())
+                        "understood ${q(text)} ${q(last_item_id)}"
+                    }
+                    .NotUnderstood => "not_understood"
+                    .Unavailable => "unavailable"
+                }
+                h.note(w, "take=$shown")
+            }
+        }
+    }
+}
+
+fn CallHost.step(mut h: CallHost, w: Wires, mut r: Rig, move event: call.Event) needs { net.Time } {
+    let effects: Vec<call.Effect> = []
+    h.call.context = h.context.clone()
+    h.call.step(move event, net.Time.now(), mut effects)
+    h.act(w, mut r, effects)
+}
+
+fn CallHost.handle(mut h: CallHost, w: Wires, mut r: Rig, move out: Out) needs { net.Time } {
+    match move out {
+        .Timer { id } => h.step(w, mut r, .Timer { id })
+        .Ready { link } => {
+            h.step(w, mut r, .Ready { link, ready: call.Ready { model: "voice-model", voice: "voice" } })
+            h.voice.answered(w, mut r, link, true)
+        }
+        .Refused { link, cause } => {
+            h.voice.answered(w, mut r, link, false)
+            h.step(w, mut r, .Refused { link, cause })
+        }
+        .Push { link, event } => h.step(w, mut r, .Message { link, event: event.clone() })
+        .Lost { link, cause } => h.step(w, mut r, .Lost { link, cause })
+        _ => {}
+    }
+}
+
+/// One operation of the scenario on the call.
+fn CallHost.op(mut h: CallHost, w: Wires, mut r: Rig, op: std.json.Value) needs { net.Time } {
+    let word = s(op, 0)
+    let now = net.Time.now()
+    let effects: Vec<call.Effect> = []
+    let answer: str = ""
+    h.call.context = h.context.clone()
+    if word == "take" {
+        answer = "before=${h.call.start_take(now, mut effects)}"
+    } else if word == "talk" {
+        h.call.audio(noise(n(op, 1), u(op, 2)).view_of(), now, mut effects)
+    } else if word == "end" {
+        let _ = h.call.end_take(now, mut effects)
+    } else if word == "respond" {
+        answer = "respond=${h.call.respond(s(op, 1), now, mut effects)}"
+    } else if word == "knows" {
+        answer = "knows=${h.call.knows(s(op, 1))}"
+    } else if word == "result" {
+        h.call.result(s(op, 1), s(op, 2), s(op, 3), b(op, 4), now, mut effects)
+    } else if word == "result_long" {
+        let text: str = ""
+        for _ in 0..u(op, 3) { text.push(s(op, 2)) }
+        h.call.result(s(op, 1), "completed", text, false, now, mut effects)
+    } else if word == "idle" {
+        h.call.playback_idle(s(op, 1), now, mut effects)
+    } else if word == "mute" {
+        h.call.mute(sn(op, 1), n(op, 2), now)
+    } else if word == "interrupt" {
+        h.call.interrupt(now, mut effects)
+    } else if word == "announce" {
+        h.call.announce(s(op, 1), now, mut effects)
+    } else if word == "discard" {
+        answer = "discard=${h.call.discard(now, mut effects)}"
+    } else if word == "close" {
+        h.call.close(now, mut effects)
+        answer = "closed=kotlin.Unit"
+    } else if word == "gate" {
+        h.voice.gated = true
+    } else if word == "ungate" {
+        h.voice.ungate(w, mut r)
+    } else if word == "fail_next" {
+        h.failures.push(s(op, 1))
+    } else if word == "context" {
+        h.context.clear()
+        for line in list(at(op, 1)) { h.context.push(webui.Line { role: s(line, 0), content: s(line, 1) }) }
+    } else if word == "jump" {
+        std.sync.Shared.with_mutex(w.env) { mut e => e.jump += n(op, 1) }
+    } else if word == "lose" {
+        if h.voice.bridges.is_empty() {
+            h.note(w, "! no bridge")
+        } else {
+            h.voice.lose(w, mut r, h.voice.bridges.len() - 1, failure_cause(s(op, 1)))
+        }
+    } else if word != "pass" {
+        if !h.voice.apply(w, mut r, op) { h.note(w, "! no bridge") }
+    }
+    h.act(w, mut r, effects)
+    if !answer.is_empty() { h.note(w, answer) }
+}
+
+fn CallHost.flush(mut h: CallHost, w: Wires) {
+    let lines: Vec<str> = []
+    for k in 0..h.voice.bridges.len() {
+        let count = h.voice.bridges[k].server.received.len()
+        for p in h.voice.bridges[k].printed..count { lines.push("cmd$k ${command_line(h.voice.bridges[k].server.received[p])}") }
+        h.voice.bridges[k].printed = count
+        if h.voice.bridges[k].closed && !h.voice.bridges[k].said_closed {
+            h.voice.bridges[k].said_closed = true
+            lines.push("bridge$k closed")
+        }
+    }
+    lines.append_cloned(h.events)
+    h.events.clear()
+    std.sync.Shared.with_mutex(w.env) { mut e =>
+        for line in lines { e.put(line) }
+    }
+}
+
+pub fn call_case(w: Wires, mut r: Rig, c: Case) {
+    let h = CallHost { call: call.Call.new() }
+    for name in list(get(c.config, "failures")) { h.failures.push(content(name)) }
+    provide { net.Time.Bench(w.env.share()) } {
+        for op in c.ops {
+            say_op(w, s(op, 0))
+            let until = now_at(w)
+            if s(op, 0) == "pass" { until += n(op, 1) }
+            h.op(w, mut r, op)
+            while r.next(w, until) is .Some(out) { h.handle(w, mut r, out.clone()) }
+            h.flush(w)
+        }
+    }
+}

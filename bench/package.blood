@@ -1,0 +1,12 @@
+/// The bench that replays the scenarios on the Blood code and compares with what the original printed.
+Package {
+    name: "bench"
+    deps: [
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "link" }
+        Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "webui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "call", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "phone", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

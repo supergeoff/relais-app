@@ -1,0 +1,203 @@
+/// Replays the scenarios on the Blood code and compares with what the original printed.
+namespace bench
+
+priv const DIR: str = "bench"
+priv const SHOWN_CASES: u64 = 20
+priv const SHOWN_LINES: u64 = 3
+
+pub struct Case {
+    pub name: str
+    pub config: std.json.Value
+    pub ops: Vec<std.json.Value> = []
+}
+
+fn cases_of(text: str) -> Vec<Case> {
+    let cases: Vec<Case> = []
+    for line in text.split("\n") {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        let op = parse(line)
+        if s(op, 0) == "case" {
+            cases.push(Case { name: s(op, 1), config: at(op, 2) })
+        } else {
+            let last = cases.len() - 1
+            cases[last].ops.push(move op)
+        }
+    }
+    cases
+}
+
+/// The lines of each case of a recording, after the line that names it.
+fn recorded(text: str) -> Map<str, Vec<str>> {
+    let all: Map<str, Vec<str>> = Map.new()
+    let lines = text.split("\n")
+    let count = lines.len()
+    if count > 0 && lines[count - 1].is_empty() { count -= 1 }
+    let name: str = ""
+    let body: Vec<str> = []
+    for i in 0..count {
+        if lines[i].starts_with("== ") {
+            if !name.is_empty() { all.insert(name.clone(), body.clone()) }
+            name = lines[i][3..].clone()
+            body.clear()
+        } else {
+            body.push(lines[i].clone())
+        }
+    }
+    if !name.is_empty() { all.insert(move name, move body) }
+    all
+}
+
+/// The part of a file's name before `-` chooses its driver.
+fn play(w: Wires, file: str, c: Case) -> Vec<str> {
+    let driver = file.split("-")[0].clone()
+    reset(w)
+    if driver == "pure" {
+        let pure = Pure.new()
+        let out: Vec<str> = []
+        for op in c.ops { out.push(clean_uuids(pure.op(op))) }
+        return out
+    }
+    let rig = Rig.new()
+    if driver == "account" {
+        account_case(w, mut rig, c)
+    } else if driver == "signin" {
+        sign_in_case(w, mut rig, c)
+    } else if driver == "webui" {
+        web_case(w, mut rig, c)
+    } else if driver == "live" {
+        live_case(w, mut rig, c)
+    } else if driver == "call" {
+        call_case(w, mut rig, c)
+    } else if driver == "speaker" {
+        speaker_case(w, c)
+    } else {
+        assert driver == "phone"
+        phone_case(w, mut rig, c)
+    }
+    let lines = std.sync.Shared.with_mutex(w.env) { mut e => e.lines.clone() }
+    rig.drain(w)
+    lines
+}
+
+fn differences(name: str, want: Vec<str>, got: Vec<str>) -> Vec<str> {
+    let report: Vec<str> = []
+    let shown: u64 = 0
+    for i in 0..std.num.max(want.len(), got.len()) {
+        let expected = if i < want.len() { want[i].clone() } else { "<rien>" }
+        let obtained = if i < got.len() { got[i].clone() } else { "<rien>" }
+        if expected == obtained { continue }
+        if shown == 0 { report.push("  cas $name") }
+        report.push("    ligne ${i + 1} attendue : $expected")
+        report.push("    ligne ${i + 1} obtenue  : $obtained")
+        shown += 1
+        if shown == SHOWN_LINES { break }
+    }
+    report
+}
+
+@derive(Copy)
+struct Tally { files: u64 = 0, bad_files: u64 = 0, cases: u64 = 0, bad_cases: u64 = 0 }
+
+fn replay_file(w: Wires, file: str, mut tally: Tally) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    tally.files += 1
+    let cases = cases_of(std.sys.Fs.read_text("$DIR/scenarios/$file.jsonl")?)
+    let path = "$DIR/recordings/$file.txt"
+    if !std.sys.Fs.exists(path)? {
+        tally.bad_files += 1
+        tally.cases += cases.len()
+        tally.bad_cases += cases.len()
+        say("échec $file : enregistrement manquant")?
+        return
+    }
+    let want = recorded(std.sys.Fs.read_text(path)?)
+    let bad: u64 = 0
+    let report: Vec<str> = []
+    for c in cases {
+        let got = play(w, file, c)
+        let found: Vec<str> = match want.remove(c.name.clone()) {
+            .Some(lines) => differences(c.name, lines, got)
+            .None => ["  cas ${c.name} : absent de l'enregistrement"]
+        }
+        if found.is_empty() { continue }
+        if bad < SHOWN_CASES { report.append_move(move found) }
+        bad += 1
+    }
+    for name in want.keys_view() {
+        if bad < SHOWN_CASES { report.push("  cas $name : absent des scénarios") }
+        bad += 1
+    }
+    tally.cases += cases.len()
+    tally.bad_cases += bad
+    if bad == 0 {
+        say("ok $file ${cases.len()} cas")?
+    } else {
+        tally.bad_files += 1
+        say("échec $file : $bad cas sur ${cases.len()}")?
+        for line in report { say(line)? }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = "$line\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(text))?
+}
+
+/// The names of the scenario files, without their extension, sorted.
+fn scenario_files(prefix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$DIR/scenarios")? {
+        if entry.name.ends_with(".jsonl") && entry.name.starts_with(prefix) {
+            names.push(entry.name[0..entry.name.len() - 6].clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+fn replay(w: Wires, prefix: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let tally = Tally {}
+    for file in scenario_files(prefix)? { replay_file(w, file, mut tally)? }
+    say("total : ${tally.cases - tally.bad_cases} cas sur ${tally.cases}, ${tally.files - tally.bad_files} fichiers sur ${tally.files}")?
+    if tally.files > 0 && tally.bad_cases == 0 && tally.bad_files == 0 { 0 } else { 1 }
+}
+
+fn show(w: Wires, file: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    for c in cases_of(std.sys.Fs.read_text("$DIR/scenarios/$file.jsonl")?) {
+        if c.name == name {
+            for line in play(w, file, c) { say(line)? }
+            return 0
+        }
+    }
+    say("pas de cas $name dans $file")?
+    1
+}
+
+fn run_command(w: Wires, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
+    try {
+        if command == "replay" && args.len() <= 2 {
+            replay(w, if args.len() == 2 { args[1].clone() } else { "" })?
+        } else if command == "show" && args.len() == 3 {
+            show(w, args[1], args[2])?
+        } else {
+            std.sys.Stdio.eprintln("usage: bench.main -- replay [prefix] | show <file> <case>")
+            2
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bench: $path: $kind")
+            2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bench: a file is not UTF-8")
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        with_workers(args)
+    }
+}

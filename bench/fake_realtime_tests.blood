@@ -1,0 +1,73 @@
+namespace bench
+
+fn outbox(r: FakeRealtime) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in r.out {
+        match x {
+            .Event { event } => out.push(compact(event))
+            .Close => out.push("close")
+        }
+    }
+    out
+}
+
+fn command(mut r: FakeRealtime, text: str) { r.receive(parse(text)) }
+
+test "a ping is answered unless the server stops answering" {
+    let r = FakeRealtime {}
+    command(mut r, r#"{"type":"bridge.ping"}"#)
+    r.answers_pings = false
+    command(mut r, r#"{"type":"bridge.ping"}"#)
+    assert outbox(r) == [r#"{"type":"bridge.pong"}"#]
+    assert r.received.len() == 2
+}
+
+test "an extra field or an unknown command closes the call" {
+    let r = FakeRealtime {}
+    command(mut r, r#"{"type":"input_audio_buffer.commit","x":1}"#)
+    assert r.refused == [r#""input_audio_buffer.commit": Unsupported"#]
+    assert outbox(r) == [r#"{"type":"bridge.error","message":"Unsupported"}"#, "close"]
+    command(mut r, r#"{"a":1}"#)
+    assert r.refused[1] == "null: malformed command"
+}
+
+test "a truncate past the sound sent is refused and leaves the call open" {
+    let r = FakeRealtime {}
+    r.speak("r1", "Oui", 100)
+    r.out.clear()
+    command(mut r, r#"{"type":"conversation.item.truncate","item_id":"speech-r1","content_index":0,"audio_end_ms":100}"#)
+    assert r.refused.is_empty()
+    command(mut r, r#"{"type":"conversation.item.truncate","item_id":"speech-r1","content_index":0,"audio_end_ms":101}"#)
+    assert outbox(r) == [r#"{"type":"bridge.error","message":"Invalid playback position","fatal":false}"#]
+}
+
+test "one response at a time, once per heard input" {
+    let r = FakeRealtime {}
+    command(mut r, r#"{"type":"bridge.respond","item_id":"a"}"#)
+    assert r.refused == [r#""bridge.respond": Unknown or already answered input"#]
+    r.hear("a", .Some("Bonjour"))
+    r.hear("b", .Some("Salut"))
+    command(mut r, r#"{"type":"bridge.respond","item_id":"a"}"#)
+    command(mut r, r#"{"type":"bridge.respond","item_id":"b"}"#)
+    assert r.refused[1] == r#""bridge.respond": a response is already active"#
+}
+
+test "a delegated call takes one result, then one response" {
+    let r = FakeRealtime {}
+    r.delegate("r1", "c1", "Météo ?")
+    command(mut r, r#"{"type":"bridge.respond","call_id":"c1"}"#)
+    command(mut r, r#"{"type":"bridge.result","call_id":"c1","status":"completed","answer":"Beau"}"#)
+    command(mut r, r#"{"type":"bridge.respond","call_id":"c1"}"#)
+    command(mut r, r#"{"type":"bridge.result","call_id":"c1","status":"completed","answer":"Beau"}"#)
+    assert r.refused == [r#""bridge.respond": Function result is not ready"#, r#""bridge.result": Invalid function result"#]
+}
+
+test "a failed transcription is removed, and microphone audio has whole samples" {
+    let r = FakeRealtime {}
+    r.hear("a", .None)
+    assert r.out.len() == 4
+    command(mut r, r#"{"type":"input_audio_buffer.append","audio":"AAA="}"#)
+    assert r.refused.is_empty()
+    command(mut r, r#"{"type":"input_audio_buffer.append","audio":"AA=="}"#)
+    assert r.refused == [r#""input_audio_buffer.append": Invalid microphone audio"#]
+}

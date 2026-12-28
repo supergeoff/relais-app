@@ -1,0 +1,22 @@
+namespace bench
+
+test "the hash is FNV-1a 64 with the length" {
+    assert hash(std.bytes.of_str("")) == "0:cbf29ce484222325"
+    assert hash(std.bytes.of_str("a")) == "1:af63dc4c8601ec8c"
+}
+
+test "the noise is xorshift32" {
+    let g = Noise.new(1)
+    assert g.next() == 270369
+    assert g.next() == 67634689
+}
+
+test "only version 4 UUIDs are hidden" {
+    assert clean_uuids("a 0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90 b") == "a <uuid> b"
+    assert clean_uuids("0b6f7c2e-3d1a-1f57-9a0e-2c5d8b1e4a90") == "0b6f7c2e-3d1a-1f57-9a0e-2c5d8b1e4a90"
+}
+
+test "JSON keeps its order, its numbers and writes strings as kotlinx does" {
+    assert compact(parse(r#"{"b": 1.50, "a": [true, null, "é/\u0001"]}"#)) == r#"{"b":1.50,"a":[true,null,"é/\u0001"]}"#
+    assert compact(with(parse(r#"{"a":1,"b":2}"#), "a", jnum(3))) == r#"{"a":3,"b":2}"#
+}

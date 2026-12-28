@@ -1,0 +1,418 @@
+/// The port of `FakeWebUi`: an Open WebUI with its chats in memory.
+namespace bench
+
+pub struct Chat {
+    pub title: str
+    pub messages: Map<str, std.json.Value> = Map.new()
+    pub current: Option<str> = .None
+    pub updated_at: i64 = 0
+    pub last_read_at: i64 = 0
+    pub runs: Vec<str> = []
+}
+
+pub struct Response { pub status: u64, pub body: str }
+
+pub struct FakeWebUi {
+    pub chats: Map<str, Chat> = Map.new()
+    /// Paths that answer 500.
+    pub failing: Vec<str> = []
+    pub models: str = "[\"m\"]"
+    pub cancel_works: bool = true
+    pub resolve_status: u64 = 200
+    /// The list of chats answers 500, the chats themselves do not.
+    pub list_fails: bool = false
+    /// Chats the list leaves out.
+    pub unlisted: Vec<str> = []
+}
+
+fn reply(status: u64, body: str) -> Option<Response> { .Some(Response { status, body: body.clone() }) }
+
+/// The chat that holds this message.
+fn owner(f: FakeWebUi, message_id: str) -> Option<str> {
+    for id in f.chats.keys_view() {
+        if f.chats.get_view(id) is .Some(chat) {
+            if chat.messages.contains(message_id) { return .Some(id.clone()) }
+        }
+    }
+    .None
+}
+
+fn message_of(f: FakeWebUi, message_id: str) -> Option<std.json.Value> {
+    let chat_id = owner(f, message_id)?
+    let chat = f.chats.get_view(chat_id)?
+    chat.messages.lookup(message_id)
+}
+
+/// The id of the last message of a chat; nothing for a chat that does not exist or has none.
+pub fn FakeWebUi.last_message(f: FakeWebUi, chat_id: str) -> Option<str> {
+    let chat = f.chats.get_view(chat_id)?
+    let keys = chat.messages.keys_view()
+    if keys.len() == 0 { return .None }
+    .Some(keys[keys.len() - 1].clone())
+}
+
+fn take_chat(mut f: FakeWebUi, id: str, title: str) -> Chat {
+    match f.chats.remove(id.clone()) {
+        .Some(chat) => move chat
+        .None => Chat { title: title.clone() }
+    }
+}
+
+/// Puts a chat back; the list is read by sorted ids, so the place it takes does not matter.
+fn keep(mut f: FakeWebUi, id: str, move chat: Chat) { f.chats.insert(id.clone(), move chat) }
+
+pub fn FakeWebUi.seed(mut f: FakeWebUi, id: str, busy: bool) {
+    let chat = Chat { title: "Seeded" }
+    chat.messages.insert("old", parse(r#"{"id":"old","parentId":null,"role":"user","content":"Earlier"}"#))
+    chat.current = .Some("old")
+    if busy {
+        chat.messages.insert("other", parse(r#"{"id":"other","parentId":"old","role":"assistant","content":"","done":false}"#))
+        chat.current = .Some("other")
+        chat.runs.push("elsewhere")
+    }
+    keep(mut f, id, move chat)
+}
+
+/// A chat whose answer stopped on these tool calls.
+pub fn FakeWebUi.block(mut f: FakeWebUi, chat_id: str, calls: std.json.Value, message_id: str, title: str, updated_at: i64) {
+    let chat = take_chat(mut f, chat_id, title)
+    chat.title = title.clone()
+    chat.updated_at = updated_at
+    let text = "{\"id\":\"$message_id\",\"parentId\":null,\"role\":\"assistant\",\"done\":false,\"output\":${compact(calls)}}"
+    chat.messages.insert(message_id.clone(), parse(text))
+    chat.current = .Some(message_id.clone())
+    keep(mut f, chat_id, move chat)
+}
+
+pub struct Answered {
+    pub text: str
+    pub updated_at: i64
+    pub asked_at: i64
+    pub last_read_at: i64
+    pub message_id: str
+    pub done: bool
+    pub error: bool
+    pub title: str
+    pub spoken: bool
+    /// What was spoken announced a delegated work: its answer came after.
+    pub delegated: bool
+}
+
+/// A chat that ends on an answer to a question.
+pub fn FakeWebUi.answered(mut f: FakeWebUi, chat_id: str, a: Answered) {
+    let chat = take_chat(mut f, chat_id, a.title)
+    chat.updated_at = a.updated_at
+    chat.last_read_at = a.last_read_at
+    let id = a.message_id.clone()
+    chat.messages.insert("u-$id", parse("{\"id\":\"u-$id\",\"parentId\":null,\"role\":\"user\",\"content\":\"Q\",\"timestamp\":${a.asked_at}}"))
+    let failure = if a.error { r#","error":{"content":"x"}"# } else { "" }
+    let call = if a.delegated { r#","function_call_id":"f""# } else { "" }
+    let speech: str = ""
+    if a.spoken {
+        speech.push(r#","meta":{"voice":{"speech":[{"item_id":"i","transcript":"Done"}]"#)
+        speech.push(call)
+        speech.push("}}")
+    }
+    let done = if a.done { "true" } else { "false" }
+    let message = "{\"id\":\"$id\",\"parentId\":\"u-$id\",\"role\":\"assistant\",\"done\":$done,\"content\":${q(a.text)}$failure$speech}"
+    chat.messages.insert(id.clone(), parse(message))
+    chat.current = .Some(id)
+    keep(mut f, chat_id, move chat)
+}
+
+pub fn FakeWebUi.delete(mut f: FakeWebUi, chat_id: str) { let _ = f.chats.remove(chat_id.clone()) }
+
+fn waits(chat: Chat) -> bool {
+    for id in chat.messages.keys_view() {
+        if chat.messages.get_view(id) is .Some(message) {
+            if message.get_view("output") is .Some(output) {
+                let text = compact(output)
+                if text.contains("\"pending\"") || text.contains("\"requires_approval\"") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Sets these fields of a message. False when there is no such message.
+fn change(mut f: FakeWebUi, message_id: str, fields: std.json.Value) -> bool {
+    let .Some(chat_id) = owner(f, message_id) else { return false }
+    let chat = take_chat(mut f, chat_id, "")
+    let message = chat.messages.lookup(message_id) ?? .Null
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() { message = with(message, keys[i], values[i]) }
+    }
+    chat.messages.insert(message_id.clone(), move message)
+    keep(mut f, chat_id, move chat)
+    true
+}
+
+fn set_runs(mut f: FakeWebUi, message_id: str, move runs: Vec<str>) {
+    let .Some(chat_id) = owner(f, message_id) else { return }
+    let chat = take_chat(mut f, chat_id, "")
+    chat.runs = move runs
+    keep(mut f, chat_id, move chat)
+}
+
+fn settle(mut f: FakeWebUi, message_id: str) { set_runs(mut f, message_id, []) }
+
+pub fn FakeWebUi.finish(mut f: FakeWebUi, message_id: str, text: str) {
+    let _ = change(mut f, message_id, parse("{\"done\":true,\"content\":${q(text)},\"output\":[]}"))
+    settle(mut f, message_id)
+}
+
+/// A tool call in the answer: running when `completed` has no result yet, or waiting when `pending`.
+pub fn FakeWebUi.tool(mut f: FakeWebUi, message_id: str, status: str) {
+    let _ = change(mut f, message_id, parse("{\"output\":[{\"type\":\"function_call\",\"call_id\":\"t\",\"name\":\"x\",\"status\":\"$status\"}]}"))
+    if status == "pending" { settle(mut f, message_id) }
+}
+
+/// The tool runs again after the approval.
+pub fn FakeWebUi.resume(mut f: FakeWebUi, message_id: str) {
+    f.tool(message_id, "completed")
+    set_runs(mut f, message_id, ["resumed"])
+}
+
+/// Finishes with the whole output of the chat model: its tool calls and its text.
+pub fn FakeWebUi.answer(mut f: FakeWebUi, message_id: str, text: str, output: std.json.Value) {
+    let _ = change(mut f, message_id, parse("{\"done\":true,\"content\":${q(text)},\"output\":${compact(output)}}"))
+    settle(mut f, message_id)
+}
+
+/// The work disappears without finishing.
+pub fn FakeWebUi.stall(mut f: FakeWebUi, message_id: str) { settle(mut f, message_id) }
+
+/// The reply to one request. Nothing when the original threw: the connection is then lost.
+pub fn FakeWebUi.dispatch(mut f: FakeWebUi, method: str, target: str, body: str) -> Option<Response> {
+    let path: str = target.split("?")[0].clone()
+    for prefix in f.failing {
+        if path.starts_with(prefix) { return reply(500, "{}") }
+    }
+    let sent: Option<std.json.Value> = .None
+    if !body.is_empty() {
+        let parsed = parse(body)
+        if !(parsed is .Object { .. }) { return .None }
+        sent = .Some(move parsed)
+    }
+    let rest = if path.starts_with("/api/v1/chats/") { path["/api/v1/chats/".len()..].clone() } else { path.clone() }
+    let parts = rest.split("/")
+    if path == "/api/v1/activity/waiting" { return waiting(f) }
+    if path == "/api/models" { return reply(200, r#"{"data":[{"id":"m"}]}"#) }
+    if path == "/api/v1/users/user/settings" { return reply(200, r#"{"ui":{"autoTags":false}}"#) }
+    if path == "/api/config" { return reply(200, r#"{"features":{}}"#) }
+    if path == "/api/v1/auths/" { return reply(200, r#"{"name":"Ann","role":"user"}"#) }
+    if path == "/api/v1/system_model/title/completions" {
+        return reply(200, r#"{"choices":[{"message":{"content":"{\"title\":\"Sky\"}"}}]}"#)
+    }
+    if path == "/api/v1/chats/" && f.list_fails { return reply(500, "{}") }
+    if path == "/api/v1/chats/" { return listed(f) }
+    if path == "/api/v1/chats/new" { return new_chat(mut f, sent) }
+    if path == "/api/chat/completions" { return complete(mut f, sent) }
+    if path.ends_with("/runs/cancel") { return cancel_runs(mut f, parts[0]) }
+    if parts.len() == 3 && parts[1] == "messages" { return add_meta(mut f, parts[2], sent) }
+    if !f.chats.contains(parts[0].clone()) { return reply(401, "{}") }
+    if parts.len() == 4 && parts[3] == "resolve" { return resolve_call(mut f, parts[2], sent) }
+    match sent {
+        .Some(object) => {
+            let chat = take_chat(mut f, parts[0], "")
+            let merged = merge(mut chat, get(object, "chat"))
+            keep(mut f, parts[0], move chat)
+            if merged { reply(200, "{}") } else { .None }
+        }
+        .None => read_chat(f, parts[0])
+    }
+}
+
+fn waiting(f: FakeWebUi) -> Option<Response> {
+    let ids: Vec<str> = []
+    for id in f.chats.keys_view() {
+        if f.chats.get_view(id) is .Some(chat) {
+            if waits(chat) { ids.push(id.clone()) }
+        }
+    }
+    ids.sort()
+    let items: Vec<str> = []
+    for id in ids { items.push("{\"id\":${q(id)}}") }
+    reply(200, "{\"items\":[${std.text.join(items, ",")}]}")
+}
+
+fn listed(f: FakeWebUi) -> Option<Response> {
+    let ids: Vec<str> = []
+    for id in f.chats.keys_view() {
+        if !f.unlisted.contains(id.clone()) { ids.push(id.clone()) }
+    }
+    ids.sort()
+    let items: Vec<str> = []
+    for id in ids {
+        if f.chats.get_view(id) is .Some(chat) {
+            let updated: i64 = if chat.updated_at > 0 { chat.updated_at } else { 1700000000 }
+            items.push("{\"id\":${q(id)},\"title\":${q(chat.title)},\"updated_at\":$updated,\"last_read_at\":${chat.last_read_at}}")
+        }
+    }
+    reply(200, "[${std.text.join(items, ",")}]")
+}
+
+fn new_chat(mut f: FakeWebUi, sent: Option<std.json.Value>) -> Option<Response> {
+    let .Some(object) = sent else { return .None }
+    let id = "chat${f.chats.len() + 1}"
+    let chat = Chat { title: "New Chat" }
+    let merged = merge(mut chat, get(object, "chat"))
+    keep(mut f, id, move chat)
+    if merged { reply(200, "{\"id\":\"$id\"}") } else { .None }
+}
+
+fn merge(mut chat: Chat, sent: std.json.Value) -> bool {
+    if !(sent is .Object { .. }) { return false }
+    if sent.get_view("title") is .Some(title) {
+        if !(title is .Object { .. } || title is .List { .. }) { chat.title = content(title) }
+    }
+    let history = get(sent, "history")
+    if !(history is .Object { .. }) { return true }
+    if !(get(history, "messages") is .Object { .. }) { return false }
+    if get(history, "messages") is .Object { keys, values } {
+        for i in 0..keys.len() { chat.messages.insert(keys[i].clone(), values[i].clone()) }
+    }
+    if !has(history, "currentId") { return false }
+    chat.current = .Some(content(get(history, "currentId")))
+    true
+}
+
+fn complete(mut f: FakeWebUi, sent: Option<std.json.Value>) -> Option<Response> {
+    let .Some(body) = sent else { return .None }
+    let chat_id = content(get(body, "chat_id"))
+    let question = get(body, "user_message")
+    if !f.chats.contains(chat_id.clone()) || !has(body, "id") || !has(question, "content") { return .None }
+    let chat = take_chat(mut f, chat_id, "")
+    let id = content(get(body, "id"))
+    let parent = if has(question, "id") { compact(get(question, "id")) } else { "null" }
+    chat.messages.insert(id.clone(), parse("{\"id\":\"$id\",\"parentId\":$parent,\"role\":\"assistant\",\"content\":\"\",\"done\":false,\"model\":\"m\"}"))
+    chat.current = .Some(id.clone())
+    chat.runs.push("run-$id")
+    keep(mut f, chat_id, move chat)
+    reply(200, "{\"status\":true,\"run_ids\":[\"run-$id\"]}")
+}
+
+fn cancel_runs(mut f: FakeWebUi, chat_id: str) -> Option<Response> {
+    if f.cancel_works {
+        if !f.chats.contains(chat_id.clone()) { return .None }
+        let unfinished: Vec<str> = []
+        if f.chats.get_view(chat_id) is .Some(chat) {
+            for id in chat.messages.keys_view() {
+                if chat.messages.get_view(id) is .Some(message) {
+                    if compact(get(message, "done")) == "false" { unfinished.push(id.clone()) }
+                }
+            }
+        }
+        for id in unfinished {
+            let _ = change(mut f, id, parse(r#"{"done":true,"output":[{"type":"message","status":"incomplete","content":[]}]}"#))
+        }
+        let chat = take_chat(mut f, chat_id, "")
+        chat.runs = []
+        keep(mut f, chat_id, move chat)
+    }
+    reply(200, "{}")
+}
+
+fn add_meta(mut f: FakeWebUi, message_id: str, sent: Option<std.json.Value>) -> Option<Response> {
+    let .Some(body) = sent else { return .None }
+    let .Some(message) = message_of(f, message_id) else { return .None }
+    let meta = get(message, "meta")
+    if !(meta is .Object { .. }) { meta = parse("{}") }
+    if body is .Object { keys, values } {
+        for i in 0..keys.len() { meta = with(meta, keys[i], values[i]) }
+    }
+    let fields = with(parse("{}"), "meta", meta)
+    let _ = change(mut f, message_id, fields)
+    reply(200, "{}")
+}
+
+fn resolve_call(mut f: FakeWebUi, message_id: str, sent: Option<std.json.Value>) -> Option<Response> {
+    if sent is .None { return .None }
+    if f.resolve_status == 200 {
+        let .Some(message) = message_of(f, message_id) else { return .None }
+        if !has(message, "output") { return .None }
+        let output = compact(get(message, "output")).replace("\"pending\"", "\"completed\"")
+            .replace("\"requires_approval\"", "\"completed\"")
+        let fields = with(parse("{}"), "output", parse(output))
+        let _ = change(mut f, message_id, fields)
+    }
+    reply(f.resolve_status, "{}")
+}
+
+fn read_chat(f: FakeWebUi, chat_id: str) -> Option<Response> {
+    let chat = f.chats.get_view(chat_id)?
+    let messages: Vec<str> = []
+    for id in chat.messages.keys_view() {
+        if chat.messages.get_view(id) is .Some(message) { messages.push("${q(id)}:${compact(message)}") }
+    }
+    let runs: Vec<str> = []
+    for run in chat.runs { runs.push(q(run)) }
+    let current = match chat.current {
+        .Some(c) => q(c)
+        .None => "null"
+    }
+    let history = "{\"currentId\":$current,\"messages\":{${std.text.join(messages, ",")}}}"
+    reply(200, "{\"id\":\"$chat_id\",\"title\":${q(chat.title)},\"updated_at\":${chat.updated_at},\"run_ids\":[${std.text.join(runs, ",")}],\"chat\":{\"models\":${f.models},\"history\":$history}}")
+}
+
+/// The id that an operation names: `@chat` stands for the last message of that chat.
+fn message_named(f: FakeWebUi, name: str) -> str {
+    if !name.starts_with("@") { return name.clone() }
+    f.last_message(name[1..]) ?? name.clone()
+}
+
+/// What changes the fake server, the same words for `webui` and `phone`. False for another word.
+pub fn FakeWebUi.apply(mut f: FakeWebUi, op: std.json.Value) -> bool {
+    let word = s(op, 0)
+    let o = at(op, 2)
+    if word == "seed" {
+        f.seed(s(op, 1), b(op, 2))
+    } else if word == "block" {
+        let message = if has(o, "message") { content(get(o, "message")) } else { "m-${s(op, 1)}" }
+        let title = if has(o, "title") { content(get(o, "title")) } else { "Seeded" }
+        f.block(s(op, 1), get(o, "calls"), message, title, num_of(get(o, "updated")))
+    } else if word == "answered" {
+        let updated = num_of(get(o, "updated"))
+        f.answered(s(op, 1), Answered {
+            text: content(get(o, "text")),
+            updated_at: updated,
+            asked_at: if has(o, "asked") { num_of(get(o, "asked")) } else { updated - 5 },
+            last_read_at: num_of(get(o, "read")),
+            message_id: if has(o, "message") { content(get(o, "message")) } else { "m-${s(op, 1)}" },
+            done: content(get(o, "done")) != "false",
+            error: flag_of(get(o, "error")),
+            title: if has(o, "title") { content(get(o, "title")) } else { "Seeded" },
+            spoken: flag_of(get(o, "spoken")),
+            delegated: flag_of(get(o, "delegated")),
+        })
+    } else if word == "delete" {
+        f.delete(s(op, 1))
+    } else if word == "finish" {
+        f.finish(message_named(f, s(op, 1)), s(op, 2))
+    } else if word == "tool" {
+        f.tool(message_named(f, s(op, 1)), s(op, 2))
+    } else if word == "resume" {
+        f.resume(message_named(f, s(op, 1)))
+    } else if word == "answer" {
+        f.answer(message_named(f, s(op, 1)), s(op, 2), at(op, 3))
+    } else if word == "stall" {
+        f.stall(message_named(f, s(op, 1)))
+    } else if word == "fail" {
+        f.failing.push(s(op, 1))
+    } else if word == "unfail" {
+        f.failing.clear()
+    } else if word == "list_fails" {
+        f.list_fails = b(op, 1)
+    } else if word == "unlisted" {
+        f.unlisted.push(s(op, 1))
+    } else if word == "resolve_status" {
+        f.resolve_status = u(op, 1)
+    } else if word == "cancel_works" {
+        f.cancel_works = b(op, 1)
+    } else if word == "models" {
+        f.models = compact(at(op, 1))
+    } else {
+        return false
+    }
+    true
+}

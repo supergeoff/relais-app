@@ -1,0 +1,339 @@
+/// The port of `FakeRealtime`: the server's side of one call, without a socket.
+namespace bench
+
+/// What the server does towards the client, in order.
+pub enum FromServer { Event { event: std.json.Value }, Close }
+
+pub struct FakeRealtime {
+    /// Every command received, `bridge.ping` included.
+    pub received: Vec<std.json.Value> = []
+    pub refused: Vec<str> = []
+    pub answers_pings: bool = true
+    /// What is to be delivered to the client; its owner empties it.
+    pub out: Vec<FromServer> = []
+    priv transcripts: Set<str> = Set.new()
+    priv requested: Set<str> = Set.new()
+    priv responses: Set<str> = Set.new()
+    priv finished: Set<str> = Set.new()
+    priv functions: Set<str> = Set.new()
+    priv animation_calls: Map<str, str> = Map.new()
+    priv animation_responses: Set<str> = Set.new()
+    priv results: Set<str> = Set.new()
+    /// Samples sent per item and content index.
+    priv audio: Map<str, i64> = Map.new()
+    priv active: bool = false
+}
+
+pub fn event(kind: str) -> std.json.Value { with(parse("{}"), "type", jstr(kind)) }
+
+fn value(v: std.json.Value, name: str) -> str { content(get(v, name)) }
+
+/// The units of a text as Kotlin counts them.
+fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+pub fn pcm_of(command: std.json.Value) -> Option<Vec<u8>> {
+    let audio = value(command, "audio")
+    match (try std.enc.base64_decode_vec(std.bytes.of_str(audio), .Standard)) {
+        .Ok(bytes) => .Some(move bytes)
+        .Err(_) => .None
+    }
+}
+
+/// The server closes the call after any error it does not mark as harmless.
+fn is_fatal(e: std.json.Value) -> bool { compact(get(e, "fatal")) != "false" }
+
+pub fn FakeRealtime.emit(mut r: FakeRealtime, e: std.json.Value) {
+    let kind = value(e, "type")
+    if kind == "conversation.item.input_audio_transcription.completed" {
+        if !value(e, "transcript").trim().is_empty() { let _ = r.transcripts.insert(value(e, "item_id")) }
+    } else if kind == "response.created" {
+        let _ = r.responses.insert(value(get(e, "response"), "id"))
+        r.active = true
+    } else if kind == "response.done" {
+        let _ = r.finished.insert(value(get(e, "response"), "id"))
+        r.active = false
+    } else if kind == "response.output_item.done" {
+        let item = get(e, "item")
+        if value(item, "name") == "play_animation" {
+            r.animation_calls.insert(value(item, "call_id"), value(e, "response_id"))
+            let _ = r.animation_responses.insert(value(e, "response_id"))
+        } else {
+            let _ = r.functions.insert(value(item, "call_id"))
+        }
+    } else if kind == "response.output_audio.delta" {
+        let key = "${value(e, "item_id")} ${value(e, "content_index")}"
+        let delta = value(e, "delta")
+        let size = match (try std.enc.base64_decode_vec(std.bytes.of_str(delta), .Standard)) {
+            .Ok(bytes) => bytes.len()
+            .Err(_) => 0
+        }
+        let sent = r.audio.lookup(key.clone()) ?? 0
+        r.audio.insert(key, sent + (size / 2).to_i64())
+    }
+    r.out.push(.Event { event: e.clone() })
+    if kind == "bridge.error" && is_fatal(e) { r.out.push(.Close) }
+}
+
+pub fn FakeRealtime.receive(mut r: FakeRealtime, command: std.json.Value) {
+    r.received.push(command.clone())
+    if compact(command) == r#"{"type":"bridge.ping"}"# {
+        if r.answers_pings { r.out.push(.Event { event: event("bridge.pong") }) }
+        return
+    }
+    let problem = match check(mut r, command) {
+        .Some(found) => move found
+        .None => "malformed command"
+    }
+    if problem.is_empty() { return }
+    let kind = if has(command, "type") { compact(get(command, "type")) } else { "null" }
+    r.refused.push("$kind: $problem")
+    let error = with(event("bridge.error"), "message", jstr(problem))
+    // The one refusal that leaves the call open.
+    if kind == "\"conversation.item.truncate\"" { error = with(error, "fatal", jbool(false)) }
+    r.emit(error)
+}
+
+/// The keys are exactly `type` and these.
+fn shaped(command: std.json.Value, fields: Vec<str>) -> bool {
+    let .Object { keys, .. } = command else { return false }
+    let distinct: Set<str> = Set.new()
+    for i in 0..keys.len() { let _ = distinct.insert(keys[i].clone()) }
+    if distinct.len() != fields.len() + 1 || !distinct.contains("type") { return false }
+    for name in fields {
+        if !distinct.contains(name.clone()) { return false }
+    }
+    true
+}
+
+/// A string field; nothing when the original threw.
+fn string(command: std.json.Value, name: str) -> Option<str> {
+    if get(command, name) is .Str { value } { return .Some(value.clone()) }
+    .None
+}
+
+fn integer(command: std.json.Value, name: str) -> Option<i64> {
+    let field = get(command, name)
+    if field is .Str { .. } { return .None }
+    let n: Option<i64> = try std.num.parse_i64(content(field))
+    n
+}
+
+fn verdict(valid: bool, problem: str) -> Option<str> {
+    if valid { .Some("") } else { .Some(problem.clone()) }
+}
+
+/// Empty when accepted, the problem when refused, nothing when the command is malformed.
+fn check(mut r: FakeRealtime, command: std.json.Value) -> Option<str> {
+    let kind = string(command, "type")?
+    if kind == "input_audio_buffer.append" {
+        let size: u64 = 0
+        if shaped(command, ["audio"]) { size = pcm_of(command)?.len() }
+        return verdict(size != 0 && size <= 48000 && size % 2 == 0, "Invalid microphone audio")
+    }
+    if kind == "input_audio_buffer.commit" || kind == "input_audio_buffer.clear" {
+        return verdict(shaped(command, []), "Unsupported")
+    }
+    if kind == "response.cancel" {
+        let known = if shaped(command, ["response_id"]) { r.responses.contains(string(command, "response_id")?) } else { false }
+        return verdict(known, "Unknown response")
+    }
+    if kind == "conversation.item.truncate" { return check_truncate(r, command) }
+    if kind == "bridge.context" {
+        let valid = shaped(command, ["messages"]) && history(command)?
+        return verdict(valid, "Invalid call history")
+    }
+    if kind == "bridge.animation.result" {
+        let valid = false
+        if shaped(command, ["call_id", "status"]) {
+            let status = string(command, "status")?
+            if status == "started" || status == "busy" || status == "unavailable" || status == "cancelled" {
+                valid = r.animation_calls.remove(string(command, "call_id")?).is_some()
+            }
+        }
+        return verdict(valid, "Invalid animation result")
+    }
+    if kind == "bridge.animation.respond" {
+        let id: str = ""
+        if shaped(command, ["response_id"]) { id = string(command, "response_id")? }
+        let waited = false
+        for call in r.animation_calls.keys_view() {
+            if (r.animation_calls.lookup(call.clone()) ?? "") == id { waited = true }
+        }
+        if r.finished.contains(id.clone()) && !waited && r.animation_responses.remove(id) { return .Some(start(mut r)) }
+        return .Some("Animation response is not ready")
+    }
+    if kind == "bridge.result" { return check_result(mut r, command) }
+    if kind == "bridge.respond" {
+        if shaped(command, ["item_id"]) {
+            let id = string(command, "item_id")?
+            if r.transcripts.contains(id.clone()) && r.requested.insert(id) { return .Some(start(mut r)) }
+            return .Some("Unknown or already answered input")
+        }
+        if shaped(command, ["call_id"]) {
+            if r.results.remove(string(command, "call_id")?) { return .Some(start(mut r)) }
+            return .Some("Function result is not ready")
+        }
+        return .Some("Unsupported call command")
+    }
+    if kind == "bridge.status" && shaped(command, ["status"]) {
+        let status = string(command, "status")?
+        if status == "working" || status == "approval" || status == "deferred" { return .Some(start(mut r)) }
+    }
+    .Some("Unsupported call command")
+}
+
+fn check_truncate(r: FakeRealtime, command: std.json.Value) -> Option<str> {
+    let valid = false
+    if shaped(command, ["item_id", "content_index", "audio_end_ms"]) {
+        let key = "${string(command, "item_id")?} ${integer(command, "content_index")?}"
+        if r.audio.lookup(key) is .Some(samples) {
+            let end = integer(command, "audio_end_ms")?
+            valid = end >= 0 && end <= samples * 1000 / 24000
+        }
+    }
+    verdict(valid, "Invalid playback position")
+}
+
+fn check_result(mut r: FakeRealtime, command: std.json.Value) -> Option<str> {
+    let valid = false
+    if shaped(command, ["call_id", "status", "answer"]) {
+        let status = string(command, "status")?
+        if (status == "completed" || status == "failed" || status == "cancelled" || status == "deferred")
+            && utf16_len(string(command, "answer")?) <= 100000 {
+            valid = r.functions.remove(string(command, "call_id")?)
+        }
+    }
+    if valid { let _ = r.results.insert(string(command, "call_id")?) }
+    verdict(valid, "Invalid function result")
+}
+
+fn history(command: std.json.Value) -> Option<bool> {
+    let messages = get(command, "messages")
+    if !(messages is .List { .. }) { return .None }
+    let count: u64 = 0
+    let total: u64 = 0
+    let longest: u64 = 0
+    for message in list(messages) {
+        let .Object { keys, .. } = message else { return .None }
+        if keys.len() != 2 || !has(message, "role") || !has(message, "content") { return .Some(false) }
+        let role = string(message, "role")?
+        if role != "user" && role != "assistant" { return .Some(false) }
+        let size = utf16_len(string(message, "content")?)
+        count += 1
+        total += size
+        longest = std.num.max(longest, size)
+    }
+    .Some(count <= 100 && longest <= 32000 && total <= 64000)
+}
+
+fn start(mut r: FakeRealtime) -> str {
+    if r.active { return "a response is already active" }
+    r.active = true
+    ""
+}
+
+fn about(kind: str, name: str, id: str) -> std.json.Value { with(event(kind), name, jstr(id)) }
+
+pub fn FakeRealtime.started(mut r: FakeRealtime, item_id: str) { r.emit(about("input_audio_buffer.speech_started", "item_id", item_id)) }
+
+pub fn FakeRealtime.stopped(mut r: FakeRealtime, item_id: str) { r.emit(about("input_audio_buffer.speech_stopped", "item_id", item_id)) }
+
+/// As the server does, an empty or failed segment is then removed from the conversation.
+pub fn FakeRealtime.transcribed(mut r: FakeRealtime, item_id: str, text: Option<str>) {
+    match text {
+        .Some(t) => {
+            r.emit(with(about("conversation.item.input_audio_transcription.completed", "item_id", item_id), "transcript", jstr(t)))
+            if t.trim().is_empty() { r.emit(about("conversation.item.deleted", "item_id", item_id)) }
+        }
+        .None => {
+            r.emit(about("conversation.item.input_audio_transcription.failed", "item_id", item_id))
+            r.emit(about("conversation.item.deleted", "item_id", item_id))
+        }
+    }
+}
+
+/// A heard segment. No text is a failed transcription.
+pub fn FakeRealtime.hear(mut r: FakeRealtime, item_id: str, text: Option<str>) {
+    r.started(item_id)
+    r.stopped(item_id)
+    r.transcribed(item_id, text)
+}
+
+pub fn FakeRealtime.created(mut r: FakeRealtime, response_id: str, metadata: Option<(str, str)>) {
+    let response = with(parse("{}"), "id", jstr(response_id))
+    if metadata is .Some(pair) { response = with(response, "metadata", with(parse("{}"), pair.0, jstr(pair.1))) }
+    r.emit(with(event("response.created"), "response", response))
+}
+
+pub fn FakeRealtime.speak(mut r: FakeRealtime, response_id: str, text: str, millis: u64) {
+    let silence: Vec<u8> = Vec.filled(millis * 48, 0u8)
+    let delta = about("response.output_audio.delta", "response_id", response_id)
+    delta = with(delta, "item_id", jstr("speech-$response_id"))
+    delta = with(delta, "content_index", jnum(0))
+    delta = with(delta, "delta", jstr(std.enc.base64_str(silence, .Standard)))
+    r.emit(delta)
+    let said = about("response.output_audio_transcript.done", "response_id", response_id)
+    said = with(said, "item_id", jstr("speech-$response_id"))
+    r.emit(with(said, "transcript", jstr(text)))
+}
+
+struct FunctionCall { name: str, arguments: str }
+
+fn call_function(mut r: FakeRealtime, response_id: str, call_id: str, function: FunctionCall) {
+    let item = with(parse("{}"), "type", jstr("function_call"))
+    item = with(item, "status", jstr("completed"))
+    item = with(item, "name", jstr(function.name))
+    item = with(item, "call_id", jstr(call_id))
+    item = with(item, "arguments", jstr(function.arguments))
+    r.emit(with(about("response.output_item.done", "response_id", response_id), "item", item))
+}
+
+pub fn FakeRealtime.delegate(mut r: FakeRealtime, response_id: str, call_id: str, request: str) {
+    call_function(mut r, response_id, call_id, FunctionCall { name: "generate_chat_completion", arguments: "{\"request\":${q(request)}}" })
+}
+
+pub fn FakeRealtime.gesture(mut r: FakeRealtime, response_id: str, call_id: str) {
+    call_function(mut r, response_id, call_id, FunctionCall { name: "play_animation", arguments: r#"{"name":"wave"}"# })
+}
+
+pub fn FakeRealtime.done(mut r: FakeRealtime, response_id: str, status: str) {
+    let response = with(with(parse("{}"), "id", jstr(response_id)), "status", jstr(status))
+    r.emit(with(event("response.done"), "response", response))
+}
+
+/// The words of a scenario that drive the voice server, the same for `call` and `phone`. False for another word.
+pub fn FakeRealtime.apply(mut r: FakeRealtime, op: std.json.Value) -> bool {
+    let word = s(op, 0)
+    if word == "hear" {
+        r.hear(s(op, 1), sn(op, 2))
+    } else if word == "started" {
+        r.started(s(op, 1))
+    } else if word == "stopped" {
+        r.stopped(s(op, 1))
+    } else if word == "transcribed" {
+        r.transcribed(s(op, 1), sn(op, 2))
+    } else if word == "created" {
+        let metadata: Option<(str, str)> = .None
+        if sn(op, 2) is .Some(key) { metadata = .Some((key.clone(), s(op, 3))) }
+        r.created(s(op, 1), metadata)
+    } else if word == "speak" {
+        r.speak(s(op, 1), s(op, 2), u(op, 3))
+    } else if word == "delegate" {
+        r.delegate(s(op, 1), s(op, 2), s(op, 3))
+    } else if word == "gesture" {
+        r.gesture(s(op, 1), s(op, 2))
+    } else if word == "done" {
+        r.done(s(op, 1), sn(op, 2) ?? "completed")
+    } else if word == "emit" {
+        r.emit(at(op, 1))
+    } else if word == "pings" {
+        r.answers_pings = b(op, 1)
+    } else {
+        return false
+    }
+    true
+}
