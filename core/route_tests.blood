@@ -1,0 +1,175 @@
+namespace core
+
+priv fn handset() -> Output {
+    Output { id: 1, kind: .Phone, address: "", name: "Phone" }
+}
+priv fn buds() -> Output {
+    Output { id: 2, kind: .Earphones, address: "AA", name: "Buds" }
+}
+priv fn wrist() -> Output {
+    Output { id: 3, kind: .Watch, address: "BB", name: "Watch" }
+}
+priv fn chosen(output: Output) -> Option<Chosen> {
+    .Some(Chosen { address: output.address.clone(), name: output.name.clone() })
+}
+priv fn media(move output: Output) -> Route {
+    .On { output }
+}
+
+test "A-197 the badge says the answer when it can" {
+    assert route(.Badge, .None, [handset()], true) == .Badge
+    assert route(.Badge, .None, [handset()], false) == .Silent
+    assert route(.Silent, .None, [handset()], true) == .Silent
+    assert route(.Phone, .None, [handset()], true) == media(handset())
+}
+
+test "A-197 only an answer on the phone has a device" {
+    let answers: Vec<Answer> = [.Silent, .Badge]
+    for answer in answers {
+        assert route(answer, .None, [handset(), wrist(), buds()], false) == .Silent
+        assert route(answer, chosen(buds()), [handset(), buds()], false) == .Silent
+    }
+}
+
+test "A-261 the device is needed as soon as one sound is on the phone" {
+    assert uses_phone(.Phone, .None)
+    assert uses_phone(.Silent, .Phone)
+    assert !uses_phone(.Badge, .Badge)
+    assert !uses_phone(.Silent, .None)
+}
+
+test "A-198 without a choice it is the phone, even with earphones" {
+    assert device_route(.None, [handset(), buds()]) == media(handset())
+    assert device_route(.None, [buds()]) == .Silent
+}
+
+test "A-198 a chosen device is never the phone even with its name" {
+    let headset = Output { id: 2, kind: .Earphones, address: "", name: "Phone" }
+    assert route(.Phone, chosen(headset), [handset(), headset.clone()], false) == media(headset.clone())
+    assert route(.Phone, chosen(headset), [handset()], false) == .Silent
+}
+
+test "A-197 A-198 the chosen device is used, and nothing when it is absent" {
+    assert route(.Phone, chosen(buds()), [handset(), buds()], false) == media(buds())
+    assert route(.Phone, chosen(wrist()), [handset(), buds(), wrist()], false) == media(wrist())
+    assert route(.Phone, chosen(wrist()), [handset(), buds()], false) == .Silent
+}
+
+test "A-199 the chosen device is found by name when its address is hidden" {
+    let hidden = Output { id: 2, kind: .Earphones, address: "", name: "Buds" }
+    assert route(.Phone, chosen(buds()), [handset(), hidden.clone()], false) == media(hidden.clone())
+    let other = Output { id: 2, kind: .Earphones, address: "ZZ", name: "Buds" }
+    assert route(.Phone, chosen(buds()), [handset(), other], false) == .Silent
+    let unaddressed: Option<Chosen> = .Some(Chosen { address: shown_address("XX:XX:XX:XX:EE:FF"), name: "Buds" })
+    assert route(.Phone, unaddressed, [handset(), buds()], false) == media(buds())
+}
+
+priv fn device(id: i32, kind: i32, address: str, watch: bool) -> Device {
+    Device { id, kind, address: address.clone(), name: "d$id", watch }
+}
+
+test "A-200 devices become outputs of the right kind, sorted by id" {
+    let found = outputs([
+        device(9, 8, "BB", true)
+        device(1, 1, "", false)
+        device(2, 2, "", false)
+        device(3, 3, "", false)
+        device(4, 4, "", false)
+        device(5, 22, "", false)
+        device(6, 26, "DD", false)
+        device(7, 23, "EE", false)
+        device(8, 9, "", false)
+    ])
+    let ids: Vec<i32> = []
+    for output in found {
+        ids.push(output.id)
+    }
+    assert ids == [2, 3, 4, 5, 6, 7, 9]
+    assert found[0].kind == .Phone && !found[0].bluetooth
+    for i in 1..6u64 {
+        assert found[i].kind == .Earphones
+    }
+    assert found[6].kind == .Watch && found[6].bluetooth
+}
+
+test "A-200 a call output is left aside and never counts as earphones" {
+    let found = outputs([device(1, 2, "", false), device(2, 7, "AA", false), device(3, 7, "BB", true)])
+    assert found.len() == 1 && found[0].id == 1
+    assert is_bluetooth(7) && is_bluetooth(27) && !is_bluetooth(2)
+}
+
+priv fn listed(kind: i32, address: str, name: str) -> Device {
+    Device { id: 1, kind, address: address.clone(), name: name.clone(), watch: false }
+}
+
+test "A-199 a device is the same by type and address, or by name when an address is hidden" {
+    assert same_device(listed(7, "AA", "Buds"), listed(7, "AA", "Other name"))
+    assert !same_device(listed(7, "AA", "Buds"), listed(7, "BB", "Buds"))
+    assert !same_device(listed(7, "", "d"), listed(2, "", "d"))
+    assert same_device(listed(7, "", "Buds"), listed(7, "AA", "Buds"))
+    assert !same_device(listed(7, "", "Buds"), listed(7, "BB", "Watch"))
+    assert !same_device(listed(7, "AA", "Buds"), listed(7, "", "Watch"))
+}
+
+test "A-193 a route confirmed late is accepted, one never confirmed fails after half a second" {
+    assert routing(false, .None, 0) == .Wait
+    assert routing(false, .Some(false), 200) == .Wait
+    assert routing(false, .Some(true), 499) == .Confirmed
+    assert routing(false, .None, 500) == .Failed
+    assert routing(false, .Some(false), 500) == .Failed
+    assert ROUTE_WAIT_MS == 500
+}
+
+test "A-195 a route changed after confirmation fails at once" {
+    assert routing(true, .Some(false), 0) == .Failed
+    assert routing(true, .None, 9000) == .Confirmed
+}
+
+test "A-193 the leading silence is not heard" {
+    assert heard(100, 480) == 0
+    assert heard(500, 480) == 20
+}
+
+test "A-191 a phone call or a refused focus keeps us silent" {
+    assert may_open(0, 1)
+    let busy: Vec<i32> = [1, 2, 3]
+    for mode in busy {
+        assert !may_open(mode, 1)
+    }
+    assert !may_open(0, 0)
+}
+
+test "A-196 only the device in use can be lost" {
+    assert lost(media(buds()), [2], false)
+    assert lost(media(buds()), [], true)
+    assert !lost(media(buds()), [3], false)
+    assert !lost(media(handset()), [], true)
+    assert !lost(.Silent, [2], true)
+}
+
+priv fn rerouted(steps: Vec<Reroute>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for step in steps {
+        match step {
+            .Tell { silent } => lines.push("tell $silent")
+            .Use { route } => match route {
+                .Silent => lines.push("use silent")
+                .Badge => lines.push("use badge")
+                .On { output } => lines.push("use ${output.name}")
+            }
+        }
+    }
+    lines
+}
+
+test "A-196 a lost device is silenced first" {
+    assert rerouted(reroute(media(buds()), .Silent, true)) == ["tell true", "tell true", "use silent"]
+    assert rerouted(reroute(media(buds()), media(wrist()), true)) == ["tell true", "tell false", "use Watch"]
+}
+
+test "A-196 a change of route is told before it is used" {
+    assert rerouted(reroute(.Silent, media(buds()), false)) == ["tell false", "use Buds"]
+    assert rerouted(reroute(media(buds()), media(buds()), false)).is_empty()
+    assert rerouted(reroute(.Silent, .Badge, false)) == ["tell false", "use badge"]
+    assert rerouted(reroute(.Badge, .Silent, false)) == ["tell true", "use silent"]
+}

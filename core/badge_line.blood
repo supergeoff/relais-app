@@ -11,14 +11,145 @@ pub enum ToBadge {
 
 /// One voice said by the badge. Nothing comes back from it: what it played is told by the clock. The times are
 /// monotonic nanoseconds. What must leave is added to `out`.
-pub struct BadgeLine { priv dead: bool }
+pub struct BadgeLine {
+    priv stream: u32
+    priv seq: i32
+    priv down: call.Downsampler
+    priv codec: link.Adpcm
+    priv block: Vec<i16>
+    priv frames: i64
+    /// When the last frames left, `PACED` at most.
+    priv paced: Vec<i64>
+    priv written: i64
+    priv written_at: i64
+    /// When the badge has played all that was written.
+    priv played_at: i64
+    priv heard: i64
+    /// Something written may still be held by the filter or the block.
+    priv unflushed: bool
+    priv dead: bool
+    priv closed: bool
+}
 
-pub fn BadgeLine.new(stream: u32, first_seq: i32) -> BadgeLine { BadgeLine { dead: false } } // STUB
+priv const MS: i64 = 1000000
+/// How much sound is sent ahead of the clock.
+priv const ADVANCE: i64 = 400 * MS
+/// The badge is heard this long after the first frame: 200 ms of reserve, within 220 ms of speaker wake-up.
+priv const DELAY: i64 = 220 * MS
+/// Once dry for this long, the badge gathers its reserve again.
+priv const DRY: i64 = 200 * MS
+/// With nothing written for this long, the last part of a block is completed with silence and sent.
+priv const FLUSH_AFTER: i64 = 100 * MS
+/// No more than `PACED` frames within `PACE`: the badge has 32 Bluetooth packets for both directions.
+priv const PACE: i64 = 60 * MS
+priv const PACED: u64 = 8
+/// Samples of the voice that make one frame.
+priv const FRAME_SAMPLES: i64 = call.OUTPUT_RATE / 50
+/// Samples of the 16 kHz block of one frame.
+priv const BLOCK_SAMPLES: u64 = 320
+
+priv fn samples(nanos: i64) -> i64 {
+    nanos * call.OUTPUT_RATE / (1000 * MS)
+}
+
+priv fn duration(count: i64) -> i64 {
+    count * 1000 * MS / call.OUTPUT_RATE
+}
+
+pub fn BadgeLine.new(stream: u32, first_seq: i32) -> BadgeLine {
+    BadgeLine {
+        stream
+        seq: first_seq
+        down: call.Downsampler.new()
+        codec: link.Adpcm {}
+        block: []
+        frames: 0
+        paced: []
+        written: 0
+        written_at: 0
+        played_at: 0
+        heard: 0
+        unflushed: false
+        dead: false
+        closed: false
+    }
+}
 /// Bytes that [BadgeLine.write] takes now.
-pub fn BadgeLine.free(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) -> i64 fails { call.LineLost } { fail call.LineLost {} } // STUB
+pub fn BadgeLine.free(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) -> i64 fails { call.LineLost } {
+    if l.dead { fail call.LineLost {} }
+    flush_when_late(mut l, now_ns, mut out)
+    let ahead = if l.written == 0 { 0 } else { std.num.max(l.played_at - DELAY - now_ns, 0) }
+    l.paced.retain { sent => now_ns - sent < PACE }
+    // What waits in the block is at 16 kHz: two samples for three of the voice.
+    let room = (PACED - l.paced.len()).to_i64() * FRAME_SAMPLES - (l.block.len().to_i64() * 3 + 1) / 2
+    std.num.max(std.num.min(samples(ADVANCE - ahead), room), 0) * 2
+}
 /// Samples played since the opening.
-pub fn BadgeLine.position(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) -> i64 fails { call.LineLost } { fail call.LineLost {} } // STUB
-pub fn BadgeLine.write(mut l: BadgeLine, pcm24k: [u8], now_ns: i64, mut out: Vec<ToBadge>) {} // STUB
+pub fn BadgeLine.position(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) -> i64 fails { call.LineLost } {
+    if l.dead { fail call.LineLost {} }
+    flush_when_late(mut l, now_ns, mut out)
+    played(mut l, now_ns)
+}
+pub fn BadgeLine.write(mut l: BadgeLine, pcm24k: [u8], now_ns: i64, mut out: Vec<ToBadge>) {
+    if l.dead || l.closed || pcm24k.len() < 2 { return }
+    let start = if l.written == 0 {
+        now_ns + DELAY
+    } else if now_ns >= l.played_at && now_ns - l.written_at >= DRY {
+        // The badge ran dry, and received nothing for long enough to gather its reserve again.
+        now_ns + DELAY
+    } else {
+        std.num.max(l.played_at, now_ns)
+    }
+    let count = (pcm24k.len() / 2).to_i64()
+    l.played_at = start + duration(count)
+    l.written += count
+    l.written_at = now_ns
+    l.unflushed = true
+    let pcm16k = l.down.convert(pcm24k)
+    send_samples(mut l, pcm16k, now_ns, mut out)
+}
 /// Silences the line for good: its reader then leaves it.
-pub fn BadgeLine.kill(mut l: BadgeLine) {} // STUB
-pub fn BadgeLine.close(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) {} // STUB
+pub fn BadgeLine.kill(mut l: BadgeLine) {
+    l.dead = true
+}
+pub fn BadgeLine.close(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) {
+    if l.closed { return }
+    l.closed = true
+    let cut = l.frames > 0 && played(mut l, now_ns) < l.written
+    let stop: Option<Vec<u8>> = if cut { .Some(link.speaker_stop(l.stream, l.seq)) } else { .None }
+    out.push(.Hush { stream: l.stream, stop })
+}
+
+priv fn played(mut l: BadgeLine, now_ns: i64) -> i64 {
+    let left = std.num.max(l.played_at - now_ns, 0)
+    l.heard = std.num.max(l.heard, std.num.clamp(l.written - samples(left), 0, l.written))
+    l.heard
+}
+
+priv fn flush_when_late(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) {
+    if !l.unflushed || l.closed || now_ns - l.written_at < FLUSH_AFTER { return }
+    l.unflushed = false
+    let tail = l.down.end()
+    send_samples(mut l, tail, now_ns, mut out)
+    if !l.block.is_empty() {
+        let missing = BLOCK_SAMPLES - l.block.len()
+        l.block.append_move(Vec.filled(missing, 0))
+        frame(mut l, now_ns, mut out)
+    }
+}
+
+priv fn send_samples(mut l: BadgeLine, pcm16k: Vec<i16>, now_ns: i64, mut out: Vec<ToBadge>) {
+    for sample in pcm16k {
+        l.block.push(sample)
+        if l.block.len() == BLOCK_SAMPLES { frame(mut l, now_ns, mut out) }
+    }
+}
+
+priv fn frame(mut l: BadgeLine, now_ns: i64, mut out: Vec<ToBadge>) {
+    l.frames += 1
+    l.paced.push(now_ns)
+    if l.paced.len() > PACED { l.paced = l.paced.slice(l.paced.len() - PACED, l.paced.len()) }
+    out.push(.Say { frame: link.speaker_frame(l.stream, l.seq, mut l.codec, l.block) })
+    l.block.clear()
+    l.seq = (l.seq + 1) % 65536
+}

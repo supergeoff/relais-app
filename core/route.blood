@@ -19,43 +19,141 @@ pub enum Route {
 @derive(Eq)
 pub struct Device { pub id: i32, pub kind: i32, pub address: str, pub name: str, pub watch: bool }
 
-pub fn is_bluetooth(kind: i32) -> bool { false } // STUB
+pub fn is_bluetooth(kind: i32) -> bool {
+    // BLUETOOTH_SCO, BLUETOOTH_A2DP, HEARING_AID, BLE_HEADSET, BLE_SPEAKER.
+    kind == 7 || kind == 8 || kind == 23 || kind == 26 || kind == 27
+}
 /// Whether a sound is made on the phone, which then needs a device.
-pub fn uses_phone(answer: Answer, beep: Beep) -> bool { false } // STUB
+pub fn uses_phone(answer: Answer, beep: Beep) -> bool {
+    answer == .Phone || beep == .Phone
+}
 /// The route of the answer. `badge`: the badge is linked and can be spoken to; otherwise it only shows.
-pub fn route(answer: Answer, chosen: Option<Chosen>, outputs: Vec<Output>, badge: bool) -> Route { .Silent } // STUB
+pub fn route(answer: Answer, chosen: Option<Chosen>, outputs: Vec<Output>, badge: bool) -> Route {
+    match answer {
+        .Phone => device_route(chosen, outputs)
+        .Badge => if badge { .Badge } else { .Silent }
+        .Silent => .Silent
+    }
+}
 /// The device picked, or the phone without one. Silent when the picked one is absent.
-pub fn device_route(chosen: Option<Chosen>, outputs: Vec<Output>) -> Route { .Silent } // STUB
+pub fn device_route(chosen: Option<Chosen>, outputs: Vec<Output>) -> Route {
+    if chosen is .Some(wanted) {
+        // The phone is chosen by having no device: a chosen one never resolves to it, whatever its name.
+        for output in outputs {
+            if output.kind != .Phone && !wanted.address.is_empty() && output.address == wanted.address {
+                return .On { output: output.clone() }
+            }
+        }
+        // Android hides an address from an app that may not read it: the name is all that is left.
+        for output in outputs {
+            let hidden = output.address.is_empty() || wanted.address.is_empty()
+            if output.kind != .Phone && hidden && output.name == wanted.name {
+                return .On { output: output.clone() }
+            }
+        }
+    } else {
+        for output in outputs {
+            if output.kind == .Phone { return .On { output: output.clone() } }
+        }
+    }
+    .Silent
+}
 /// Sorted by id, so that a device plugged later never takes the place of an earlier one.
-pub fn outputs(devices: Vec<Device>) -> Vec<Output> { [] } // STUB
+pub fn outputs(devices: Vec<Device>) -> Vec<Output> {
+    let found: Vec<Output> = []
+    for device in devices {
+        // BUILTIN_SPEAKER, then WIRED_HEADSET, WIRED_HEADPHONES, USB_HEADSET, BLUETOOTH_A2DP, BLE_HEADSET,
+        // HEARING_AID.
+        let kind: Kind = match device.kind {
+            2 => .Phone
+            3 | 4 | 8 | 22 | 23 | 26 => if device.watch { .Watch } else { .Earphones }
+            _ => continue
+        }
+        found.push(Output {
+            id: device.id
+            kind
+            address: device.address.clone()
+            name: device.name.clone()
+            bluetooth: is_bluetooth(device.kind)
+        })
+    }
+    found.sort_by { a, b => a.id.cmp(b.id) }
+    found
+}
 /// Whether these are the same, across two listings or the routing of a track.
-pub fn same_device(a: Device, b: Device) -> bool { false } // STUB
+pub fn same_device(a: Device, b: Device) -> bool {
+    a.kind == b.kind && if a.address.is_empty() || b.address.is_empty() {
+        a.name == b.name
+    } else {
+        a.address == b.address
+    }
+}
 
 /// How long a new track may take to be routed to the device asked for.
 pub const ROUTE_WAIT_MS: i64 = 500
 @derive(Copy, Eq, Show)
 pub enum Routing { Wait, Confirmed, Failed }
 /// Whether a track may be given the voice. `on_target` is missing while its routing is not known.
-pub fn routing(confirmed: bool, on_target: Option<bool>, elapsed_ms: i64) -> Routing { .Wait } // STUB
+pub fn routing(confirmed: bool, on_target: Option<bool>, elapsed_ms: i64) -> Routing {
+    if on_target is .Some(there) {
+        if there { return .Confirmed }
+        if confirmed { return .Failed }
+    }
+    if confirmed { .Confirmed } else if elapsed_ms >= ROUTE_WAIT_MS { .Failed } else { .Wait }
+}
 /// Samples of the voice heard, when `lead` samples of silence were written before it.
-pub fn heard(head: i64, lead: i64) -> i64 { 0 } // STUB
-pub fn may_open(audio_mode: i32, focus: i32) -> bool { false } // STUB
+pub fn heard(head: i64, lead: i64) -> i64 {
+    std.num.max(head - lead, 0)
+}
+pub fn may_open(audio_mode: i32, focus: i32) -> bool {
+    // MODE_NORMAL and AUDIOFOCUS_REQUEST_GRANTED.
+    audio_mode == 0 && focus == 1
+}
 /// Whether the device in use is gone. `noisy`: Android warns that the sound is about to move to the speaker.
-pub fn lost(current: Route, removed: Vec<i32>, noisy: bool) -> bool { false } // STUB
+pub fn lost(current: Route, removed: Vec<i32>, noisy: bool) -> bool {
+    let .On { output } = current else { return false }
+    removed.contains(output.id) || (noisy && output.kind != .Phone)
+}
 
 /// What a change of route asks for, in order.
 @derive(Eq)
 pub enum Reroute { Tell { silent: bool }, Use { route: Route } }
 /// A lost device silences the phone before anything else. A new route is told before it is used.
-pub fn reroute(current: Route, next: Route, lost: bool) -> Vec<Reroute> { [] } // STUB
+pub fn reroute(current: Route, next: Route, lost: bool) -> Vec<Reroute> {
+    let steps: Vec<Reroute> = []
+    if lost { steps.push(.Tell { silent: true }) }
+    if !lost && next == current { return steps }
+    steps.push(.Tell { silent: next == .Silent })
+    steps.push(.Use { route: next.clone() })
+    steps
+}
 
 /// The rate of the chimes of `res/raw`, PCM 16 bit mono little endian.
 pub const CHIME_RATE: i64 = 16000
 /// The samples of a chime file, as played on the phone.
-pub fn chime_samples(raw: [u8]) -> Vec<i16> { [] } // STUB
+pub fn chime_samples(raw: [u8]) -> Vec<i16> {
+    let samples: Vec<i16> = []
+    for i in 0..raw.len() / 2 {
+        let low = raw[i * 2].to_i32()
+        let high = raw[i * 2 + 1].to_i32()
+        let read = low + high * 256 - if high >= 128 { 65536 } else { 0 }
+        // The files peak at 4096, set for the small amplifier of the badge: the phone plays them near 16000.
+        samples.push(std.num.clamp(read * 4, -32768, 32767).to_i16())
+    }
+    samples
+}
 /// The output of the chimes, or nothing. An absent device is never replaced by another.
-pub fn beep_output(beep: Beep, chosen: Option<Chosen>, outputs: Vec<Output>, audio_mode: i32) -> Option<Output> { .None } // STUB
+pub fn beep_output(beep: Beep, chosen: Option<Chosen>, outputs: Vec<Output>, audio_mode: i32) -> Option<Output> {
+    // The beep takes no focus: only a phone call forbids it.
+    if beep != .Phone || !may_open(audio_mode, 1) { return .None }
+    let .On { output } = device_route(chosen, outputs) else { return .None }
+    .Some(output.clone())
+}
 /// Whether a chime under way ends at once.
-pub fn chime_stops(on_target: Option<bool>, audio_mode: i32) -> bool { false } // STUB
+pub fn chime_stops(on_target: Option<bool>, audio_mode: i32) -> bool {
+    routing(true, on_target, 0) == .Failed || audio_mode != 0
+}
 /// When this frame was or will be presented, from a timestamp of the track.
-pub fn presented_at(frame: i64, frame_position: i64, nano_time: i64, rate: i64) -> i64 { 0 } // STUB
+pub fn presented_at(frame: i64, frame_position: i64, nano_time: i64, rate: i64) -> i64 {
+    nano_time + (frame - frame_position) * 1000000000 / rate
+}

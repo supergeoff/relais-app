@@ -3,21 +3,60 @@ namespace core
 
 @derive(Copy, Eq, Show)
 pub enum Page { Home, Badge, Account, Conversation, Diagnostic, Help }
-pub fn Page.title(p: Page) -> str { "" } // STUB
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Home => "RELAIS"
+        .Badge => "Badge"
+        .Account => "Compte"
+        .Conversation => "Conversation"
+        .Diagnostic => "Diagnostic"
+        .Help => "Aide"
+    }
+}
 /// The name kept by Android through a restart: `HOME`, `BADGE`…
-pub fn Page.saved_name(p: Page) -> str { "" } // STUB
-pub fn Page.from_saved(name: Option<str>) -> Page { .Home } // STUB
+pub fn Page.saved_name(p: Page) -> str {
+    match p {
+        .Home => "HOME"
+        .Badge => "BADGE"
+        .Account => "ACCOUNT"
+        .Conversation => "CONVERSATION"
+        .Diagnostic => "DIAGNOSTIC"
+        .Help => "HELP"
+    }
+}
+pub fn Page.from_saved(name: Option<str>) -> Page {
+    let .Some(saved) = name else { return .Home }
+    let pages: Vec<Page> = [.Badge, .Account, .Conversation, .Diagnostic, .Help]
+    for page in pages {
+        if page.saved_name() == saved { return page }
+    }
+    .Home
+}
 
 /// The list of choices open over a page.
 @derive(Copy, Eq, Show)
 pub enum Sheet { Model, Device }
-pub fn Sheet.saved_name(s: Sheet) -> str { "" } // STUB
-pub fn Sheet.from_saved(name: Option<str>) -> Option<Sheet> { .None } // STUB
+pub fn Sheet.saved_name(s: Sheet) -> str {
+    match s {
+        .Model => "MODEL"
+        .Device => "DEVICE"
+    }
+}
+pub fn Sheet.from_saved(name: Option<str>) -> Option<Sheet> {
+    let .Some(saved) = name else { return .None }
+    if saved == "MODEL" { .Some(.Model) } else if saved == "DEVICE" { .Some(.Device) } else { .None }
+}
 
 /// What the button of a message does.
 @derive(Copy, Eq, Show)
 pub enum Fix { Associate, TryCall, Bluetooth, Notifications, Battery }
-pub fn Fix.label(f: Fix) -> str { "" } // STUB
+pub fn Fix.label(f: Fix) -> str {
+    match f {
+        .Associate => "Associer"
+        .TryCall => "Essayer un appel"
+        .Bluetooth | .Notifications | .Battery => "Corriger"
+    }
+}
 
 @derive(Eq)
 pub struct NoticeText { pub text: str, pub tone: Tone, pub fix: Option<Fix> = .None }
@@ -41,53 +80,368 @@ pub shareable service Zone {
     fn offset_s(wall_ms: i64) -> i64;
 }
 
-pub fn associating(status: LinkStatus, settings: Settings) -> bool { false } // STUB
-pub fn home(account: Account, status: LinkStatus, settings: Settings, version: Option<str>, health: Health, now_ms: i64) -> Home needs { Zone } { Home { pill: Pill { word: "", tone: .Neutral }, notice: .None, step: .Ready, badge: "", account: "", conversation: "" } } // STUB
+pub fn associating(status: LinkStatus, settings: Settings) -> bool {
+    status == .Searching || status == .Pairing || (status == .Connecting && (settings.badge.is_none() || settings.needs_repair))
+}
+pub fn home(account: Account, status: LinkStatus, settings: Settings, version: Option<str>, health: Health, now_ms: i64) -> Home needs { Zone } {
+    let pill = pill(status)
+    let step: Step = if account is .Waiting {
+        .WaitBrowser
+    } else if !(account is .In) {
+        .SignIn
+    } else if settings.badge.is_none() || settings.needs_repair || associating(status, settings) {
+        .Pair
+    } else {
+        .Ready
+    }
+    Home {
+        pill
+        notice: notice(account, status, settings, version, health)
+        step
+        badge: badge_line(settings, status, now_ms)
+        account: account_line(account)
+        conversation: conversation_line(settings)
+    }
+}
+
+/// Newer than what RELAIS was tried with, and no call was answered on it yet.
+priv fn is_untried(version: Option<str>, settings: Settings) -> bool {
+    let .Some(given) = version else { return false }
+    if !phone.is_newer(given) { return false }
+    let .Some(called) = settings.called_version else { return true }
+    given != called
+}
 /// On the page of the account, under the version of the server.
-pub fn version_detail(version: Option<str>, settings: Settings) -> Option<str> { .None } // STUB
+pub fn version_detail(version: Option<str>, settings: Settings) -> Option<str> {
+    if is_untried(version, settings) { return .Some("Plus récente que RELAIS") }
+    let .Some(given) = version else { return .None }
+    let called = settings.called_version is .Some(answered) && given == answered
+    if given == phone.SUPPORTED_VERSION || called { .Some("Vérifiée avec RELAIS") } else { .None }
+}
+
+/// One message at most, the most urgent one.
+priv fn notice(account: Account, status: LinkStatus, settings: Settings, version: Option<str>, health: Health) -> Option<NoticeText> {
+    if account is .Expired {
+        return .Some(NoticeText { text: "Ta session a expiré. Reconnecte-toi pour reparler au badge.", tone: .Danger })
+    }
+    let badge = badge_notice(status, settings)
+    if badge.is_some() { return badge }
+    if status == .UpdateBadge || status == .UpdateApp {
+        return .Some(NoticeText { text: "${pill(status).word}.", tone: .Danger })
+    }
+    // Without a badge, the phone has nothing to keep yet.
+    if settings.badge.is_some() {
+        let setting = health_notice(health)
+        if setting.is_some() { return setting }
+    }
+    let .Some(given) = version else { return .None }
+    if !(account is .In) || !is_untried(version, settings) { return .None }
+    .Some(NoticeText {
+        text: "Ton serveur est en version $given. RELAIS a été vérifiée avec la ${phone.SUPPORTED_VERSION}. Ce message disparaîtra après un appel réussi."
+        tone: .Warning
+        fix: .Some(.TryCall)
+    })
+}
 /// On the page of the conversation: the badge was chosen to say the answer and cannot yet.
-pub fn voice_notice(answer: Answer, has_badge: bool, without_voice: bool) -> Option<NoticeText> { .None } // STUB
+pub fn voice_notice(answer: Answer, has_badge: bool, without_voice: bool) -> Option<NoticeText> {
+    if answer != .Badge || !has_badge || !without_voice { return .None }
+    .Some(NoticeText { text: "Mets le badge à jour, puis oublie-le et associe-le de nouveau pour entendre la réponse.", tone: .Neutral })
+}
 /// What is said of the badge itself, on the home page and on its own.
-pub fn badge_notice(status: LinkStatus, settings: Settings) -> Option<NoticeText> { .None } // STUB
+pub fn badge_notice(status: LinkStatus, settings: Settings) -> Option<NoticeText> {
+    if status == .Pairing { return .Some(NoticeText { text: PAIRING_TEXT.clone(), tone: .Neutral }) }
+    if !settings.needs_repair || associating(status, settings) { return .None }
+    .Some(NoticeText { text: REPAIR_TEXT.clone(), tone: .Danger, fix: .Some(.Associate) })
+}
 /// The first setting to correct.
-pub fn health_notice(health: Health) -> Option<NoticeText> { .None } // STUB
+pub fn health_notice(health: Health) -> Option<NoticeText> {
+    if !health.bluetooth {
+        wrong(PERMISSION_TEXT, .Bluetooth)
+    } else if !health.notifications {
+        wrong("Autorise les notifications.", .Notifications)
+    } else if !health.battery {
+        wrong("L'économiseur de batterie peut couper la liaison avec le badge.", .Battery)
+    } else {
+        .None
+    }
+}
+
+priv fn wrong(text: str, fix: Fix) -> Option<NoticeText> {
+    .Some(NoticeText { text: text.clone(), tone: .Warning, fix: .Some(fix) })
+}
 /// The line of the help page on the home page.
-pub fn health_summary(health: Health) -> str { "" } // STUB
+pub fn health_summary(health: Health) -> str {
+    if health_notice(health).is_none() { "Réglages du téléphone" } else { "Un réglage est à corriger" }
+}
 
 /// What Android said of one permission.
 @derive(Eq)
 pub struct Permission { pub name: str, pub granted: bool, pub asked_earlier: bool, pub asks_again: bool }
 /// The permissions that Android was asked for earlier and no longer asks about, to be read before asking.
-pub fn silent_before(asked: Vec<Permission>) -> Vec<str> { [] } // STUB
+pub fn silent_before(asked: Vec<Permission>) -> Vec<str> {
+    let silent: Vec<str> = []
+    for permission in asked {
+        // `asks_again` is Android's rationale flag, also false before a first request.
+        if permission.asked_earlier && !permission.asks_again { silent.push(permission.name.clone()) }
+    }
+    silent
+}
 /// Whether a permission of `among` was refused without Android asking: only the settings of the app can then
 /// allow it.
-pub fn refused_for_good(asked: Vec<Permission>, among: Vec<str>, silent_before: Vec<str>) -> bool { false } // STUB
+pub fn refused_for_good(asked: Vec<Permission>, among: Vec<str>, silent_before: Vec<str>) -> bool {
+    for permission in asked {
+        let name = permission.name
+        if !permission.granted && among.contains(name) && silent_before.contains(name) && !permission.asks_again {
+            return true
+        }
+    }
+    false
+}
 /// Between the tap on « Se connecter » and the browser, or what went wrong.
-pub fn connecting(wanted: bool, account: Account, error: Option<str>) -> bool { false } // STUB
+pub fn connecting(wanted: bool, account: Account, error: Option<str>) -> bool {
+    wanted && (account is .None || account is .Expired) && error.is_none()
+}
 /// What to ask for before a trial of a call.
-pub fn trial_permissions(microphone: bool, notifications: bool, notifications_asked: bool, sdk: i32) -> Vec<str> { [] } // STUB
+pub fn trial_permissions(microphone: bool, notifications: bool, notifications_asked: bool, sdk: i32) -> Vec<str> {
+    let wanted: Vec<str> = []
+    if !microphone { wanted.push("android.permission.RECORD_AUDIO") }
+    // A phone without a badge was never asked for them: asked once, the trial does without them.
+    if sdk >= 33 && !notifications && !notifications_asked { wanted.push("android.permission.POST_NOTIFICATIONS") }
+    wanted
+}
 /// The lines of the home page that open another one.
-pub fn home_lines(step: Step, has_badge: bool) -> Vec<Page> { [] } // STUB
+pub fn home_lines(step: Step, has_badge: bool) -> Vec<Page> {
+    match step {
+        .Ready => [.Badge, .Account, .Conversation, .Diagnostic, .Help]
+        .Pair => [.Conversation, .Diagnostic, .Help]
+        .SignIn | .WaitBrowser => if has_badge { [.Badge, .Help] } else { [] }
+    }
+}
 /// What is announced of the trial. Nothing while the microphone is open: it would hear it.
-pub fn spoken_state(trial: TrialState) -> Option<str> { .None } // STUB
+pub fn spoken_state(trial: TrialState) -> Option<str> {
+    match trial {
+        .Idle | .Talking { .. } => .None
+        .Thinking => .Some("Réponse en cours…")
+        .Waiting => .Some("À valider dans Open WebUI")
+        .Done { .. } => .Some("Réussi")
+        .Failed { text } => .Some(text.clone())
+    }
+}
 /// What the sign-in has to say, once it has not succeeded.
-pub fn sign_in_message(account: Account, error: Option<str>, no_browser: bool) -> Option<str> { .None } // STUB
+pub fn sign_in_message(account: Account, error: Option<str>, no_browser: bool) -> Option<str> {
+    if account is .In {
+        .None
+    } else if no_browser {
+        .Some("Aucun navigateur sur ce téléphone.")
+    } else {
+        error.clone()
+    }
+}
 
 @derive(Eq)
 pub struct DeviceChoice { pub device: Chosen, pub detail: str, pub selected: bool }
 /// The devices of the list, the phone apart. The chosen one stays there while it is away.
-pub fn device_choices(chosen: Option<Chosen>, outputs: Vec<Output>) -> Vec<DeviceChoice> { [] } // STUB
+pub fn device_choices(chosen: Option<Chosen>, outputs: Vec<Output>) -> Vec<DeviceChoice> {
+    // As the route finds it: by its address, else by its name when Android hides an address.
+    let there = listed_at(chosen, outputs)
+    let listed: Vec<DeviceChoice> = []
+    for i in 0..outputs.len() {
+        let output = outputs[i]
+        listed.push(DeviceChoice {
+            device: Chosen { address: output.address.clone(), name: output.name.clone() }
+            detail: if output.bluetooth { "Connectés en Bluetooth" } else { "Branchés au téléphone" }
+            selected: there is .Some(at) && at == i
+        })
+    }
+    if chosen is .Some(away) && there.is_none() {
+        listed.push(DeviceChoice { device: away.clone(), detail: "Non connecté", selected: true })
+    }
+    listed
+}
+
+priv fn listed_at(chosen: Option<Chosen>, outputs: Vec<Output>) -> Option<u64> {
+    let .Some(wanted) = chosen else { return .None }
+    for i in 0..outputs.len() {
+        if !outputs[i].address.is_empty() && outputs[i].address == wanted.address { return .Some(i) }
+    }
+    for i in 0..outputs.len() {
+        let hidden = outputs[i].address.is_empty() || wanted.address.is_empty()
+        if hidden && outputs[i].name == wanted.name { return .Some(i) }
+    }
+    .None
+}
 /// The messages that were not there before, which alone are announced.
-pub fn new_messages(before: Vec<str>, now: Vec<str>) -> Vec<str> { [] } // STUB
+pub fn new_messages(before: Vec<str>, now: Vec<str>) -> Vec<str> {
+    let added: Vec<str> = []
+    for message in now {
+        if !before.contains(message) { added.push(message.clone()) }
+    }
+    added
+}
 /// Whether a button at the end of a line goes under its text.
-pub fn stacked(font_scale: f32) -> bool { false } // STUB
+pub fn stacked(font_scale: f32) -> bool {
+    font_scale > 1.15
+}
 /// Why the last thing asked of the badge failed, unless something more urgent is said.
-pub fn problem_notice(notice: Option<NoticeText>, problem: Option<str>) -> Option<NoticeText> { .None } // STUB
+pub fn problem_notice(notice: Option<NoticeText>, problem: Option<str>) -> Option<NoticeText> {
+    let less_urgent = if notice is .Some(shown) { shown.fix is .Some(fix) && fix == .TryCall } else { true }
+    if problem is .Some(text) && less_urgent {
+        .Some(NoticeText { text: text.clone(), tone: .Danger })
+    } else {
+        notice.clone()
+    }
+}
 /// Under the switch of the link.
-pub fn badge_detail(settings: Settings, status: LinkStatus, now_ms: i64) -> str needs { Zone } { "" } // STUB
+pub fn badge_detail(settings: Settings, status: LinkStatus, now_ms: i64) -> str needs { Zone } {
+    if !settings.link_on { return "Le badge ne peut pas joindre le téléphone" }
+    if status == .Linked && settings.last_wake is .Some(since) {
+        "Relié depuis ${clock(local(since))}"
+    } else {
+        last_wake_text(settings, now_ms)
+    }
+}
+
+/// Milliseconds since the epoch of the local calendar.
+priv fn local(wall_ms: i64) -> i64 needs { Zone } {
+    wall_ms + Zone.offset_s(wall_ms) * 1000
+}
+
+/// The remainder that is never negative, for the dates before the epoch.
+priv fn floor_mod(value: i64, by: i64) -> i64 {
+    (value % by + by) % by
+}
+
+/// The number of the local day.
+priv fn day_of(local_ms: i64) -> i64 {
+    (local_ms - floor_mod(local_ms, 86400000)) / 86400000
+}
+
+priv fn two_digits(value: i64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+priv fn clock(local_ms: i64) -> str {
+    let minutes = floor_mod(local_ms, 86400000) / 60000
+    "${two_digits(minutes / 60)}:${two_digits(minutes % 60)}"
+}
+
+/// `dd/MM`, by the civil-from-days method of Howard Hinnant.
+priv fn date(local_ms: i64) -> str {
+    let z = day_of(local_ms) + 719468
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    "${two_digits(day)}/${two_digits(month)}"
+}
+
+/// "à 09:12", or with the day when it is not today.
+priv fn moment(wall_ms: i64, now_ms: i64) -> str needs { Zone } {
+    let then = local(wall_ms)
+    if day_of(then) == day_of(local(now_ms)) { "à ${clock(then)}" } else { "le ${date(then)} à ${clock(then)}" }
+}
+
+priv fn last_wake_text(settings: Settings, now_ms: i64) -> str needs { Zone } {
+    let .Some(woke) = settings.last_wake else { return "Pas encore réveillé" }
+    "Dernier réveil ${moment(woke, now_ms)}"
+}
+
+priv fn badge_line(settings: Settings, status: LinkStatus, now_ms: i64) -> str needs { Zone } {
+    if settings.badge.is_none() { return "" }
+    if !settings.link_on { return "Liaison arrêtée" }
+    let state = if status == .Linked { "Relié" } else { last_wake_text(settings, now_ms) }
+    let .Some(percent) = settings.battery else { return state }
+    "$state, batterie à $percent %"
+}
+
+priv fn account_line(account: Account) -> str {
+    let .In { name, server } = account else { return "" }
+    let shown = host(server)
+    if name.is_empty() {
+        shown
+    } else if shown.is_empty() {
+        name.clone()
+    } else {
+        "$name, $shown"
+    }
+}
+
+priv fn conversation_line(settings: Settings) -> str {
+    let answer = match settings.answer {
+        .Silent => "réponse écrite"
+        .Badge => "réponse sur le badge"
+        .Phone => if settings.device is .Some(device) {
+            "réponse sur ${device.name}"
+        } else {
+            "réponse sur le téléphone"
+        }
+    }
+    let model = if settings.model is .Some(chosen) { chosen.clone() } else { ACCOUNT_MODEL.clone() }
+    "$model, $answer"
+}
 /// The address of the server without what every address has.
-pub fn host(server: str) -> str { "" } // STUB
+pub fn host(server: str) -> str {
+    authority(server) ?? server.clone()
+}
+
+/// The authority of an address, as `java.net.URI` reads the usual ones: nothing for what it refuses.
+priv fn authority(address: str) -> Option<str> {
+    for c in address.chars() {
+        // Spaces, controls and what RFC 2396 never allows.
+        if c <= ' ' || c == 127 || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' {
+            return .None
+        }
+    }
+    let scheme_end = try { address.find("://")? } catch { std.NotFound {} => return relative_authority(address) }
+    let scheme: view str = address[0..scheme_end]
+    if !is_scheme(scheme) { return .None }
+    let rest: view str = address[scheme_end + 3..]
+    before_path(rest)
+}
+
+/// `//host/path`, without a scheme.
+priv fn relative_authority(address: str) -> Option<str> {
+    if !address.starts_with("//") { return .None }
+    let rest: view str = address[2..]
+    before_path(rest)
+}
+
+priv fn is_scheme(scheme: str) -> bool {
+    let first = true
+    for c in scheme.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let other = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !letter && (first || !other) { return false }
+        first = false
+    }
+    !first
+}
+
+priv fn before_path(rest: str) -> Option<str> {
+    let end: u64 = rest.len()
+    for mark in ["/", "?", "#"] {
+        let at = try { rest.find(mark)? } catch { std.NotFound {} => continue }
+        end = std.num.min(end, at)
+    }
+    if end == 0 { return .None }
+    let found: view str = rest[0..end]
+    .Some(found.to_owned())
+}
 pub const ACCOUNT_MODEL: str = "Celui de mon compte"
-pub fn last_error_text(error: Option<Said>, now_ms: i64) -> str needs { Zone } { "" } // STUB
+pub fn last_error_text(error: Option<Said>, now_ms: i64) -> str needs { Zone } {
+    let .Some(said) = error else { return "Aucune" }
+    let end = if said.text.ends_with(".") { said.text.len() - 1 } else { said.text.len() }
+    let text: view str = said.text[0..end]
+    let today = day_of(local(said.at_ms)) == day_of(local(now_ms))
+    let day = if today { "aujourd'hui " } else { "" }
+    "$text, $day${moment(said.at_ms, now_ms)}"
+}
 /// A delay in seconds, with one decimal, as `1,3 s`.
-pub fn seconds(ms: i64) -> str { "" } // STUB
+pub fn seconds(ms: i64) -> str {
+    // One decimal, halves away from zero, as Java's `%.1f` of `ms / 1000.0` in French.
+    let tenths = ((if ms < 0 { -ms } else { ms }) + 50) / 100
+    let sign = if ms < 0 { "-" } else { "" }
+    "$sign${tenths / 10},${tenths % 10} s"
+}

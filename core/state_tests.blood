@@ -1,0 +1,139 @@
+namespace core
+
+priv fn ann() -> Account {
+    .In { name: "Ann", server: "https://webui.example.test" }
+}
+
+priv fn badged() -> Settings {
+    Settings { badge: .Some("badge address") }
+}
+
+priv fn done() -> TrialState {
+    .Done { said: "a", said_ms: 0, answer: "b", answer_ms: 0 }
+}
+
+test "A-098 A-218 A-250 the service runs for a sign-in, a trial, its voice and a badge" {
+    let none = Settings {}
+    assert needed(none, .Waiting { url: "u" }, .Idle, false)
+    assert needed(none, ann(), .Talking { level: 0 }, false)
+    assert needed(none, ann(), .Thinking, false)
+    assert needed(none, ann(), .Waiting, false)
+    assert needed(none, ann(), done(), true)
+    assert !needed(none, ann(), done(), false)
+    assert needed(badged(), ann(), .Idle, false)
+    assert needed(badged(), .Expired, .Idle, false)
+    // A badge to update is still to be reached.
+    let outdated = Settings { badge: .Some("b"), badge_version: .Some(0) }
+    assert needed(outdated, ann(), .Idle, false)
+}
+
+test "A-050 A-098 the service stops with nothing to do" {
+    let none = Settings {}
+    assert !needed(none, ann(), .Idle, false)
+    assert !needed(none, .None, done(), false)
+    assert !needed(none, ann(), .Failed { text: "x" }, false)
+    let off = Settings { badge: .Some("b"), link_on: false }
+    assert !needed(off, ann(), .Idle, false)
+    let broken = Settings { badge: .Some("b"), needs_repair: true }
+    assert !needed(broken, ann(), .Idle, false)
+}
+
+test "A-099 without the permission the badge alone is no reason to run" {
+    assert wanted(badged(), ann(), .Idle, false, false, true)
+    assert !wanted(badged(), ann(), .Idle, false, false, false)
+    assert wanted(badged(), .Waiting { url: "u" }, .Idle, false, false, false)
+    assert wanted(badged(), ann(), .Thinking, false, false, false)
+    assert wanted(badged(), ann(), .Idle, true, false, false)
+    assert wanted(Settings {}, .None, .Idle, false, true, false)
+    assert !wanted(Settings {}, .None, .Idle, false, false, true)
+}
+
+test "A-047 A-049 A-050 A-111 A-112 without a connection the settings say the state" {
+    assert idle_status(Settings {}) == .NoBadge
+    assert idle_status(badged()) == .Waiting
+    assert idle_status(Settings { badge: .Some("b"), link_on: false }) == .Off
+    assert idle_status(Settings { badge: .Some("b"), link_on: false, needs_repair: true }) == .Repair
+    assert idle_status(Settings { badge: .Some("b"), badge_version: .Some(0) }) == .UpdateBadge
+    assert idle_status(Settings { badge: .Some("b"), badge_version: .Some(0), link_on: false }) == .Off
+    assert idle_status(Settings { badge: .Some("b"), badge_version: .Some(2) }) == .UpdateApp
+    assert idle_status(Settings { badge: .Some("b"), badge_version: .Some(1) }) == .Waiting
+    assert shown_status(Settings {}, false) == .NoBadge
+    assert shown_status(badged(), false) == .Off
+    assert shown_status(badged(), true) == .Waiting
+}
+
+test "A-109 A-110 the word and the colour of each state" {
+    let statuses: Vec<LinkStatus> = [.Off, .NoBadge, .Searching, .Connecting, .Pairing, .Waiting, .Linked, .Repair, .BluetoothOff, .UpdateBadge, .UpdateApp]
+    let said: Vec<str> = []
+    for status in statuses {
+        let pill = pill(status)
+        let tone = match pill.tone { .Neutral => "Neutral", .Success => "Success", .Warning => "Warning", .Danger => "Danger" }
+        said.push("${pill.word} $tone")
+    }
+    assert said == ["Arrêtée Neutral", "Aucun badge Neutral", "Recherche… Neutral", "Connexion… Neutral", "Association Neutral", "En attente Neutral", "Relié Success", "À associer Danger", "Bluetooth coupé Neutral", "Mets à jour le badge Danger", "Mets à jour RELAIS Danger"]
+}
+
+test "A-103 A-104 A-105 A-106 the words of the permanent notification" {
+    assert notice_text(.Waiting, ann(), false, false) == "En attente du badge"
+    assert notice_text(.Linked, ann(), false, false) == "Badge relié"
+    assert notice_text(.Linked, ann(), false, true) == "Badge relié, appel en cours"
+    assert notice_text(.Waiting, ann(), false, true) == "En attente du badge"
+    assert notice_text(.Waiting, .None, false, false) == "Aucun compte relié"
+    assert notice_text(.Waiting, .Expired, false, false) == "En attente du badge"
+    assert notice_text(.NoBadge, .Waiting { url: "u" }, false, false) == "Connexion au compte"
+    assert notice_text(.Off, ann(), false, false) == "Liaison arrêtée"
+    assert notice_text(.NoBadge, ann(), false, false) == "Aucun badge associé"
+    assert notice_text(.Repair, ann(), false, false) == REPAIR_TEXT
+    assert notice_text(.Searching, ann(), false, false) == "Recherche…"
+    assert notice_text(.Pairing, ann(), false, false) == "Tape le code à six chiffres affiché sur le badge."
+    let tried: Vec<LinkStatus> = [.NoBadge, .Waiting, .Off, .Repair]
+    for status in tried {
+        assert notice_text(status, ann(), true, false) == "Essai d'appel en cours"
+    }
+}
+
+test "A-116 A-269 the link test is refused with the real reason" {
+    assert test_refusal(Settings {}, true, true) == .Some("Aucun badge associé.")
+    assert test_refusal(badged(), true, true).is_none()
+    assert test_refusal(badged(), false, true) == .Some("Autorise les appareils à proximité.")
+    assert test_refusal(badged(), true, false) == .Some("Active le Bluetooth.")
+    assert test_refusal(Settings { badge: .Some("b"), badge_version: .Some(0) }, true, true) == .Some("Mets à jour le badge.")
+    assert test_refusal(Settings { badge: .Some("b"), badge_version: .Some(2) }, true, true) == .Some("Mets à jour RELAIS.")
+    assert test_refusal(Settings { badge: .Some("b"), link_on: false }, true, true) == .Some("Liaison arrêtée.")
+    let broken: Option<str> = .Some(REPAIR_TEXT.clone())
+    assert test_refusal(Settings { badge: .Some("b"), needs_repair: true }, true, true) == broken
+}
+
+test "A-127 the sign-in notice rings only when the account expires" {
+    assert sign_in_rings(.Some(ann()), .Expired)
+    assert !sign_in_rings(.None, .Expired)
+    assert !sign_in_rings(.Some(.Expired), .Expired)
+    assert !sign_in_rings(.Some(ann()), .Waiting { url: "u" })
+    assert !sign_in_rings(.Some(.None), .Expired)
+}
+
+test "A-249 why a sign-in failed" {
+    assert sign_in_error(.BadAddress) == "Adresse refusée : elle doit commencer par https://"
+    assert sign_in_error(.Refused) == "La connexion a été refusée. Recommence."
+    assert sign_in_error(.TimedOut) == "Aucune approbation reçue en 10 minutes. Recommence."
+    assert sign_in_error(.NotSaved) == "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
+    assert sign_in_error(.Net { problem: .Unreachable { unsent: true } }) == "Le serveur ne répond pas. Réessaie plus tard."
+    assert sign_in_error(.Net { problem: .Server { status: 502 } }) == "Le serveur a répondu de façon inattendue (HTTP 502)."
+    assert sign_in_error(.Net { problem: .Broken }) == "Erreur inattendue (Broken)."
+}
+
+test "A-119 A-120 A-121 A-122 an alert says what it waits for, and its chat names it" {
+    assert chat_of("https://webui.example.test/c/chat1") == "chat1"
+    assert wording(.None) == Wording { title: "À valider dans Open WebUI", text: .None }
+    assert wording(.Some(phone.alerts.Told { kind: .Permission, title: "Trip", text: "mail" })) == Wording { title: "Trip", text: .Some("Autorisation demandée : mail") }
+    assert wording(.Some(phone.alerts.Told { kind: .Question, title: "Trip", text: "How?" })) == Wording { title: "Trip", text: .Some("Question : How?") }
+    assert wording(.Some(phone.alerts.Told { kind: .Message, title: "Trip", text: "Done" })) == Wording { title: "Trip", text: .Some("Done") }
+    assert wording(.Some(phone.alerts.Told { kind: .Message, title: "Trip", text: "" })) == Wording { title: "Trip", text: .Some("Réponse terminée") }
+}
+
+test "A-009 the service restarts at boot and after an update" {
+    assert restarts(.Some("android.intent.action.BOOT_COMPLETED"))
+    assert restarts(.Some("android.intent.action.MY_PACKAGE_REPLACED"))
+    assert !restarts(.Some("android.intent.action.PACKAGE_REPLACED"))
+    assert !restarts(.None)
+}

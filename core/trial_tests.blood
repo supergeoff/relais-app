@@ -1,0 +1,432 @@
+namespace core
+
+priv struct Rig {
+    trial: Trial
+    now: i64 = 0
+    /// The number of the last trial that asked for the place of the badge.
+    run: u64 = 0
+    timers: Vec<u64> = []
+    failures: Vec<str> = []
+}
+
+priv fn rig() -> Rig {
+    Rig { trial: Trial.new() }
+}
+
+priv fn effect_line(effect: TrialEffect) -> str {
+    match effect {
+        .Borrow { .. } => "borrow"
+        .OpenMic { .. } => "open mic"
+        .CloseMic { .. } => "close mic"
+        .Receive { message, .. } => "receive $message"
+        .Audio { turn, pcm16k, .. } => "audio $turn ${pcm16k.len()}"
+        .Leave { .. } => "leave"
+        .Failed { text } => "failed $text"
+        .After { ms, .. } => "after $ms"
+    }
+}
+
+priv fn step(mut r: Rig, move event: TrialEvent) -> Vec<str> {
+    let out: Vec<TrialEffect> = []
+    r.trial.step(move event, r.now, mut out)
+    let lines: Vec<str> = []
+    for effect in out {
+        match effect {
+            .Borrow { run } => r.run = run
+            .After { id, .. } => r.timers.push(id)
+            .Failed { text } => r.failures.push(text.clone())
+            _ => {}
+        }
+        lines.push(effect_line(effect))
+    }
+    lines
+}
+
+/// The microphone gives a chunk whose samples are all half of the full scale.
+priv fn chunk(mut r: Rig) -> Vec<str> {
+    let pcm: Vec<u8> = []
+    for i in 0..MIC_CHUNK {
+        pcm.push(if i % 2 == 1 { 64 } else { 0 })
+    }
+    let run = r.run
+    step(mut r, .Sound { run, pcm })
+}
+
+priv fn tell(mut r: Rig, move message: link.FromPhone) -> Vec<str> {
+    let run = r.run
+    step(mut r, .FromPhone { run, message })
+}
+
+priv fn tell_at(mut r: Rig, ms: i64, move message: link.FromPhone) -> Vec<str> {
+    r.now = ms
+    tell(mut r, message)
+}
+
+priv fn elapse(mut r: Rig) -> Vec<str> {
+    let lines: Vec<str> = []
+    for id in r.timers.clone() {
+        lines.append_move(step(mut r, .Timer { id }))
+    }
+    lines
+}
+
+priv fn talking(mut r: Rig) {
+    let _ = step(mut r, .Start)
+    let run = r.run
+    let _ = step(mut r, .Borrowed { run, link: .Some(1) })
+    let _ = chunk(mut r)
+}
+
+priv fn closed(mut r: Rig) -> Vec<str> {
+    let run = r.run
+    step(mut r, .MicClosed { run })
+}
+
+/// A phrase sent at 1 000 ms and never answered.
+priv fn thinking(mut r: Rig) {
+    talking(mut r)
+    r.now = 1000
+    let _ = step(mut r, .Send)
+    let _ = closed(mut r)
+}
+
+priv fn answer() -> link.FromPhone {
+    .Answer { turn: 1, text: "Because.", cut: false }
+}
+
+priv fn speaks(on: bool) -> link.FromPhone {
+    .Speaking { turn: 1, on }
+}
+
+priv fn is_done(r: Rig) -> bool {
+    r.trial.state is .Done
+}
+
+priv fn answer_ms(r: Rig) -> i64 {
+    let .Done { answer_ms, .. } = r.trial.state else { return -1 }
+    answer_ms
+}
+
+priv fn failed_with(r: Rig, text: str) -> bool {
+    let .Failed { text: said } = r.trial.state else { return false }
+    said == text
+}
+
+test "A-213 A-210 a trial borrows the place of the badge and opens a new conversation" {
+    let r = rig()
+    assert step(mut r, .Start) == ["borrow"]
+    assert step(mut r, .Start).is_empty()
+    let run = r.run
+    assert step(mut r, .Borrowed { run, link: .Some(1) }) == ["receive ${link.ToPhone.NewConversation}", "receive ${link.ToPhone.Start { turn: 1 }}", "open mic"]
+    assert r.trial.state == .Talking { level: 0 }
+    assert step(mut r, .Start).is_empty()
+    assert chunk(mut r) == ["audio 1 1280"]
+    assert MIC_CHUNK == 1280
+}
+
+test "A-212 the level of the voice runs from 0 to 100" {
+    let r = rig()
+    talking(mut r)
+    assert r.trial.state == .Talking { level: 50 }
+    let run = r.run
+    let _ = step(mut r, .Sound { run, pcm: [0, 128] })
+    assert r.trial.state == .Talking { level: 100 }
+}
+
+test "A-214 a trial is refused while the badge is linked" {
+    let r = rig()
+    let _ = step(mut r, .Start)
+    let run = r.run
+    assert step(mut r, .Borrowed { run, link: .None }) == ["failed Le badge est relié. Attends qu'il se rendorme."]
+    assert failed_with(r, "Le badge est relié. Attends qu'il se rendorme.")
+    talking(mut r)
+    assert r.trial.state is .Talking
+}
+
+test "A-214 a badge that wakes takes over, and closing then takes nothing from it" {
+    let r = rig()
+    talking(mut r)
+    let run = r.run
+    assert step(mut r, .Replaced { run }) == ["close mic", "failed Le badge a pris la main."]
+    assert closed(mut r).is_empty()
+    assert step(mut r, .Close).is_empty()
+}
+
+test "A-219 the phrase is sent once the microphone is closed, with all its voice" {
+    let r = rig()
+    talking(mut r)
+    assert step(mut r, .Send) == ["close mic"]
+    assert r.trial.state == .Thinking
+    // The read under way still belongs to the phrase.
+    assert chunk(mut r) == ["audio 1 1280"]
+    assert r.trial.state == .Thinking
+    assert closed(mut r) == ["receive ${link.ToPhone.Send { turn: 1 }}"]
+}
+
+test "A-216 talking ends after a minute and sends nothing" {
+    let r = rig()
+    talking(mut r)
+    r.now = 59999
+    let _ = chunk(mut r)
+    assert r.trial.state is .Talking
+    r.now = 60000
+    assert chunk(mut r) == ["audio 1 1280", "close mic", "receive ${link.ToPhone.Mute { turn: 1 }}", "receive ${link.ToPhone.Discard { turn: 1 }}", "leave"]
+    assert r.trial.state == .Idle
+    assert closed(mut r).is_empty()
+    assert r.failures.is_empty()
+}
+
+test "A-211 A-215 A-223 a microphone that does not open is said" {
+    for denied in [true, false] {
+        let r = rig()
+        let _ = step(mut r, .Start)
+        let run = r.run
+        let _ = step(mut r, .Borrowed { run, link: .Some(1) })
+        let text = if denied { "Autorise le micro pour essayer un appel." } else { "Le micro ne s'ouvre pas." }
+        assert step(mut r, .MicFailed { run, denied }) == ["receive ${link.ToPhone.Mute { turn: 1 }}", "receive ${link.ToPhone.Discard { turn: 1 }}", "leave", "failed $text"]
+        assert failed_with(r, text)
+    }
+}
+
+test "A-215 a microphone that stops is released" {
+    let r = rig()
+    talking(mut r)
+    let lines = closed(mut r)
+    assert lines[lines.len() - 1] == "failed Le micro s'est arrêté."
+    assert !lines.contains("close mic")
+    assert lines.contains("leave")
+}
+
+test "A-217 an approval is awaited ten minutes" {
+    let r = rig()
+    thinking(mut r)
+    assert tell(mut r, .Approval { turn: 1 }) == ["after 600000"]
+    assert tell(mut r, .Approval { turn: 1 }).is_empty()
+    assert r.trial.state == .Waiting
+    let _ = elapse(mut r)
+    assert failed_with(r, "La réponse est dans Open WebUI.")
+    assert r.failures == ["La réponse est dans Open WebUI."]
+}
+
+test "A-217 an approval answered in time stays answered" {
+    let r = rig()
+    thinking(mut r)
+    let _ = tell_at(mut r, 2000, .Approval { turn: 1 })
+    let _ = tell_at(mut r, 3000, answer())
+    assert answer_ms(r) == 2000
+    let _ = elapse(mut r)
+    assert is_done(r)
+    assert r.failures.is_empty()
+}
+
+test "A-218 an answer that is not spoken is released after three seconds" {
+    let r = rig()
+    thinking(mut r)
+    assert tell(mut r, answer()) == ["after 3000"]
+    assert r.trial.voicing
+    let _ = elapse(mut r)
+    assert !r.trial.voicing
+}
+
+test "A-218 a voice that comes after or before the answer is kept until it ends" {
+    let r = rig()
+    thinking(mut r)
+    let _ = tell(mut r, answer())
+    let _ = tell(mut r, speaks(true))
+    let _ = elapse(mut r)
+    assert r.trial.voicing
+    let _ = tell(mut r, speaks(false))
+    assert !r.trial.voicing
+
+    let early = rig()
+    thinking(mut early)
+    let _ = tell(mut early, speaks(true))
+    assert tell(mut early, answer()).is_empty()
+    assert early.trial.voicing
+    let _ = tell(mut early, speaks(false))
+    assert !early.trial.voicing
+}
+
+test "A-218 a failure, a closure and a takeover release the voice" {
+    for end in 0..3u64 {
+        let r = rig()
+        thinking(mut r)
+        let _ = tell(mut r, speaks(true))
+        let _ = tell(mut r, answer())
+        assert r.trial.voicing
+        let run = r.run
+        if end == 0 {
+            let _ = tell(mut r, .Failed { turn: 1, failure: .VoiceUnavailable })
+        } else if end == 1 {
+            assert step(mut r, .Close) == ["receive ${link.ToPhone.Mute { turn: 1 }}", "receive ${link.ToPhone.Discard { turn: 1 }}", "leave"]
+        } else {
+            let _ = step(mut r, .Replaced { run })
+            assert is_done(r)
+        }
+        assert !r.trial.voicing
+    }
+}
+
+test "A-222 A-223 a failure of the phone is shown and kept" {
+    let r = rig()
+    talking(mut r)
+    assert tell(mut r, .Failed { turn: 1, failure: .SessionExpired }) == ["close mic", "failed Reconnecte-toi sur le téléphone"]
+    assert closed(mut r).is_empty()
+
+    let asked = rig()
+    thinking(mut asked)
+    let _ = tell(mut asked, .Approval { turn: 1 })
+    let _ = tell(mut asked, .Failed { turn: 1, failure: .ModelFailed })
+    assert failed_with(asked, "Échec")
+    assert asked.failures == ["Échec"]
+}
+
+test "A-222 failures use the words of the badge" {
+    let failures: Vec<link.Failure> = [.PhoneMissing, .NoNetwork, .LinkLost, .VoiceUnavailable, .NotUnderstood, .ModelFailed, .SessionExpired]
+    let said: Vec<str> = []
+    for failure in failures {
+        said.push(words(failure))
+    }
+    assert said == ["Téléphone introuvable", "Pas de réseau", "Liaison Bluetooth coupée", "Service vocal indisponible", "Je n'ai pas compris", "Échec", "Reconnecte-toi sur le téléphone"]
+}
+
+test "A-220 leaving the screen closes a trial that listens" {
+    let r = rig()
+    talking(mut r)
+    let _ = step(mut r, .Pause)
+    assert r.trial.state == .Idle
+}
+
+test "A-220 leaving the screen leaves the answer and the approval to come" {
+    let r = rig()
+    thinking(mut r)
+    assert step(mut r, .Pause).is_empty()
+    assert r.trial.state == .Thinking
+    let _ = tell(mut r, .Approval { turn: 1 })
+    let _ = step(mut r, .Pause)
+    assert r.trial.state == .Waiting
+    let _ = tell(mut r, answer())
+    let _ = step(mut r, .Pause)
+    assert is_done(r)
+}
+
+test "A-221 the times run from the end of the phrase, the answer from its first sound" {
+    let r = rig()
+    thinking(mut r)
+    let _ = tell_at(mut r, 1800, .Understood { turn: 1, text: "Why?" })
+    let _ = tell_at(mut r, 2500, speaks(true))
+    let _ = tell_at(mut r, 4000, answer())
+    assert r.trial.state == .Done { said: "Why?", said_ms: 800, answer: "Because.", answer_ms: 1500 }
+}
+
+test "A-221 an answer without sound is timed from its text, and words before a delegation do not count" {
+    let r = rig()
+    thinking(mut r)
+    let _ = tell_at(mut r, 3000, answer())
+    assert answer_ms(r) == 2000
+
+    let delegated = rig()
+    thinking(mut delegated)
+    let _ = tell_at(mut delegated, 1200, speaks(true))
+    let _ = tell_at(mut delegated, 1500, speaks(false))
+    let _ = tell_at(mut delegated, 2500, speaks(true))
+    let _ = tell_at(mut delegated, 4000, answer())
+    assert answer_ms(delegated) == 1500
+}
+
+test "A-224 an account change ends the trial" {
+    let r = rig()
+    talking(mut r)
+    assert tell(mut r, .Link { on: true }).is_empty()
+    let _ = tell(mut r, .Link { on: false })
+    assert r.trial.state == .Idle
+}
+
+test "A-212 A-267 an answer after closing is ignored" {
+    let r = rig()
+    thinking(mut r)
+    let _ = step(mut r, .Close)
+    assert tell(mut r, answer()).is_empty()
+    assert r.trial.state == .Idle
+}
+
+test "A-219 closing while the place is asked for gives it back" {
+    let r = rig()
+    let _ = step(mut r, .Start)
+    let run = r.run
+    let _ = step(mut r, .Close)
+    assert step(mut r, .Borrowed { run, link: .Some(7) }) == ["leave"]
+    assert r.trial.state == .Idle
+}
+
+test "A-219 closing while the microphone opens releases it" {
+    let r = rig()
+    let _ = step(mut r, .Start)
+    let run = r.run
+    let _ = step(mut r, .Borrowed { run, link: .Some(1) })
+    assert step(mut r, .Close) == ["close mic", "receive ${link.ToPhone.Mute { turn: 1 }}", "receive ${link.ToPhone.Discard { turn: 1 }}", "leave"]
+    assert chunk(mut r).is_empty()
+}
+
+/// Each effect with the trial and the link it is for.
+priv fn numbered(mut r: Rig, move event: TrialEvent) -> Vec<str> {
+    let out: Vec<TrialEffect> = []
+    r.trial.step(move event, r.now, mut out)
+    let lines: Vec<str> = []
+    for effect in out {
+        lines.push(match effect {
+            .Borrow { run } => "borrow run $run"
+            .OpenMic { run } => "open mic run $run"
+            .CloseMic { run } => "close mic run $run"
+            .Receive { link, .. } => "receive link $link"
+            .Audio { link, .. } => "audio link $link"
+            .Leave { link } => "leave link $link"
+            .Failed { text } => "failed $text"
+            .After { id, .. } => "after timer $id"
+        })
+    }
+    lines
+}
+
+test "A-213 A-219 each effect names its trial and its link, and an old trial is ignored" {
+    let r = rig()
+    assert numbered(mut r, .Start) == ["borrow run 1"]
+    assert numbered(mut r, .Borrowed { run: 1, link: .Some(7) }) == ["receive link 7", "receive link 7", "open mic run 1"]
+    assert numbered(mut r, .Close) == ["close mic run 1", "receive link 7", "receive link 7", "leave link 7"]
+    assert numbered(mut r, .Start) == ["borrow run 2"]
+    assert numbered(mut r, .Borrowed { run: 2, link: .Some(8) }) == ["receive link 8", "receive link 8", "open mic run 2"]
+    assert numbered(mut r, .Sound { run: 1, pcm: [0, 64] }).is_empty()
+    assert numbered(mut r, .MicClosed { run: 1 }).is_empty()
+    assert numbered(mut r, .MicFailed { run: 1, denied: false }).is_empty()
+    assert numbered(mut r, .FromPhone { run: 1, message: answer() }).is_empty()
+    assert numbered(mut r, .Replaced { run: 1 }).is_empty()
+    assert r.trial.state == .Talking { level: 0 }
+    assert numbered(mut r, .Sound { run: 2, pcm: [0, 64] }) == ["audio link 8"]
+    assert numbered(mut r, .Send) == ["close mic run 2"]
+    assert numbered(mut r, .MicClosed { run: 2 }) == ["receive link 8"]
+}
+
+test "A-220 leaving the screen while the place is asked for never opens the microphone" {
+    for failed_before in [false, true] {
+        let r = rig()
+        if failed_before {
+            let _ = numbered(mut r, .Start)
+            let _ = numbered(mut r, .Borrowed { run: 1, link: .None })
+            assert r.trial.state is .Failed
+        }
+        let _ = numbered(mut r, .Start)
+        let run: u64 = if failed_before { 2 } else { 1 }
+        assert numbered(mut r, .Pause).is_empty()
+        assert numbered(mut r, .Borrowed { run, link: .Some(7) }) == ["leave link 7"]
+        assert r.trial.state == .Idle
+    }
+}
+
+test "A-214 a badge that wakes while the place is asked for is said" {
+    let r = rig()
+    let _ = numbered(mut r, .Start)
+    assert numbered(mut r, .Replaced { run: 1 }) == ["failed Le badge a pris la main."]
+    assert failed_with(r, "Le badge a pris la main.")
+    assert numbered(mut r, .Borrowed { run: 1, link: .Some(7) }) == ["leave link 7"]
+    assert failed_with(r, "Le badge a pris la main.")
+}

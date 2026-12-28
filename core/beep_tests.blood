@@ -1,0 +1,62 @@
+namespace core
+
+priv fn picked() -> Option<Chosen> {
+    .Some(Chosen { address: "AA", name: "Buds" })
+}
+
+test "A-192 A-205 the beep comes from the chosen device" {
+    assert beep_output(.Phone, .None, [handset(), buds()], 0) == .Some(handset())
+    assert beep_output(.Phone, picked(), [handset(), buds()], 0) == .Some(buds())
+}
+
+test "A-205 only the setting of the phone beeps, and no other device replaces an absent one" {
+    assert beep_output(.None, .None, [handset()], 0).is_none()
+    assert beep_output(.Badge, .None, [handset()], 0).is_none()
+    assert beep_output(.Phone, picked(), [handset()], 0).is_none()
+}
+
+test "A-191 A-205 a phone call silences the beep" {
+    let busy: Vec<i32> = [1, 2, 3]
+    for mode in busy {
+        assert beep_output(.Phone, .None, [handset()], mode).is_none()
+    }
+}
+
+test "A-195 A-207 a chime stops when its device or the phone is taken" {
+    assert !chime_stops(.Some(true), 0)
+    // Not known for a moment: the routing was confirmed before.
+    assert !chime_stops(.None, 0)
+    assert chime_stops(.Some(false), 0)
+    let busy: Vec<i32> = [1, 2, 3]
+    for mode in busy {
+        assert chime_stops(.Some(true), mode)
+    }
+}
+
+test "A-203 the samples are little endian with a fixed gain, clipped" {
+    assert chime_samples([1, 0, 255, 255, 0, 16]) == [4, -4, 16384]
+    assert chime_samples([0, 64, 0, 192, 9]) == [32767, -32768]
+}
+
+test "A-203 A-204 the chimes last as said and peak around sixteen thousand" {
+    provide { std.sys.Host } {
+        let names = ["open", "sent", "cancelled", "alert"]
+        let lengths: Vec<i64> = [200, 600, 560, 800]
+        for i in 0..names.len() {
+            let pcm = chime_samples(std.sys.Fs.read("app/res/raw/${names[i]}.pcm")?)
+            assert pcm.len().to_i64() == lengths[i] * CHIME_RATE / 1000
+            let peak: i64 = 0
+            for sample in pcm {
+                let value = sample.to_i64()
+                peak = std.num.max(peak, if value < 0 { -value } else { value })
+            }
+            // The alert is not one of the chimes of the call.
+            if names[i] != "alert" { assert peak >= 15000 && peak <= 17000 }
+        }
+    }
+}
+
+test "A-193 the first sample is dated from a timestamp" {
+    assert presented_at(480, 960, 1000000000, 24000) == 980000000
+    assert presented_at(1200, 960, 1000000000, 24000) == 1010000000
+}

@@ -1,0 +1,234 @@
+namespace core
+
+priv struct Stored { values: Map<str, Change> = Map.new() }
+
+priv service Spy {
+    fn keys() -> Vec<str>;
+}
+
+/// Preferences in memory: the value of a key is the last change that wrote it.
+priv layer MemoryPrefs: Prefs, Spy {
+    let state: std.sync.Mutex<Stored> = std.sync.Mutex.new(Stored {})
+
+    fn text(key: str) -> Option<str> {
+        state.with({ (mut s: Stored) -> Option<str> =>
+            let .Some(.Text { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value.clone())
+        })
+    }
+
+    fn int(key: str) -> Option<i32> {
+        state.with({ (mut s: Stored) -> Option<i32> =>
+            let .Some(.Int { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+
+    fn long(key: str) -> Option<i64> {
+        state.with({ (mut s: Stored) -> Option<i64> =>
+            let .Some(.Long { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+
+    fn flag(key: str) -> Option<bool> {
+        state.with({ (mut s: Stored) -> Option<bool> =>
+            let .Some(.Flag { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+
+    fn write(changes: Vec<Change>) {
+        state.with({ (mut s: Stored) -> () =>
+            for change in changes {
+                match change {
+                    .Text { key, value } => s.values.insert(key.clone(), .Text { key: key.clone(), value: value.clone() })
+                    .Int { key, value } => s.values.insert(key.clone(), .Int { key: key.clone(), value })
+                    .Long { key, value } => s.values.insert(key.clone(), .Long { key: key.clone(), value })
+                    .Flag { key, value } => s.values.insert(key.clone(), .Flag { key: key.clone(), value })
+                    .Remove { key } => {
+                        let _ = s.values.remove(key)
+                    }
+                }
+            }
+        })
+    }
+
+    fn keys() -> Vec<str> {
+        state.with({ (mut s: Stored) -> Vec<str> =>
+            let names: Vec<str> = []
+            for name in s.values.keys_view() {
+                names.push(name.clone())
+            }
+            names
+        })
+    }
+}
+
+priv fn put_text(key: str, value: str) needs { Prefs } {
+    Prefs.write([.Text { key: key.clone(), value: value.clone() }])
+}
+
+priv fn put_flag(key: str, value: bool) needs { Prefs } {
+    Prefs.write([.Flag { key: key.clone(), value }])
+}
+
+test "A-034 A-035 A-037 A-039 A-040 A-042 A-043 A-044 A-046 A-048 A-049 A-050 A-051 A-052 A-053 A-263 the defaults" {
+    provide { MemoryPrefs } {
+        let s = Settings.read()
+        assert s.model.is_none()
+        assert s.answer == .Silent
+        assert s.device.is_none()
+        assert s.idle_seconds == 20
+        assert s.beep == .Badge
+        assert s.link_on
+        assert !s.needs_repair
+        assert !s.badge_without_voice
+        assert s.server.is_none()
+        assert s.account.is_none()
+        assert s.called_version.is_none()
+        assert s.badge.is_none()
+        assert s.battery.is_none()
+        assert s.last_wake.is_none()
+        assert s.last_error.is_none()
+        assert IDLE_CHOICES[0] == 10 && IDLE_CHOICES[1] == 20 && IDLE_CHOICES[2] == 40 && IDLE_CHOICES[3] == 60
+    }
+}
+
+test "A-033 A-034 A-035 A-037 A-039 A-040 A-042 A-043 A-044 A-046 A-047 A-048 A-049 A-050 A-051 A-052 A-053 what is set is read back" {
+    provide { MemoryPrefs } {
+        set(.Model { model: .Some("model") })
+        set(.Answer { answer: .Phone })
+        set(.Device { device: .Some(Chosen { address: "address", name: "Earphones" }) })
+        set(.IdleSeconds { seconds: 60 })
+        set(.Beep { beep: .Phone })
+        set(.Server { server: .Some("https://webui.example.test") })
+        set(.Account { account: .Some("") })
+        set(.CalledVersion { version: .Some("0.14.3") })
+        set(.Badge { address: .Some("badge address") })
+        set(.BadgeVersion { version: .Some(0) })
+        set(.BadgeWithoutVoice { without: true })
+        set(.NeedsRepair { needed: true })
+        set(.LinkOn { on: false })
+        set(.Battery { percent: .Some(0) })
+        set(.LastWake { at_ms: .Some(5) })
+        set(.LastError { error: .Some(Said { at_ms: 7, text: "Failure" }) })
+        let s = Settings.read()
+        assert s.model == .Some("model")
+        assert s.answer == .Phone
+        assert s.device == .Some(Chosen { address: "address", name: "Earphones" })
+        assert s.idle_seconds == 60
+        assert s.beep == .Phone
+        assert s.server == .Some("https://webui.example.test")
+        assert s.account == .Some("")
+        assert s.called_version == .Some("0.14.3")
+        assert s.badge == .Some("badge address")
+        assert s.badge_version == .Some(0)
+        assert s.badge_without_voice
+        assert s.needs_repair
+        assert !s.link_on
+        assert s.battery == .Some(0)
+        assert s.last_wake == .Some(5)
+        assert s.last_error == .Some(Said { at_ms: 7, text: "Failure" })
+        let keys = Spy.keys()
+        for key in ["model", "answer", "deviceAddress", "deviceName", "idleSeconds", "beepOn", "server", "account", "calledVersion", "badge", "badgeVersion", "badgeWithoutVoice", "needsRepair", "linkOn", "battery", "lastWake", "errorText", "errorTime"] {
+            assert keys.contains(key)
+        }
+        assert keys.len() == 18
+    }
+}
+
+test "A-035 A-036 A-040 A-041 the old settings are taken over and never erased" {
+    provide { MemoryPrefs } {
+        put_text("mode", "LOUD")
+        put_flag("beep", true)
+        assert Settings.read().answer == .Phone
+        assert Settings.read().beep == .Badge
+        put_text("mode", "DISCREET")
+        put_flag("beep", false)
+        assert Settings.read().answer == .Silent
+        assert Settings.read().beep == .None
+        put_text("mode", "LOUD")
+        set(.Answer { answer: .Silent })
+        set(.Beep { beep: .Phone })
+        assert Settings.read().answer == .Silent
+        assert Settings.read().beep == .Phone
+        assert Spy.keys().contains("mode") && Spy.keys().contains("beep")
+    }
+}
+
+test "A-035 A-039 A-040 A-047 A-051 unknown values fall back to the defaults" {
+    provide { MemoryPrefs } {
+        put_text("mode", "SHOUTING")
+        Prefs.write([.Int { key: "idleSeconds", value: 7 }, .Int { key: "battery", value: 200 }, .Int { key: "badgeVersion", value: -1 }])
+        assert Settings.read().answer == .Silent
+        put_text("answer", "SHOUTING")
+        put_text("beepOn", "EVERYWHERE")
+        let s = Settings.read()
+        assert s.answer == .Silent
+        assert s.beep == .Badge
+        assert s.idle_seconds == 20
+        assert s.battery.is_none()
+        assert s.badge_version.is_none()
+        Prefs.write([.Int { key: "battery", value: 100 }])
+        assert Settings.read().battery == .Some(100)
+    }
+}
+
+test "A-037 the device is missing when its address or its name is" {
+    provide { MemoryPrefs } {
+        put_text("deviceAddress", "address")
+        assert Settings.read().device.is_none()
+        Prefs.write([.Remove { key: "deviceAddress" }, .Text { key: "deviceName", value: "name" }])
+        assert Settings.read().device.is_none()
+    }
+}
+
+test "A-038 a masked address is read as hidden" {
+    provide { MemoryPrefs } {
+        set(.Device { device: .Some(Chosen { address: "XX:XX:XX:XX:EE:FF", name: "Earphones" }) })
+        assert Settings.read().device == .Some(Chosen { address: "", name: "Earphones" })
+        assert shown_address("XX:XX:XX:XX:EE:FF") == ""
+        assert shown_address("AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"
+    }
+}
+
+test "A-045 the date of the last look is kept and removed" {
+    provide { MemoryPrefs } {
+        assert Settings.read().alerts_seen.is_none()
+        set(.AlertsSeen { at_s: .Some(1700000000) })
+        assert Settings.read().alerts_seen == .Some(1700000000)
+        set(.AlertsSeen { at_s: .None })
+        assert Spy.keys().is_empty()
+    }
+}
+
+test "A-034 A-037 A-046 A-047 A-051 A-052 A-053 nothing removes a value" {
+    provide { MemoryPrefs } {
+        set(.Device { device: .Some(Chosen { address: "address", name: "Earphones" }) })
+        set(.Battery { percent: .Some(50) })
+        set(.BadgeVersion { version: .Some(2) })
+        set(.LastWake { at_ms: .Some(5) })
+        set(.LastError { error: .Some(Said { at_ms: 7, text: "Failure" }) })
+        set(.Badge { address: .Some("badge address") })
+        set(.Model { model: .Some("m") })
+        set(.Device { device: .None })
+        set(.Battery { percent: .None })
+        set(.BadgeVersion { version: .None })
+        set(.LastWake { at_ms: .None })
+        set(.LastError { error: .None })
+        set(.Badge { address: .None })
+        set(.Model { model: .None })
+        assert Spy.keys().is_empty()
+    }
+}
+
+test "A-054 a permission asked once is remembered" {
+    provide { MemoryPrefs } {
+        assert !asked("nearby")
+        mark_asked(["nearby"])
+        assert asked("nearby")
+        assert !asked("microphone")
+        assert Spy.keys().contains("asked:nearby")
+    }
+}

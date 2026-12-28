@@ -1,0 +1,147 @@
+namespace core
+
+priv fn named(lock: Lock) -> str {
+    match lock {
+        .Event => "Event"
+        .Delay => "Delay"
+        .Check => "Check"
+    }
+}
+
+priv fn said(steps: Vec<Watch>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for step in steps {
+        lines.push(match step {
+            .Hold { lock, ms } => "${named(lock)} ${ms / 1000}"
+            .Release { lock } => "${named(lock)} off"
+            .Listen { on } => "listen $on"
+            .Alarm { on } => "alarm $on"
+            .CheckLive => "look"
+            .NetworkBack => "back"
+        })
+    }
+    lines
+}
+
+@derive(Copy)
+priv struct Sentry {
+    vigil: Vigil
+    now: i64 = 0
+}
+
+priv fn sentry() -> Sentry {
+    Sentry { vigil: Vigil.new() }
+}
+
+priv fn live(mut r: Sentry, on: bool) -> Vec<str> {
+    let out: Vec<Watch> = []
+    r.vigil.live(on, mut out)
+    said(out)
+}
+
+priv fn event(mut r: Sentry, happened: webui.live.Signal) -> Vec<str> {
+    let out: Vec<Watch> = []
+    r.vigil.event(happened, r.now, mut out)
+    said(out)
+}
+
+priv fn heard_of(mut r: Sentry, change: webui.live.Change) -> Vec<str> {
+    event(mut r, .Changed { chat_id: "c", message_id: .None, change })
+}
+
+priv fn delays(mut r: Sentry, count: i64) -> Vec<str> {
+    let out: Vec<Watch> = []
+    r.vigil.delays(count, mut out)
+    said(out)
+}
+
+priv fn check(mut r: Sentry) -> Vec<str> {
+    let out: Vec<Watch> = []
+    r.vigil.check(mut out)
+    said(out)
+}
+
+priv fn alarmed(mut r: Sentry) -> Vec<str> {
+    let out: Vec<Watch> = []
+    r.vigil.alarmed(mut out)
+    said(out)
+}
+
+priv fn available(mut r: Sentry, joined: bool) -> Vec<str> {
+    let out: Vec<Watch> = []
+    r.vigil.available(joined, mut out)
+    said(out)
+}
+
+test "A-130 A-131 each event holds the processor, once a loss until the next join" {
+    let r = sentry()
+    let _ = live(mut r, true)
+    assert event(mut r, .Joined) == ["Event 45"]
+    assert heard_of(mut r, .Blocked) == ["Event 45"]
+    assert event(mut r, .Lost) == ["Event 45"]
+    assert event(mut r, .Lost).is_empty()
+    assert event(mut r, .Joined) == ["Event 45"]
+    assert event(mut r, .Lost) == ["Event 45"]
+}
+
+test "A-129 A-130 what is only followed holds shortly and never cuts a longer hold" {
+    let r = sentry()
+    let _ = live(mut r, true)
+    let short: Vec<webui.live.Change> = [.Output, .Read]
+    for change in short {
+        r.now += 100000
+        assert heard_of(mut r, change) == ["Event 5"]
+    }
+    let long: Vec<webui.live.Change> = [.Blocked, .Finished, .Failed]
+    for change in long {
+        assert heard_of(mut r, change) == ["Event 45"]
+    }
+    r.now += 39000
+    assert heard_of(mut r, .Output).is_empty()
+    r.now += 1000
+    assert heard_of(mut r, .Read) == ["Event 5"]
+    let _ = live(mut r, false)
+    let _ = live(mut r, true)
+    assert heard_of(mut r, .Output) == ["Event 5"]
+}
+
+test "A-129 A-132 a delay holds the processor while it runs, then ten seconds more" {
+    let r = sentry()
+    let _ = live(mut r, true)
+    assert delays(mut r, 0).is_empty()
+    assert delays(mut r, 2) == ["Delay 60"]
+    assert heard_of(mut r, .Blocked) == ["Event 45", "Delay 60"]
+    assert delays(mut r, 0) == ["Delay 10"]
+    assert delays(mut r, 0).is_empty()
+    assert delays(mut r, 1) == ["Delay 60"]
+}
+
+test "A-136 A-137 listening starts and stops with the following, which releases everything" {
+    let r = sentry()
+    assert live(mut r, true) == ["listen true", "alarm true"]
+    assert live(mut r, true).is_empty()
+    let _ = delays(mut r, 1)
+    assert live(mut r, false) == ["listen false", "alarm false", "Event off", "Delay off", "Check off"]
+    assert delays(mut r, 1).is_empty()
+    assert alarmed(mut r).is_empty()
+    assert check(mut r).is_empty()
+    assert available(mut r, false).is_empty()
+}
+
+test "A-129 A-133 A-134 the alarm looks at the connection and comes back, as does the screen" {
+    let r = sentry()
+    let _ = live(mut r, true)
+    assert alarmed(mut r) == ["Check 15", "look", "alarm true"]
+    assert check(mut r) == ["Check 15", "look"]
+    assert ALARM_MS == 15 * 60 * 1000
+}
+
+test "A-135 the network already there does not cut a joined connection" {
+    let r = sentry()
+    let _ = live(mut r, true)
+    assert available(mut r, true).is_empty()
+    assert available(mut r, true) == ["Check 15", "back"]
+    let _ = live(mut r, false)
+    let _ = live(mut r, true)
+    assert available(mut r, false) == ["Check 15", "back"]
+}

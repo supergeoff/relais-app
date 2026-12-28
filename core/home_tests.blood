@@ -1,0 +1,406 @@
+namespace core
+
+/// Paris: one hour ahead in winter, two after 2027-03-28.
+priv layer Paris: Zone {
+    fn offset_s(wall_ms: i64) -> i64 {
+        if wall_ms >= 1806195600000 { 7200 } else { 3600 }
+    }
+}
+
+priv layer NewYork: Zone {
+    fn offset_s(wall_ms: i64) -> i64 {
+        -18000
+    }
+}
+
+/// A moment of December 2026 in the local time of the winter.
+priv fn december(day: i64, hour: i64, minute: i64) -> i64 {
+    ((20787 + day) * 86400 + hour * 3600 + minute * 60 - 3600) * 1000
+}
+
+priv fn now() -> i64 {
+    december(26, 10, 0)
+}
+
+priv fn camille() -> Account {
+    .In { name: "Camille", server: "https://chat.exemple.fr" }
+}
+
+priv fn good() -> Health {
+    Health { bluetooth: true, notifications: true, battery: true }
+}
+
+priv fn associated() -> Settings {
+    Settings { badge: .Some("badge address"), battery: .Some(82), last_wake: .Some(december(26, 9, 12)), server: .Some("https://chat.exemple.fr") }
+}
+
+priv fn page(move account: Account, status: LinkStatus, settings: Settings, version: Option<str>, health: Health) -> Home needs { Zone } {
+    home(account, status, settings, version, health, now())
+}
+
+priv fn known() -> Option<str> {
+    .Some("0.14.3")
+}
+
+priv fn warning(text: str, fix: Fix) -> Option<NoticeText> {
+    .Some(NoticeText { text: text.clone(), tone: .Warning, fix: .Some(fix) })
+}
+
+test "A-235 the first launch, then the browser" {
+    provide { Paris } {
+        let settings = Settings {}
+        let first = page(.None, .NoBadge, settings, .None, Health { bluetooth: false, notifications: false, battery: false })
+        assert first.pill.word == "Aucun badge"
+        assert first.step == .SignIn
+        assert first.notice.is_none()
+        let waiting = page(.Waiting { url: "https://chat.exemple.fr/auth" }, .NoBadge, settings, .None, good())
+        assert waiting.step == .WaitBrowser
+        assert waiting.notice.is_none()
+    }
+}
+
+test "A-235 A-243 A-237 an account without a badge, then the code of the association" {
+    provide { Paris } {
+        let settings = Settings {}
+        let linked = page(camille(), .NoBadge, settings, known(), good())
+        assert linked.step == .Pair
+        assert linked.account == "Camille, chat.exemple.fr"
+        assert linked.notice.is_none()
+        let pairing = page(camille(), .Pairing, settings, known(), good())
+        assert pairing.pill.word == "Association"
+        assert pairing.step == .Pair
+        assert pairing.notice == .Some(NoticeText { text: "Tape le code à six chiffres affiché sur le badge.", tone: .Neutral })
+    }
+}
+
+test "A-235 A-242 A-244 everything is ready, then a conversation" {
+    provide { Paris } {
+        let settings = associated()
+        let ready = page(camille(), .Waiting, settings, known(), good())
+        assert ready.pill == Pill { word: "En attente", tone: .Neutral }
+        assert ready.step == .Ready
+        assert ready.notice.is_none()
+        assert ready.badge == "Dernier réveil à 09:12, batterie à 82 %"
+        assert ready.account == "Camille, chat.exemple.fr"
+        assert ready.conversation == "Celui de mon compte, réponse écrite"
+        let linked = page(camille(), .Linked, settings, known(), good())
+        assert linked.pill == Pill { word: "Relié", tone: .Success }
+        assert linked.badge == "Relié, batterie à 82 %"
+        assert linked.notice.is_none()
+    }
+}
+
+test "A-237 A-273 a phone setting to correct is said once a badge is there" {
+    provide { Paris } {
+        let health = Health { bluetooth: true, notifications: true, battery: false }
+        assert page(camille(), .Waiting, associated(), known(), health).notice == warning("L'économiseur de batterie peut couper la liaison avec le badge.", .Battery)
+        let none = Settings {}
+        assert page(camille(), .NoBadge, none, known(), health).notice.is_none()
+    }
+}
+
+test "A-235 A-237 A-238 signed out or expired" {
+    provide { Paris } {
+        let settings = associated()
+        let out = page(.None, .Waiting, settings, .None, good())
+        assert out.step == .SignIn
+        assert out.notice.is_none()
+        assert out.badge == "Dernier réveil à 09:12, batterie à 82 %"
+        let expired = page(.Expired, .Waiting, settings, .None, good())
+        assert expired.step == .SignIn
+        assert expired.notice == .Some(NoticeText { text: "Ta session a expiré. Reconnecte-toi pour reparler au badge.", tone: .Danger })
+    }
+}
+
+// These depend on `phone.is_newer`.
+test "A-239 A-252 a newer server is told until a call was answered on it" {
+    provide { Paris } {
+        let settings = associated()
+        assert version_detail(.Some("0.15.0"), settings) == .Some("Plus récente que RELAIS")
+        assert version_detail(known(), settings) == .Some("Vérifiée avec RELAIS")
+        assert version_detail(.Some("0.14.1"), settings).is_none()
+        assert version_detail(.None, settings).is_none()
+        assert page(camille(), .Waiting, settings, .Some("0.15.0"), good()).notice == warning("Ton serveur est en version 0.15.0. RELAIS a été vérifiée avec la 0.14.3. Ce message disparaîtra après un appel réussi.", .TryCall)
+        let called = Settings { badge: .Some("badge address"), called_version: .Some("0.15.0") }
+        assert page(camille(), .Waiting, called, .Some("0.15.0"), good()).notice.is_none()
+        assert version_detail(.Some("0.15.0"), called) == .Some("Vérifiée avec RELAIS")
+        assert version_detail(.Some("0.15.1"), called) == .Some("Plus récente que RELAIS")
+        let again = page(camille(), .Waiting, called, .Some("0.15.1"), good()).notice
+        assert again is .Some(notice) && notice.fix is .Some(fix) && fix == .TryCall
+    }
+}
+
+test "A-235 A-237 A-242 the badge is to associate again" {
+    provide { Paris } {
+        let settings = Settings { badge: .Some("badge address"), needs_repair: true }
+        let home = page(camille(), .Repair, settings, known(), good())
+        assert home.pill == Pill { word: "À associer", tone: .Danger }
+        assert home.step == .Pair
+        assert home.notice == .Some(NoticeText { text: "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau.", tone: .Danger, fix: .Some(.Associate) })
+    }
+}
+
+priv fn text_of(home: Home) -> str {
+    let .Some(notice) = home.notice else { return "" }
+    notice.text.clone()
+}
+
+test "A-237 A-238 one message in the order of priority" {
+    provide { Paris } {
+        let broken = Settings { badge: .Some("badge address"), needs_repair: true }
+        let bad = Health { bluetooth: false, notifications: false, battery: false }
+        assert text_of(page(.Expired, .Repair, broken, .Some("0.15.0"), bad)) == "Ta session a expiré. Reconnecte-toi pour reparler au badge."
+        assert text_of(page(camille(), .Repair, broken, .Some("0.15.0"), bad)) == "Le badge ne reconnaît plus ce téléphone. Associe-le de nouveau."
+        let settings = associated()
+        assert text_of(page(camille(), .UpdateBadge, settings, .Some("0.15.0"), bad)) == "Mets à jour le badge."
+        assert text_of(page(camille(), .UpdateApp, settings, .Some("0.15.0"), bad)) == "Mets à jour RELAIS."
+        assert text_of(page(camille(), .Waiting, settings, .Some("0.15.0"), bad)) == "Autorise les appareils à proximité."
+    }
+}
+
+test "A-242 A-244 A-246 the lines of the home page" {
+    provide { Paris } {
+        let stopped = Settings { badge: .Some("b"), link_on: false }
+        assert page(camille(), .Off, stopped, known(), good()).badge == "Liaison arrêtée"
+        let older = Settings { badge: .Some("b"), last_wake: .Some(december(24, 18, 5)) }
+        assert page(camille(), .Waiting, older, known(), good()).badge == "Dernier réveil le 24/12 à 18:05"
+        let never = Settings { badge: .Some("b"), model: .Some("Modèle rapide") }
+        let home = page(camille(), .Waiting, never, known(), good())
+        assert home.badge == "Pas encore réveillé"
+        assert home.conversation == "Modèle rapide, réponse écrite"
+        let spoken = Settings { answer: .Badge }
+        assert page(camille(), .Waiting, spoken, known(), good()).conversation == "Celui de mon compte, réponse sur le badge"
+        let phone_answer = Settings { answer: .Phone }
+        assert page(camille(), .Waiting, phone_answer, known(), good()).conversation == "Celui de mon compte, réponse sur le téléphone"
+        let device = Settings { answer: .Phone, device: .Some(Chosen { address: "a", name: "Écouteurs" }) }
+        assert page(camille(), .Waiting, device, known(), good()).conversation == "Celui de mon compte, réponse sur Écouteurs"
+        assert page(.In { name: "", server: "https://chat.exemple.fr/" }, .Waiting, device, known(), good()).account == "chat.exemple.fr"
+        assert page(.Expired, .Waiting, device, known(), good()).account == ""
+    }
+}
+
+test "A-243 A-251 the host is the authority of the address" {
+    assert host("https://chat.exemple.fr/") == "chat.exemple.fr"
+    assert host("http://user@127.0.0.1:8080/path?q#f") == "user@127.0.0.1:8080"
+    assert host("https://[::1]:3000") == "[::1]:3000"
+    assert host("//chat.exemple.fr/x") == "chat.exemple.fr"
+    assert host("chat.exemple.fr") == "chat.exemple.fr"
+    assert host("https://chat exemple.fr/") == "https://chat exemple.fr/"
+    assert host("https:///path") == "https:///path"
+}
+
+test "A-246 A-255 the badge page says since when or that the link is off" {
+    provide { Paris } {
+        let settings = associated()
+        assert badge_detail(settings, .Waiting, now()) == "Dernier réveil à 09:12"
+        assert badge_detail(settings, .Linked, now()) == "Relié depuis 09:12"
+        let off = Settings { link_on: false }
+        assert badge_detail(off, .Off, now()) == "Le badge ne peut pas joindre le téléphone"
+        let never = Settings {}
+        assert badge_detail(never, .Linked, now()) == "Pas encore réveillé"
+    }
+}
+
+test "A-246 A-270 the last error, with the zone of each moment" {
+    provide { Paris } {
+        assert last_error_text(.None, now()) == "Aucune"
+        assert last_error_text(.Some(Said { at_ms: december(26, 8, 12), text: "Pas de réseau" }), now()) == "Pas de réseau, aujourd'hui à 08:12"
+        assert last_error_text(.Some(Said { at_ms: december(24, 8, 12), text: "Pas de réseau" }), now()) == "Pas de réseau, le 24/12 à 08:12"
+        assert last_error_text(.Some(Said { at_ms: december(26, 8, 12), text: "Le micro ne s'ouvre pas." }), now()) == "Le micro ne s'ouvre pas, aujourd'hui à 08:12"
+        assert last_error_text(.Some(Said { at_ms: december(26, 8, 12), text: "Non.." }), now()) == "Non., aujourd'hui à 08:12"
+        // 2027-06-30 22:30 UTC is already July in summer time.
+        assert last_error_text(.Some(Said { at_ms: 1814394600000, text: "x" }), now()) == "x, le 01/07 à 00:30"
+    }
+}
+
+test "A-246 A-270 a date before the epoch is rounded down" {
+    provide { NewYork } {
+        assert last_error_text(.Some(Said { at_ms: 0, text: "x" }), now()) == "x, le 31/12 à 19:00"
+        assert last_error_text(.Some(Said { at_ms: -1, text: "x" }), 0) == "x, aujourd'hui à 18:59"
+    }
+}
+
+test "A-240 a problem of the badge is said when nothing more urgent is" {
+    let newer: Option<NoticeText> = .Some(NoticeText { text: "new", tone: .Warning, fix: .Some(.TryCall) })
+    let urgent: Option<NoticeText> = .Some(NoticeText { text: "expired", tone: .Danger })
+    let problem: Option<NoticeText> = .Some(NoticeText { text: "Badge introuvable.", tone: .Danger })
+    assert problem_notice(.None, .Some("Badge introuvable.")) == problem
+    assert problem_notice(newer, .Some("Badge introuvable.")) == problem
+    assert problem_notice(urgent, .Some("Badge introuvable.")) == urgent
+    assert problem_notice(.None, .None).is_none()
+}
+
+priv fn permission(name: str, granted: bool, asked_earlier: bool, asks_again: bool) -> Permission {
+    Permission { name: name.clone(), granted, asked_earlier, asks_again }
+}
+
+priv fn for_good(granted: bool, notified: bool, asked_earlier: bool, asks_before: bool, asks_after: bool) -> bool {
+    let before = silent_before([
+        permission("scan", granted, asked_earlier, asks_before)
+        permission("connect", granted, asked_earlier, asks_before)
+        permission("notify", notified, asked_earlier, asks_before)
+    ])
+    let after: Vec<Permission> = [
+        permission("scan", granted, asked_earlier, asks_after)
+        permission("connect", granted, asked_earlier, asks_after)
+        permission("notify", notified, asked_earlier, asks_after)
+    ]
+    refused_for_good(after, ["scan", "connect"], before)
+}
+
+test "A-054 A-272 a refusal that Android no longer asks about leads to the settings" {
+    assert for_good(false, false, true, false, false)
+    // A first dialog dismissed without an answer.
+    assert !for_good(false, false, false, false, false)
+    // Refused just now: Android was still asking before.
+    assert !for_good(false, false, true, true, false)
+    assert !for_good(false, false, true, false, true)
+    // A refusal of the notifications alone does not count.
+    assert !for_good(true, false, true, false, false)
+}
+
+test "A-236 A-241 the lines of the home page at each step" {
+    assert home_lines(.Ready, true) == [.Badge, .Account, .Conversation, .Diagnostic, .Help]
+    assert home_lines(.Pair, false) == [.Conversation, .Diagnostic, .Help]
+    assert home_lines(.Pair, true) == [.Conversation, .Diagnostic, .Help]
+    assert home_lines(.SignIn, true) == [.Badge, .Help]
+    assert home_lines(.WaitBrowser, false).is_empty()
+}
+
+test "A-267 A-268 the open microphone is not announced" {
+    assert spoken_state(.Talking { level: 0 }).is_none()
+    assert spoken_state(.Idle).is_none()
+    assert spoken_state(.Thinking) == .Some("Réponse en cours…")
+    assert spoken_state(.Waiting) == .Some("À valider dans Open WebUI")
+    assert spoken_state(.Done { said: "a", said_ms: 0, answer: "b", answer_ms: 0 }) == .Some("Réussi")
+    assert spoken_state(.Failed { text: "Le micro s'est arrêté." }) == .Some("Le micro s'est arrêté.")
+}
+
+test "A-249 the message of a sign-in that has not succeeded" {
+    assert sign_in_message(.Waiting { url: "u" }, .None, true) == .Some("Aucun navigateur sur ce téléphone.")
+    assert sign_in_message(.None, .Some("refused"), false) == .Some("refused")
+    assert sign_in_message(camille(), .Some("refused"), true).is_none()
+}
+
+test "A-262 a chosen device that is absent stays in the list" {
+    let outputs: Vec<Output> = [
+        Output { id: 2, kind: .Earphones, address: "AA", name: "Buds", bluetooth: true }
+        Output { id: 3, kind: .Earphones, address: "", name: "Wire" }
+    ]
+    let there = device_choices(.Some(Chosen { address: "AA", name: "Buds" }), outputs)
+    assert there.len() == 2
+    assert there[0] == DeviceChoice { device: Chosen { address: "AA", name: "Buds" }, detail: "Connectés en Bluetooth", selected: true }
+    assert there[1] == DeviceChoice { device: Chosen { address: "", name: "Wire" }, detail: "Branchés au téléphone", selected: false }
+    let away = device_choices(.Some(Chosen { address: "BB", name: "Car" }), outputs)
+    assert away.len() == 3
+    assert away[2] == DeviceChoice { device: Chosen { address: "BB", name: "Car" }, detail: "Non connecté", selected: true }
+    let by_name = device_choices(.Some(Chosen { address: "CC", name: "Wire" }), outputs)
+    assert by_name.len() == 2 && !by_name[0].selected && by_name[1].selected
+    assert device_choices(.None, outputs).len() == 2
+}
+
+test "A-237 A-254 the message of the badge page, none while an association is under way" {
+    let settings = associated()
+    assert badge_notice(.Waiting, settings).is_none()
+    let pairing: Option<NoticeText> = .Some(NoticeText { text: PAIRING_TEXT.clone(), tone: .Neutral })
+    assert badge_notice(.Pairing, settings) == pairing
+    let broken = Settings { badge: .Some("b"), needs_repair: true }
+    let repair: Option<NoticeText> = .Some(NoticeText { text: REPAIR_TEXT.clone(), tone: .Danger, fix: .Some(.Associate) })
+    assert badge_notice(.Repair, broken) == repair
+    assert badge_notice(.Searching, broken).is_none()
+    assert associating(.Connecting, broken)
+    assert associating(.Connecting, Settings {})
+    assert !associating(.Connecting, settings)
+}
+
+test "A-240 a message is announced when its text is new" {
+    assert new_messages(["a"], ["a", "b"]) == ["b"]
+    assert new_messages(["a", "b"], ["b"]).is_empty()
+}
+
+test "A-251 a button goes under its text when the text is large" {
+    assert !stacked(1.0)
+    assert !stacked(1.15)
+    assert stacked(1.3)
+}
+
+test "A-248 a sign-in shows that it works until the browser or an error" {
+    assert connecting(true, .None, .None)
+    assert connecting(true, .Expired, .None)
+    assert !connecting(false, .None, .None)
+    assert !connecting(true, .Waiting { url: "u" }, .None)
+    assert !connecting(true, camille(), .None)
+    assert !connecting(true, .None, .Some("refused"))
+}
+
+test "A-211 the first trial also asks for the notifications, only once" {
+    let microphone = "android.permission.RECORD_AUDIO"
+    let notifications = "android.permission.POST_NOTIFICATIONS"
+    assert trial_permissions(false, false, false, 34) == [microphone.clone(), notifications.clone()]
+    assert trial_permissions(true, false, false, 33) == [notifications.clone()]
+    assert trial_permissions(true, false, true, 34).is_empty()
+    assert trial_permissions(false, false, true, 34) == [microphone.clone()]
+    assert trial_permissions(false, false, false, 32) == [microphone.clone()]
+}
+
+test "A-264 a badge that cannot speak is to be associated again" {
+    let text = "Mets le badge à jour, puis oublie-le et associe-le de nouveau pour entendre la réponse."
+    let notice: Option<NoticeText> = .Some(NoticeText { text, tone: .Neutral })
+    assert voice_notice(.Badge, true, true) == notice
+    assert voice_notice(.Badge, true, false).is_none()
+    assert voice_notice(.Badge, false, true).is_none()
+    assert voice_notice(.Phone, true, true).is_none()
+}
+
+test "A-268 A-269 a delay has one decimal, halves up" {
+    assert seconds(1250) == "1,3 s"
+    assert seconds(1249) == "1,2 s"
+    assert seconds(1050) == "1,1 s"
+    assert seconds(0) == "0,0 s"
+    assert seconds(12000) == "12,0 s"
+}
+
+test "A-237 A-245 A-272 A-273 each wrong setting has its message and its button" {
+    assert health_notice(good()).is_none()
+    assert health_summary(good()) == "Réglages du téléphone"
+    let wrong = [
+        Health { bluetooth: false, notifications: true, battery: true }
+        Health { bluetooth: true, notifications: false, battery: true }
+        Health { bluetooth: true, notifications: true, battery: false }
+    ]
+    let expected = [
+        warning("Autorise les appareils à proximité.", .Bluetooth)
+        warning("Autorise les notifications.", .Notifications)
+        warning("L'économiseur de batterie peut couper la liaison avec le badge.", .Battery)
+    ]
+    for i in 0..wrong.len() {
+        assert health_notice(wrong[i]) == expected[i]
+        assert health_summary(wrong[i]) == "Un réglage est à corriger"
+    }
+    let corrected: Vec<Fix> = [.Bluetooth, .Notifications, .Battery]
+    for fix in corrected {
+        assert fix.label() == "Corriger"
+    }
+    assert Fix.Associate.label() == "Associer"
+    assert Fix.TryCall.label() == "Essayer un appel"
+}
+
+test "A-236 the pages and the lists keep their names through a restart" {
+    let pages: Vec<Page> = [.Home, .Badge, .Account, .Conversation, .Diagnostic, .Help]
+    let titles: Vec<str> = []
+    for page in pages {
+        titles.push(page.title())
+        let saved = page.saved_name()
+        assert Page.from_saved(.Some(saved)) == page
+    }
+    assert titles == ["RELAIS", "Badge", "Compte", "Conversation", "Diagnostic", "Aide"]
+    assert Page.from_saved(.None) == .Home
+    assert Page.from_saved(.Some("nowhere")) == .Home
+    let sheets: Vec<Sheet> = [.Model, .Device]
+    for sheet in sheets {
+        let saved = sheet.saved_name()
+        assert Sheet.from_saved(.Some(saved)) == .Some(sheet)
+    }
+    assert Sheet.from_saved(.None).is_none()
+    assert Sheet.from_saved(.Some("x")).is_none()
+}
