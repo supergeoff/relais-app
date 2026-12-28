@@ -1,0 +1,74 @@
+/// The sound of the call: its rates, and where it is played.
+namespace call
+
+/// From the 16 kHz of the badge to the 24 kHz of the server. It keeps its state from one block to the next.
+pub struct Resampler { priv previous: i32 }
+
+pub fn Resampler.new() -> Resampler { Resampler { previous: 0 } } // STUB
+pub fn Resampler.convert(mut r: Resampler, pcm16k: [u8]) -> Vec<u8> { [] } // STUB
+
+/// From the 24 kHz of the server to the 16 kHz of the badge.
+pub struct Downsampler { priv past: Vec<i16> }
+
+pub fn Downsampler.new() -> Downsampler { Downsampler { past: [] } } // STUB
+pub fn Downsampler.convert(mut d: Downsampler, pcm24k: [u8]) -> Vec<i16> { [] } // STUB
+/// What the filter still holds of the last samples. It then starts anew.
+pub fn Downsampler.end(mut d: Downsampler) -> Vec<i16> { [] } // STUB
+
+/// Where the voice is played. No operation waits.
+pub shareable service Speaker {
+    /// Queues PCM 16 bit mono at 24 kHz.
+    fn play(pcm24k: Vec<u8>);
+    /// Drops what is queued and not yet heard.
+    fn stop();
+    /// Samples heard since the speaker was made: it never goes back.
+    fn played_samples() -> i64;
+    /// False when nothing can be heard: there is no audio output.
+    fn available() -> bool;
+}
+
+pub const OUTPUT_RATE: i64 = 24000
+
+/// 100 ms of PCM 16 bit mono.
+pub const OUTPUT_BUFFER: i64 = 4800
+
+/// The audio outputs, 16 bit mono at 24 kHz. Only opening and closing may take long. An output that broke
+/// fails with `LineLost`.
+pub shareable service Outputs {
+    /// Nothing when there is no output.
+    fn open() -> Option<u64>;
+    /// Bytes that [write] takes without waiting.
+    fn free(line: u64) -> i64 fails { LineLost };
+    /// Samples played since the opening.
+    fn position(line: u64) -> i64 fails { LineLost };
+    fn write(line: u64, pcm: [u8]) fails { LineLost };
+    /// Drops what was not played.
+    fn close(line: u64);
+    /// Whether something could be heard now.
+    fn present() -> bool;
+    /// A monotonic time in nanoseconds.
+    fn nanos() -> i64;
+}
+
+@derive(Copy, Eq, Show)
+pub struct LineLost {}
+
+/// The queue of the voice, `LineSpeaker` in the original. Nothing here waits for the sound. Its owner keeps it
+/// under a lock and calls [LineSpeaker.move_on], then, outside the lock, opens and closes what it asks for.
+pub struct LineSpeaker { priv queue: Vec<Vec<u8>> }
+
+pub fn LineSpeaker.new() -> LineSpeaker { LineSpeaker { queue: [] } } // STUB
+pub fn LineSpeaker.play(mut s: LineSpeaker, move pcm24k: Vec<u8>) {} // STUB
+pub fn LineSpeaker.stop(mut s: LineSpeaker) needs { Outputs } {} // STUB
+pub fn LineSpeaker.played_samples(mut s: LineSpeaker) -> i64 needs { Outputs } { 0 } // STUB
+pub fn LineSpeaker.available(mut s: LineSpeaker) -> bool needs { Outputs } { false } // STUB
+/// The lines to close, taken out of the queue.
+pub fn LineSpeaker.left(mut s: LineSpeaker) -> Vec<u64> { [] } // STUB
+/// Whether an output must be opened: `.Some(true)` with the real one, `.Some(false)` without any.
+pub fn LineSpeaker.wants(s: LineSpeaker) -> Option<bool> { .None } // STUB
+/// The answer to [LineSpeaker.wants]: the output opened, or nothing to go on without any.
+pub fn LineSpeaker.opened(mut s: LineSpeaker, line: Option<u64>) needs { Outputs } {} // STUB
+/// Moves what fits into the line. True when the last sample queued has just been played.
+pub fn LineSpeaker.move_on(mut s: LineSpeaker) -> bool needs { Outputs } { false } // STUB
+/// Nothing is open or queued: [LineSpeaker.move_on] need not be called until the next [LineSpeaker.play].
+pub fn LineSpeaker.rests(s: LineSpeaker) -> bool { true } // STUB

@@ -1,0 +1,8 @@
+/// Open WebUI: its requests, the reading of its chats and its live signals.
+Package {
+    name: "webui"
+    deps: [
+        Dep { name: "net" }
+        Dep { name: "account" }
+    ]
+}

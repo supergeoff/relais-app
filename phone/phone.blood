@@ -1,0 +1,87 @@
+/// What the badge sees: its turns, the current conversation, the delays and the failures. This is the root of
+/// the relay: it owns the conversation, the call, the sound and the alerts. One thread gives it the events in
+/// their order; it answers with effects, to be done in their order.
+namespace phone
+
+/// What happened to a take of the badge, for the sound that the host may make of it.
+@derive(Copy, Eq, Show)
+pub enum Cue { Open, Sent, Cancelled, Alert }
+
+/// What the phone asks its host while it runs. No operation waits.
+pub shareable service Host {
+    /// How long an unused call stays open.
+    fn idle_after_ms() -> i64;
+    /// When the access of the open call expires.
+    fn access_ends_ms() -> Option<i64>;
+}
+
+/// Requests made by a task.
+pub enum Job {
+    Talk { job: call.talk.Job }
+    Alerts { job: alerts.Job }
+    /// Reads the lists again for the badge.
+    Refresh { chat_id: Option<str> }
+}
+
+pub enum Done {
+    Talk { done: call.talk.Done }
+    Alerts { done: alerts.Done }
+    Refresh { chats: Option<Vec<webui.ChatSummary>>, chat: Option<std.json.Value> }
+}
+
+pub enum Event {
+    /// The badge is there. The host numbers its links: what comes through an older one is ignored. A trial
+    /// link gives no cue. The same session within 10 s goes on, any other one is a restarted badge.
+    Connected { link: u64, session: str, trial: bool }
+    /// The link is gone. The call lives 10 s more.
+    Lost { link: u64 }
+    Received { link: u64, message: link.ToPhone }
+    /// The voice of the microphone, PCM 16 bit mono at 16 kHz.
+    Audio { link: u64, turn: u32, pcm16k: Vec<u8> }
+    /// The host changed the discreet mode.
+    Output { discreet: bool }
+    Signal { signal: webui.live.Signal }
+    SpeakerIdle
+    Call { event: call.Event }
+    Job { id: u64, done: Done }
+    Timer { id: u64 }
+    /// The end of the relay: `Effect.Closed` comes within 6 s.
+    Close
+}
+
+pub enum Effect {
+    Badge { message: link.FromPhone }
+    Cue { cue: Cue }
+    Notify { chat_id: str, told: Option<alerts.Told> }
+    Approval { chat_id: str }
+    /// Each event of the call, for the logs.
+    Heard { event: call.CallEvent }
+    Open { link: u64, chat_id: Option<str> }
+    Send { link: u64, command: call.Command }
+    Hangup { link: u64 }
+    Job { id: u64, job: Job }
+    Forget { id: u64 }
+    After { ms: i64, id: u64 }
+    Closed
+}
+
+/// The services of [Phone.step].
+pub bundle Around = { call.Speaker, net.Ids, net.Time, alerts.Seen, alerts.Audible, Host }
+
+pub struct Phone {
+    priv talk: call.talk.Talk
+    priv alerts: alerts.Alerts
+}
+
+/// `run` is that of [alerts.Alerts.new].
+pub fn Phone.new(name: str, run: str, now: net.Now, mut out: Vec<Effect>) -> Phone needs { Around } {
+    let effects: Vec<call.talk.Effect> = []
+    Phone { talk: call.talk.Talk.new(.None, mut effects), alerts: alerts.Alerts.new(run) }
+} // STUB
+/// Says that this `send` has arrived, maybe before it is handled: its `start` then gives no cue.
+pub fn Phone.sending(mut p: Phone, link: u64, turn: u32) {} // STUB
+pub fn Phone.step(mut p: Phone, move event: Event, now: net.Now, mut out: Vec<Effect>) needs { Around } {} // STUB
+/// How many delays of the alerts are running.
+pub fn Phone.delays(p: Phone) -> i64 { 0 } // STUB
+/// Runs in a task.
+pub fn run(job: Job) -> Done needs { webui.Web, call.talk.ModelChoice } { .Refresh { chats: .None, chat: .None } } // STUB

@@ -1,0 +1,73 @@
+/// The voice link with the server: what is said over the WebSocket `/api/v1/audio/realtime`.
+namespace call
+
+/// What opens a call. The token travels in the first message, never in the address.
+pub struct Auth {
+    pub server: str
+    pub token: str
+    pub model_id: str
+    pub chat_id: Option<str> = .None
+    pub machine_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Ready { pub model: str, pub voice: str }
+
+/// The commands the server accepts, each with exactly its fields: any other one ends the call.
+@derive(Eq)
+pub enum Command {
+    /// PCM 16 bit mono at 24 kHz, little endian.
+    Append { pcm24k: Vec<u8> }
+    Ping
+    Cancel { response_id: str }
+    Truncate { item_id: str, content_index: i64, audio_end_ms: i64 }
+    Context { messages: Vec<webui.Line> }
+    RespondInput { item_id: str }
+    RespondResult { call_id: str }
+    Result { call_id: str, status: str, answer: str }
+    Status { status: str }
+    AnimationResult { call_id: str, status: str }
+    AnimationRespond { response_id: str }
+}
+
+pub fn Command.to_json(c: Command) -> str { "" } // STUB
+
+/// Why the server refused a call. Its own words are not kept.
+@derive(Copy, Eq, Show)
+pub enum Refusal { Disabled, NotAllowed, Model, Setup, RequestRefused, Expired, ProviderLost, Other }
+
+/// How a call was lost.
+@derive(Copy, Eq, Show)
+pub enum Loss { Network, Timeout, Protocol, Refused }
+
+/// Why a call ended or could not be opened.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    /// The connection was refused or lost. `code` is the HTTP status before the upgrade, the close code after it.
+    Bridge { code: Option<i64>, refusal: Option<Refusal>, loss: Loss }
+    /// No call is opened for a chat that answers with several models.
+    SeveralModels
+    Net { problem: net.Problem }
+    /// An event that could not be handled.
+    Broken
+}
+
+/// What a lost call means for the badge: only a loss of the network is told as such.
+pub fn failure_of(cause: Cause) -> link.Failure { .VoiceUnavailable } // STUB
+
+/// What the voice link says to the call.
+pub enum Said {
+    Ready { ready: Ready }
+    /// A JSON object received after `bridge.ready`.
+    Message { event: std.json.Value }
+    Lost { cause: Cause }
+}
+
+/// The reading of the voice link, without its socket.
+pub struct Listener { priv ready: bool }
+
+pub fn Listener.new() -> Listener { Listener { ready: false } }
+/// The first message to send once the socket is open.
+pub fn Auth.first_message(a: Auth) -> str { "" } // STUB
+/// Nothing for a message that changes nothing. After `.Lost`, nothing more is read.
+pub fn Listener.received(mut l: Listener, text: str) -> Option<Said> { .None } // STUB

@@ -1,0 +1,53 @@
+/// The account session: kept on the device, renewed before it ends, revoked at the end.
+namespace account
+
+/// The session as kept on the device. `server` has no trailing slash, the dates are in epoch seconds.
+@derive(Eq)
+pub struct Stored {
+    pub server: str
+    pub session_id: str
+    pub access_token: str
+    pub expires_at: i64
+    pub refresh_token: str
+    /// Set while a renewal has no known reply: it must be replayed with the same identifier.
+    pub pending_request_id: Option<str> = .None
+    /// When the session itself ends, if the server says it.
+    pub refresh_expires_at: Option<i64> = .None
+}
+
+pub fn Stored.to_json(s: Stored) -> str { "" } // STUB
+
+/// Nothing when the text is not a stored session.
+pub fn Stored.parse(text: str) -> Option<Stored> { .None } // STUB
+
+/// The device could not keep the session.
+@derive(Copy, Eq, Show)
+pub struct NotKept {}
+
+/// `save` must be durable when it returns: the server revokes a session whose refresh token is lost.
+pub shareable service Store {
+    fn load() -> Option<Stored>;
+    fn save(value: Stored) fails { NotKept };
+    fn clear();
+}
+
+/// The only owner of the refresh token. One layer, in one process, per store: two of them would replay a
+/// token and get the session revoked. A renewal holds a lock: two tasks never renew at once.
+pub shareable service Session {
+    /// An access token still valid for this time, renewed first when needed.
+    fn token(min_valid_s: i64) -> str fails { net.Problem };
+    /// The address of the signed-in server, without trailing slash.
+    fn server() -> str fails { net.Problem };
+    /// When the current access token ends, in epoch seconds.
+    fn ends_at() -> Option<i64>;
+    fn account_name() -> str fails { net.Problem };
+    fn server_version() -> str fails { net.Problem };
+    /// Forgets the session in every case. False when the server did not confirm that it revoked it.
+    fn sign_out() -> bool;
+}
+
+/// Sends once more a request that changes nothing: a connection kept for reuse may be dead.
+pub fn send(request: net.Request) -> net.Reply needs { net.Http } fails { net.Problem } { net.Reply { status: 0, text: "" } } // STUB
+
+/// Revokes a session that no store keeps. A renewal that it needs first stays in memory.
+pub fn revoke(session: Stored) -> bool needs { net.Http, net.Time, net.Ids } { false } // STUB

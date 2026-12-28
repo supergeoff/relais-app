@@ -1,0 +1,52 @@
+/// The live signals of the server: the part of socket.io that they need, over one WebSocket. It never sends
+/// `heartbeat`, which would mark the account as active. This is a state machine: the host owns the socket,
+/// the timers and the renewal of the token, and answers each effect with an event.
+namespace webui.live
+
+@derive(Copy, Eq, Show)
+pub enum Change { Blocked, Finished, Failed, Output, Read }
+
+@derive(Eq, Show)
+pub enum Signal {
+    /// The account is joined: what happened before is to be read again.
+    Joined
+    Lost
+    /// The same `.Finished` may come several times: the conversation is read again.
+    Changed { chat_id: str, message_id: Option<str>, change: Change }
+}
+
+pub enum Event {
+    Start
+    /// The device wakes up: a connection silent for too long is closed, an attempt that is due starts.
+    Check
+    Frame { link: u64, text: str }
+    /// The connection could not be opened, or is over.
+    Closed { link: u64 }
+    /// The answer to `.Token`.
+    Token { link: u64, ask: u64, token: Result<str, net.Problem> }
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Opens `<server>/ws/socket.io/?EIO=4&transport=websocket`, the server being the one of the session.
+    Connect { link: u64 }
+    Send { link: u64, text: str }
+    /// Drops the connection at once. Nothing of it is reported any more.
+    Cut { link: u64 }
+    /// An access token valid for 2 minutes.
+    Token { link: u64, ask: u64 }
+    /// An `Event.Timer` after this time. A timer that no longer matters is ignored by its id.
+    After { ms: i64, id: u64 }
+    /// For whom reads the socket: told before `Tell`, so that the device can be kept awake.
+    Heard { signal: Signal }
+    Tell { signal: Signal }
+    /// The session is over: nothing more comes.
+    Expired
+}
+
+pub struct State {
+    priv link: Option<u64>
+}
+
+pub fn State.new() -> State { State { link: .None } } // STUB
+pub fn step(mut s: State, move event: Event, now: net.Now, mut effects: Vec<Effect>) {} // STUB

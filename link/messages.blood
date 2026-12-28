@@ -1,0 +1,80 @@
+/// The messages exchanged with the badge, in JSON.
+namespace link
+
+@derive(Eq, Show)
+pub enum ToPhone {
+    Hello { version: i64, session: str }
+    Start { turn: u32 }
+    Send { turn: u32 }
+    Discard { turn: u32 }
+    Mute { turn: u32 }
+    Replay
+    Select { id: str }
+    NewConversation
+    AskMessages
+    ForgetPhone
+    Output { ear: bool, speaker: bool }
+    Battery { percent: i64 }
+    AlertReceived { id: str }
+    OpenAlert { id: str }
+    Choose { id: str, question: i64, choice: i64 }
+    Decide { id: str, allow: bool }
+    Dictate { turn: u32, id: str, question: i64 }
+    Awake { on: bool }
+}
+
+@derive(Eq)
+pub enum FromPhone {
+    Hello { version: i64 }
+    Link { on: bool }
+    Phone { name: str, can_replay: bool }
+    Current { id: Option<str>, title: str }
+    Conversations { items: Vec<Conversation> }
+    Messages { items: Vec<Message> }
+    Understood { turn: u32, text: str }
+    Answer { turn: u32, text: str, cut: bool }
+    Speaking { turn: u32, on: bool }
+    Approval { turn: u32 }
+    Failed { turn: u32, failure: Failure }
+    CallClosed { turn: u32 }
+    PairingCode { code: Option<u32> }
+    Settings { beep: bool }
+    Alert { id: str, title: str, sound: bool, ask: AlertAsk }
+    AlertGone { id: str }
+    Waiting { items: Vec<WaitingItem>, count: i64 }
+    AlertResult { id: str, outcome: Outcome }
+}
+
+@derive(Eq)
+pub enum AlertAsk {
+    Question { index: i64, count: i64, text: str, choices: Vec<AlertChoice>, other: bool }
+    Permission { tool: str, text: str, cut: bool }
+    Message { chat: str, text: str }
+}
+
+@derive(Eq)
+pub struct AlertChoice { pub label: str, pub detail: str }
+
+@derive(Eq)
+pub struct WaitingItem { pub id: str, pub kind: AlertKind, pub title: str, pub text: str }
+
+@derive(Eq)
+pub struct Conversation { pub id: str, pub title: str, pub when: str }
+
+@derive(Eq)
+pub struct Message { pub mine: bool, pub text: str }
+
+@derive(Copy, Eq, Show)
+pub enum AlertKind { Question, Permission, Message }
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Sent, Allowed, Refused, AlreadyHandled, Choose, NotUnderstood, NoNetwork, SessionExpired, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Failure { PhoneMissing, NoNetwork, LinkLost, VoiceUnavailable, NotUnderstood, ModelFailed, SessionExpired }
+
+/// The message in this JSON text, or nothing when it is not one.
+pub fn decode(text: str) -> Option<ToPhone> { .None } // STUB
+
+/// Compact JSON, its keys in the order of the protocol.
+pub fn encode(message: FromPhone) -> str { "" } // STUB

@@ -1,0 +1,48 @@
+/// Signing in with Open WebUI's approval page: a PKCE request, then a callback on this device.
+namespace account
+
+@derive(Copy, Eq, Show)
+pub enum SignInFailed { BadAddress, Refused, TimedOut, NotSaved, Cancelled, Net { problem: net.Problem } }
+
+/// Random bytes for the verifier and the state.
+pub shareable service Secrets {
+    fn bytes(count: u64) -> Vec<u8>;
+}
+
+/// The local address where the browser comes back. No operation waits more than 200 ms, but the reading of one
+/// request, bounded by 2 s.
+pub shareable service Callback {
+    /// Listens on a free port of 127.0.0.1 and gives it.
+    fn open() -> u16 fails { net.Problem };
+    /// The start of the next request: its first line, once its headers were read. Nothing when none came.
+    fn next() -> Option<str>;
+    /// Answers this request and closes its connection. A browser that left changes nothing.
+    fn answer(status: str, page: str);
+    fn close();
+}
+
+/// A pending sign-in.
+pub struct Attempt {
+    /// The approval page to open in a browser.
+    pub url: str
+    priv server: str
+    priv session_id: str
+    priv verifier: str
+    priv state: str
+    priv redirect: str
+    priv back: str
+    priv deadline_ms: i64
+}
+
+/// Asks the server for a sign-in request and listens for its callback. `back` ends the sentence of the last
+/// page that says where to go next: "dans le Terminal".
+pub fn begin(address: str, name: str, back: str) -> Attempt needs { net.Http, net.Time, Secrets, Callback } fails { SignInFailed } { fail SignInFailed.BadAddress } // STUB
+
+/// Whether the wait must go on. The host may give up a sign-in from another thread.
+pub shareable service Waiting {
+    fn goes_on() -> bool;
+}
+
+/// Waits for the approval, at most as long as the server keeps the request. The session is saved in the
+/// store before the browser is told that it succeeded; when it cannot be, the new session is revoked.
+pub fn Attempt.wait(a: Attempt) -> Stored needs { net.Http, net.Time, net.Ids, Callback, Store, Waiting } fails { SignInFailed } { fail SignInFailed.TimedOut } // STUB

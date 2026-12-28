@@ -1,0 +1,96 @@
+/// One voice call at a time with the server, opened by the first take and again after it closed.
+/// It is a state machine: the methods act at once, and what goes out is added to `out`. The original queued
+/// each action on one coroutine; here the caller owns the state, so the order is that of the calls.
+/// The delays use `now.wall_ms`, as the original did.
+namespace call
+
+/// What one take, from `start` to `send`, gave.
+@derive(Eq)
+pub enum Take {
+    Understood { text: str, last_item_id: str }
+    NotUnderstood
+    /// The call failed, or the text would be partial.
+    Unavailable
+}
+
+@derive(Eq)
+pub enum CallEvent {
+    Opened { model: str, voice: str }
+    /// The type of each event from the server, for the logs.
+    Received { kind: str }
+    SegmentStarted { item_id: str }
+    /// `item_id` and `call_id` say what the response answers. Without a request of ours, `requested` is false.
+    ResponseStarted { response_id: str, item_id: Option<str>, call_id: Option<str>, requested: bool }
+    Said { response_id: str, item_id: str, text: str }
+    /// PCM 16 bit mono at 24 kHz.
+    Audio { response_id: str, item_id: str, content_index: i64, pcm: Vec<u8> }
+    /// `continues`: a gesture alone answered nothing, and another response is asked for the same input.
+    ResponseDone { response_id: str, status: str, continues: bool }
+    /// The voice delegates to the chat model. [Call.result] answers it. `item_id` is the input it comes from.
+    FunctionRequested { response_id: str, call_id: str, item_id: Option<str>, request: str }
+    /// [Call.interrupt] cancelled this response: its sound is dropped from now on.
+    Interrupted { response_id: str }
+    /// A non-fatal error from the server.
+    Warning
+    /// The cause is missing when the call was closed on purpose.
+    Closed { cause: Option<Cause> }
+}
+
+/// What comes back to the call from its host.
+pub enum Event {
+    /// The answers to `Effect.Open`. They are ignored once this link was closed.
+    Ready { link: u64, ready: Ready }
+    Refused { link: u64, cause: Cause }
+    Message { link: u64, event: std.json.Value }
+    Lost { link: u64, cause: Cause }
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Asks for an [Auth], then opens a new voice link. Each attempt has its own number.
+    Open { link: u64 }
+    Send { link: u64, command: Command }
+    /// Closes the link, or gives up its opening.
+    Close { link: u64 }
+    /// An `Event.Timer` after this time. A timer that no longer matters is ignored by its id.
+    After { ms: i64, id: u64 }
+    /// In the order they happened.
+    Tell { event: CallEvent }
+    /// The result of a take given to [Call.end_take].
+    Taken { ticket: u64, take: Take }
+}
+
+pub struct Call {
+    /// The extract of the conversation that the voice must know. Its owner keeps it up to date.
+    pub context: Vec<webui.Line>
+    /// How many `CallEvent.Closed` were told.
+    pub closings: i64
+}
+
+pub fn Call.new() -> Call { Call { context: [], closings: 0 } } // STUB
+pub fn Call.step(mut c: Call, move event: Event, now: net.Now, mut out: Vec<Effect>) {} // STUB
+/// Gives `closings` as it is when the take starts: a `Closed` numbered up to it is about an earlier call.
+pub fn Call.start_take(mut c: Call, now: net.Now, mut out: Vec<Effect>) -> i64 { 0 } // STUB
+/// PCM 16 bit mono at 16 kHz.
+pub fn Call.audio(mut c: Call, pcm16k: [u8], now: net.Now, mut out: Vec<Effect>) {} // STUB
+/// `send`. `Effect.Taken` with this ticket comes once the whole take is transcribed, or cannot be.
+pub fn Call.end_take(mut c: Call, now: net.Now, mut out: Vec<Effect>) -> u64 { 0 } // STUB
+/// Asks the voice to answer a take, once no take is under way and no other response is. False when the call
+/// that heard the take is gone: nothing will be answered.
+pub fn Call.respond(mut c: Call, last_item_id: str, now: net.Now, mut out: Vec<Effect>) -> bool { false } // STUB
+/// Whether the call under way heard this item: a response can only be asked for then.
+pub fn Call.knows(c: Call, item_id: str) -> bool { false } // STUB
+/// Answers `FunctionRequested`. The status is `completed`, `failed`, `cancelled` or `deferred`.
+pub fn Call.result(mut c: Call, call_id: str, status: str, answer: str, speak: bool, now: net.Now, mut out: Vec<Effect>) {} // STUB
+/// The sound of a finished response was played, cut or ignored: the next one may be asked.
+pub fn Call.playback_idle(mut c: Call, response_id: str, now: net.Now, mut out: Vec<Effect>) {} // STUB
+/// The sound was cut after this many samples of this response: nothing is cancelled.
+pub fn Call.mute(mut c: Call, response_id: Option<str>, played_samples: i64, now: net.Now) {} // STUB
+/// Cancels the response under way and drops its sound. Right after [Call.mute], the server is also told how
+/// much of that response was heard.
+pub fn Call.interrupt(mut c: Call, now: net.Now, mut out: Vec<Effect>) {} // STUB
+/// Asks the voice to announce a state of the delegated work.
+pub fn Call.announce(mut c: Call, status: str, now: net.Now, mut out: Vec<Effect>) {} // STUB
+/// Throws the take away. True when the call was closed with it.
+pub fn Call.discard(mut c: Call, now: net.Now, mut out: Vec<Effect>) -> bool { false } // STUB
+pub fn Call.close(mut c: Call, now: net.Now, mut out: Vec<Effect>) {} // STUB

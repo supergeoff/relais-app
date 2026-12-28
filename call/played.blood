@@ -1,0 +1,24 @@
+/// The speaker that the conversation sees: the class `Sound` of `Phone.kt`.
+namespace call
+
+/// In discreet mode the voice counts as heard without being played. It keeps the sound of the voice that
+/// answers the last take, for `replay`: neither what the voice says before delegating, nor an announcement.
+pub struct Sound {
+    pub discreet: bool
+    /// The sounds counted as heard at once since the last look: each is told as an end of the queue.
+    pub idles: i64
+}
+
+pub fn Sound.new() -> Sound needs { Speaker } { Sound { discreet: false, idles: 0 } } // STUB
+pub fn Sound.play(mut s: Sound, move pcm24k: Vec<u8>) needs { Speaker } {} // STUB
+pub fn Sound.stop(mut s: Sound) needs { Speaker } {} // STUB
+pub fn Sound.played_samples(s: Sound) -> i64 needs { Speaker } { 0 } // STUB
+/// What waits to be heard counts as heard at once. True when this silenced the speaker.
+pub fn Sound.set_discreet(mut s: Sound, on: bool) -> bool needs { Speaker } { false } // STUB
+pub fn Sound.expect(mut s: Sound, item_id: str) {} // STUB
+/// Learns an event of the call before the conversation does. True when what can be said again may have changed.
+pub fn Sound.heard(mut s: Sound, event: CallEvent) -> bool { false } // STUB
+pub fn Sound.forget(mut s: Sound) {} // STUB
+pub fn Sound.remembers(s: Sound) -> bool { false } // STUB
+/// Plays the memory, even in discreet mode. Returns [Sound.played_samples] at its end.
+pub fn Sound.replay(mut s: Sound) -> i64 needs { Speaker } { 0 } // STUB

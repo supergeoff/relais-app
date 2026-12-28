@@ -1,0 +1,10 @@
+/// The voice call, and the conversation tied to it.
+Package {
+    name: "call"
+    deps: [
+        Dep { name: "net" }
+        Dep { name: "link" }
+        Dep { name: "account" }
+        Dep { name: "webui" }
+    ]
+}

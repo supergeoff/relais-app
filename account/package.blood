@@ -1,0 +1,7 @@
+/// The account session: signing in, renewing and revoking it.
+Package {
+    name: "account"
+    deps: [
+        Dep { name: "net" }
+    ]
+}

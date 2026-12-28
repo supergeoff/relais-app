@@ -1,0 +1,71 @@
+/// What waits for the user in Open WebUI, what the badge is told of it, and the answers sent back. It is a
+/// state machine: an action changes the state at once, a job is run by a task and comes back as an event.
+/// The signals of the server only say which chat to read again.
+namespace phone.alerts
+
+/// What the phone notifies of a chat.
+@derive(Eq)
+pub struct Told { pub kind: link.AlertKind, pub title: str, pub text: str }
+
+/// When finished answers were last looked at, in seconds. It is kept on the device.
+pub shareable service Seen {
+    fn get() -> Option<i64>;
+    fn set(at_s: i64);
+}
+
+/// False when the phone must not be disturbed.
+pub shareable service Audible {
+    fn audible() -> bool;
+}
+
+/// Requests made by a task. Each case holds all that [run] needs.
+pub enum Job {
+    /// A placeholder until the first case is written.
+    None
+}
+
+pub enum Done {
+    /// A placeholder until the first case is written.
+    None
+}
+
+pub enum Event {
+    Signal { signal: webui.live.Signal }
+    Job { id: u64, done: Done }
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Sends to the badge; nothing leaves without a link.
+    Badge { message: link.FromPhone }
+    /// What the phone notifies of a chat, with or without the badge; nothing once there is nothing left to see.
+    Notify { chat_id: str, told: Option<Told> }
+    /// An alert was given to the badge, and the phone may be heard.
+    Alerted
+    /// The answer to [Alerts.dictated]. Nothing when another question follows: its alert is the reply.
+    Dictated { ticket: u64, outcome: Option<link.Outcome> }
+    Job { id: u64, job: Job }
+    After { ms: i64, id: u64 }
+}
+
+/// Whether the badge is in an exchange with a chat, as [step] must know it.
+pub struct Talking {
+    pub exchanges: Vec<str>
+    /// Until when each chat just answered still counts, in `ticks_ms`.
+    pub answered: std.OrderedMap<str, i64>
+}
+
+pub struct Alerts { priv linked: bool }
+
+/// `run` sets the ids of these alerts apart from those the badge may still hold from another one: eight
+/// hexadecimal digits and a dash.
+pub fn Alerts.new(run: str) -> Alerts { Alerts { linked: false } } // STUB
+pub fn Alerts.step(mut a: Alerts, move event: Event, talking: Talking, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {} // STUB
+pub fn Alerts.linked(mut a: Alerts, on: bool, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {} // STUB
+pub fn Alerts.receive(mut a: Alerts, message: link.ToPhone, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {} // STUB
+/// Answers this question with what was dictated; the text is missing when nothing was understood.
+pub fn Alerts.dictated(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, now: net.Now, mut out: Vec<Effect>) needs { Seen, Audible } {} // STUB
+/// How many delays are running: a phone that suspends its processor meanwhile would stretch them.
+pub fn Alerts.delays(a: Alerts) -> i64 { 0 } // STUB
+/// Runs in a task.
+pub fn run(job: Job) -> Done needs { webui.Web } { .None } // STUB

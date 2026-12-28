@@ -1,0 +1,59 @@
+/// The frames that carry messages and sound over Bluetooth.
+namespace link
+
+pub const VERSION: i64 = 1
+pub const MAX_MESSAGE: u64 = 32768
+
+/// Cuts a message for a link of this MTU. The cut is on bytes, possibly inside a character.
+pub fn fragments(message: str, mtu: u64) -> Vec<Vec<u8>> { [] } // STUB
+
+/// Puts fragments back together. A broken sequence drops the message under way, nothing else.
+pub struct Reassembly {
+    priv message: Vec<u8>
+    priv next: Option<u8>
+}
+
+pub fn Reassembly.new() -> Reassembly { Reassembly { message: [], next: .None } }
+
+/// The message that this fragment completes.
+pub fn Reassembly.add(mut r: Reassembly, fragment: [u8]) -> Option<str> { .None } // STUB
+pub fn Reassembly.reset(mut r: Reassembly) {} // STUB
+
+/// 20 ms of the badge's microphone, with the codec state from before the block.
+@derive(Eq)
+pub struct VoiceFrame {
+    pub turn: u32
+    pub seq: i32
+    pub predictor: i32
+    pub index: i32
+    pub data: Vec<u8>
+}
+
+pub fn VoiceFrame.parse(bytes: [u8]) -> Option<VoiceFrame> { .None } // STUB
+
+/// Turns the frames of the takes into PCM. One decoder per link.
+pub struct VoiceDecoder {
+    priv turn: Option<u32>
+    priv next: i32
+}
+
+pub fn VoiceDecoder.new() -> VoiceDecoder { VoiceDecoder { turn: .None, next: 0 } }
+
+/// PCM 16 kHz, 16 bit little endian, silence before it for lost frames.
+pub fn VoiceDecoder.decode(mut d: VoiceDecoder, frame: VoiceFrame) -> Vec<u8> { [] } // STUB
+
+/// The state of an IMA ADPCM stream.
+@derive(Copy, Eq, Show)
+pub struct Adpcm {
+    pub predictor: i32 = 0
+    pub index: i32 = 0
+}
+
+pub fn Adpcm.encode(mut a: Adpcm, pcm: [i16]) -> Vec<u8> { [] } // STUB
+pub fn Adpcm.decode(mut a: Adpcm, data: [u8]) -> Vec<i16> { [] } // STUB
+
+/// 20 ms of the answer's voice at 16 kHz. The frame carries the state of the codec from before its block.
+pub fn speaker_frame(stream: u32, seq: i32, mut codec: Adpcm, pcm: [i16]) -> Vec<u8> { [] } // STUB
+
+/// A frame without sound, which stops the voice of the stream.
+pub fn speaker_stop(stream: u32, seq: i32) -> Vec<u8> { [] } // STUB

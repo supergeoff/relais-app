@@ -1,0 +1,57 @@
+/// Reads the chats of Open WebUI, and what they wait for. Asks nothing.
+namespace webui
+
+@derive(Copy, Eq, Show)
+pub enum AnswerState { Working, Approval, Completed, Failed, Cancelled }
+
+/// A line of the conversation given to the voice. `role` is `user` or `assistant`.
+@derive(Eq)
+pub struct Line { pub role: str, pub content: str }
+
+/// The reading of a JSON value of unknown shape. Nothing here fails.
+pub fn field(v: std.json.Value, name: str) -> std.json.Value { .Null } // STUB
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> { [] } // STUB
+pub fn objects(v: std.json.Value) -> Vec<std.json.Value> { [] } // STUB
+pub fn text(v: std.json.Value) -> Option<str> { .None } // STUB
+pub fn flag(v: std.json.Value) -> Option<bool> { .None } // STUB
+
+pub fn current_id(chat: std.json.Value) -> Option<str> { .None } // STUB
+/// The message of this id in the chat.
+pub fn message(chat: std.json.Value, id: str) -> Option<std.json.Value> { .None } // STUB
+/// The messages from the first one to `from`, or to the current one.
+pub fn branch(chat: std.json.Value, from: Option<str>) -> Vec<std.json.Value> { [] } // STUB
+pub fn answer_state(message: Option<std.json.Value>) -> AnswerState { .Working } // STUB
+pub fn visible_text(message: Option<std.json.Value>) -> str { "" } // STUB
+pub fn voice_context(branch: Vec<std.json.Value>) -> Vec<Line> { [] } // STUB
+pub fn has_several_models(chat: std.json.Value) -> bool { false } // STUB
+pub fn expected_answers(chat: std.json.Value) -> Vec<str> { [] } // STUB
+
+/// What a chat stopped for: a permission or questions. Its three ids identify it: a provider may reuse a
+/// call id from one message to the next.
+@derive(Eq)
+pub struct WaitingRequest { pub chat_id: str, pub message_id: str, pub call_id: str, pub ask: Ask }
+
+@derive(Eq)
+pub enum Ask {
+    Questions { list: Vec<Question> }
+    /// The arguments in the order of the call, a nested value as compact JSON.
+    Permission { tool: str, arguments: Vec<Argument> }
+}
+
+@derive(Eq)
+pub struct Argument { pub name: str, pub value: str }
+@derive(Eq)
+pub struct Question { pub id: str, pub header: str, pub text: str, pub options: Vec<Choice>, pub other: bool }
+@derive(Eq)
+pub struct Choice { pub label: str, pub description: str }
+
+@derive(Eq)
+pub enum Reply { Approve, Reject, Answers { values: Vec<Answered> } }
+@derive(Eq)
+pub struct Answered { pub question: str, pub answer: Answer }
+@derive(Eq)
+pub enum Answer { Choice { index: i64, option: Choice }, Other { text: str } }
+
+/// The request that waits in the chat. The current branch is searched first, newest first, then the other
+/// messages, last first.
+pub fn pending_request(chat_id: str, chat: std.json.Value) -> Option<WaitingRequest> { .None } // STUB

@@ -1,0 +1,107 @@
+/// Ties a [Call] to one conversation of Open WebUI at a time: it writes what is said, gives the delegated
+/// requests to the chat model and plays the voice. It is the class `Conversation` of the original, as a state
+/// machine: it owns the call, and all its waits are jobs or timers.
+///
+/// Order. An action changes the state at once. What the original queued for the coroutine of the caller goes
+/// out in `out`. A job is one or several requests in sequence, run by a task; its result comes back as an
+/// event. The writes run one after the other, in their order; the delegations too.
+namespace call.talk
+
+/// What the badge is told about one take.
+@derive(Eq)
+pub enum TurnEvent {
+    /// The conversation exists, or its title changed.
+    Current { id: str, title: str }
+    /// The voice of this take starts or stops being heard.
+    Spoken { on: bool }
+    Working
+    Approval
+    /// Nothing more comes for this take: a newer one took its place, or the conversation closed.
+    Replaced
+    Answer { text: str }
+    Failed { failure: link.Failure }
+}
+
+/// The model of a new conversation: the one that was chosen, else the default one of the server.
+pub shareable service ModelChoice {
+    fn model() -> str fails { net.Problem };
+}
+
+/// Requests made by a task. Each case holds all that [run] needs.
+pub enum Job {
+    /// A placeholder until the first case is written.
+    None
+}
+
+/// What [run] gives back.
+pub enum Done {
+    /// A placeholder until the first case is written.
+    None
+}
+
+pub enum Event {
+    Call { event: call.Event }
+    Job { id: u64, done: Done }
+    /// The speaker has played its queue to the end.
+    SpeakerIdle
+    Timer { id: u64 }
+}
+
+pub enum Effect {
+    /// Asks [open_auth] for this chat, then opens the voice link. It answers with `call.Event.Ready` or `.Refused`.
+    Open { link: u64, chat_id: Option<str> }
+    Send { link: u64, command: call.Command }
+    Close { link: u64 }
+    /// Answers `call.Take` for the ticket of [Talk.end_take].
+    Taken { ticket: u64, take: call.Take }
+    /// Runs [run] in a task. The result comes back with the same number.
+    Job { id: u64, job: Job }
+    /// The result of this job no longer matters.
+    Forget { id: u64 }
+    After { ms: i64, id: u64 }
+    Turn { turn: u64, event: TurnEvent }
+    /// Nothing more comes for this turn.
+    TurnOver { turn: u64 }
+    /// Each event of the call, once the sound knows it and before the conversation handles it.
+    Heard { event: call.CallEvent }
+    /// The delegated work of a chat waits for an approval, whether or not anyone listens.
+    Approval { chat_id: str }
+    /// The end of [Talk.close].
+    Closed
+}
+
+pub struct Talk {
+    pub call: call.Call
+    /// The speaker that the conversation sees.
+    pub sound: call.Sound
+}
+
+pub fn Talk.new(chat_id: Option<str>, mut out: Vec<Effect>) -> Talk needs { call.Speaker } { Talk { call: call.Call.new(), sound: call.Sound.new() } } // STUB
+pub fn Talk.step(mut t: Talk, move event: Event, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+/// The conversation under way, once it exists.
+pub fn Talk.chat_id(t: Talk) -> Option<str> { .None } // STUB
+/// Leaves for another conversation, or a new one. The call closes; works go on.
+pub fn Talk.select(mut t: Talk, chat_id: Option<str>, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+/// Follows a take that was understood, under a number chosen by the caller.
+pub fn Talk.take(mut t: Talk, turn: u64, text: str, last_item_id: str, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+/// The sound stops. Nothing is cancelled: the answer is still written and shown.
+pub fn Talk.mute(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+/// A new take starts: the voice of the earlier ones is cancelled. Their delegated work goes on.
+pub fn Talk.interrupt(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+/// Cancels the voice, then keeps what was said, within 5 s. `Effect.Closed` tells the end.
+pub fn Talk.close(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+
+/// The methods of [call.Call] for the phone: their effects become those of the conversation.
+pub fn Talk.start_take(mut t: Talk, now: net.Now, mut out: Vec<Effect>) -> i64 needs { call.Speaker, net.Ids } { 0 } // STUB
+pub fn Talk.audio(mut t: Talk, pcm16k: [u8], now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+pub fn Talk.end_take(mut t: Talk, now: net.Now, mut out: Vec<Effect>) -> u64 needs { call.Speaker, net.Ids } { 0 } // STUB
+pub fn Talk.discard(mut t: Talk, now: net.Now, mut out: Vec<Effect>) -> bool needs { call.Speaker, net.Ids } { false } // STUB
+pub fn Talk.close_call(mut t: Talk, now: net.Now, mut out: Vec<Effect>) needs { call.Speaker, net.Ids } {} // STUB
+
+/// Runs in a task.
+pub fn run(job: Job) -> Done needs { webui.Web, ModelChoice } { .None } // STUB
+
+pub struct Opening { pub auth: call.Auth, pub access_ends_s: Option<i64> }
+
+/// What a call is opened with. Runs in a task.
+pub fn open_auth(chat_id: Option<str>) -> Opening needs { webui.Web, ModelChoice } fails { call.Cause } { fail call.Cause.Broken } // STUB

@@ -1,0 +1,23 @@
+/// The texts of the badge.
+namespace phone
+
+pub const TEXT_LIMIT: i64 = 1200
+pub const TITLE_LIMIT: i64 = 40
+pub const LISTED: i64 = 10
+pub const SHOWN_MESSAGES: i64 = 6
+pub const NEW_CONVERSATION: str = "Nouvelle conversation"
+
+pub struct Shortened { pub text: str, pub cut: bool }
+
+/// The text without its Markdown.
+pub fn plain(markdown: str) -> str { "" } // STUB
+/// At most `max` UTF-16 units, cut between two characters as they are seen, at a space when there is one.
+pub fn shorten(text: str, max: i64) -> Shortened { Shortened { text: "", cut: false } } // STUB
+/// `14:05` today, `hier`, or a date. The dates are in milliseconds, the offsets in seconds.
+pub fn when_label(updated_ms: i64, updated_offset_s: i64, now_ms: i64, now_offset_s: i64) -> str { "" } // STUB
+/// The title as the badge shows it.
+pub fn titled(raw: Option<str>) -> str { "" } // STUB
+
+/// The most recent Open WebUI that the application was tried with.
+pub const SUPPORTED_VERSION: str = "0.14.3"
+pub fn is_newer(version: str) -> bool { false } // STUB

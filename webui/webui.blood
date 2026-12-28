@@ -1,0 +1,95 @@
+/// The HTTP requests to Open WebUI. They fail with `.Unreachable` without network, `.SessionExpired` when the
+/// session says so, and `.Server` for a refusal: a chat that does not exist answers 401.
+/// An object read on the server keeps the order of its keys and the exact text of its numbers.
+namespace webui
+
+/// What every request needs.
+pub bundle Web = { net.Http, net.Time, net.Ids, net.Pause, account.Session, Memory }
+
+/// What stays from one request to the next.
+pub shareable service Memory {
+    /// A non-empty session id makes the answer run in the background. It is made at the first call.
+    fn session_id() -> str;
+    /// The answers stopped by [cancel]: the server does not record it.
+    fn is_stopped(message_id: str) -> bool;
+    /// Marks these answers and returns those that were not marked yet.
+    fn stop(message_ids: Vec<str>) -> Vec<str>;
+    fn unstop(message_ids: Vec<str>);
+}
+
+/// `listed` is all the server has; `usable` leaves out what a call cannot or should not take.
+pub struct Models {
+    pub listed: Vec<str>
+    pub usable: Vec<str>
+    pub chosen: Option<str>
+    /// The default choices that were passed over, with why.
+    pub discarded: Vec<Discarded>
+}
+
+pub struct Discarded { pub model: str, pub why: str }
+
+/// `last_read_at` is 0 for a chat never read.
+@derive(Eq)
+pub struct ChatSummary { pub id: str, pub title: str, pub updated_at: i64, pub last_read_at: i64 }
+
+@derive(Eq)
+pub struct Added { pub chat_id: str, pub message_id: str }
+
+/// What a call is opened with.
+@derive(Eq)
+pub struct CallTarget { pub model: str, pub machine: Option<str> }
+
+@derive(Eq)
+pub enum AskResult { Asked { chat_id: str, message_id: str }, Busy, Unsupported }
+
+@derive(Eq)
+pub struct Progress { pub text: str, pub state: AnswerState }
+
+/// The follow-up of one answer, from one reading to the next.
+pub struct Follow {
+    pub chat_id: str
+    pub message_id: str
+    priv started: Option<i64> = .None
+    priv failing_since: Option<i64> = .None
+    priv last: Option<Progress> = .None
+    priv idle: i64 = 0
+}
+
+pub struct Polled {
+    pub follow: Follow
+    /// What changed since the last reading.
+    pub progress: Option<Progress>
+    /// The wait before the next reading; nothing once the answer is over.
+    pub again_ms: Option<i64>
+}
+
+/// A stop asked to the server, which is not over until its answers show it.
+pub struct Cancelling { pub chat_id: str, pub targets: Vec<str> }
+
+pub const NEW_TITLE: str = "New Chat"
+
+pub fn config() -> std.json.Value needs { Web } fails { net.Problem } { .Null } // STUB
+pub fn settings() -> std.json.Value needs { Web } fails { net.Problem } { .Null } // STUB
+pub fn models(choose: bool) -> Models needs { Web } fails { net.Problem } { Models { listed: [], usable: [], chosen: .None, discarded: [] } } // STUB
+pub fn recent(limit: i64) -> Vec<ChatSummary> needs { Web } fails { net.Problem } { [] } // STUB
+pub fn chat(id: str) -> std.json.Value needs { Web } fails { net.Problem } { .Null } // STUB
+pub fn waiting() -> Vec<str> needs { Web } fails { net.Problem } { [] } // STUB
+/// False when the request was already handled.
+pub fn resolve(request: WaitingRequest, reply: Reply) -> bool needs { Web } fails { net.Problem } { false } // STUB
+pub fn create(content: str, voice: std.json.Value, model: str) -> Added needs { Web } fails { net.Problem } { Added { chat_id: "", message_id: "" } } // STUB
+/// Nothing for a chat that answers with several models.
+pub fn call_target(chat_id: Option<str>, fallback: str) -> Option<CallTarget> needs { Web } fails { net.Problem } { .None } // STUB
+/// The id of the new message.
+pub fn add_message(chat_id: str, role: str, content: str, voice: std.json.Value, parent_id: Option<str>) -> str needs { Web } fails { net.Problem } { "" } // STUB
+pub fn save_voice(chat_id: str, message_id: str, voice: std.json.Value) needs { Web } fails { net.Problem } {} // STUB
+/// Asks the chat model to answer a message already in the chat.
+pub fn ask(chat_id: str, user_message_id: str) -> AskResult needs { Web } fails { net.Problem } { .Busy } // STUB
+pub fn Follow.new(move chat_id: str, move message_id: str) -> Follow { Follow { chat_id, message_id } }
+/// One reading of the answer followed. A cut of the network fails it after 30 seconds.
+pub fn Follow.poll(move f: Follow) -> Polled needs { Web } fails { net.Problem } { Polled { follow: move f, progress: .None, again_ms: .None } } // STUB
+/// Asks the server to stop the answers of the chat. Nothing when it refused: then no answer is marked as stopped.
+pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Problem } { .None } // STUB
+/// Whether the server shows them finished. It is asked again after 500 ms, 15 s at most since [cancel] began.
+pub fn Cancelling.settled(c: Cancelling) -> bool needs { Web } fails { net.Problem } { false } // STUB
+/// Titles and tags a chat created by the voice, unless its title changed. A failure changes nothing.
+pub fn title(chat_id: str, model: str, content: str) needs { Web } {} // STUB

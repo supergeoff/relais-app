@@ -1,0 +1,11 @@
+/// What the badge sees: its turns, the conversation, the alerts and the delays.
+Package {
+    name: "phone"
+    deps: [
+        Dep { name: "net" }
+        Dep { name: "link" }
+        Dep { name: "account" }
+        Dep { name: "webui" }
+        Dep { name: "call" }
+    ]
+}
