@@ -7,6 +7,8 @@ pub struct Shared {
     /// Taken by the engine when it starts.
     inbox: Option<std.sync.Channel<Event>>
     screen: Option<core.ScreenModel>
+    /// The voice, which a loss of focus must stop at once. The engine puts it here.
+    sound: Option<std.sync.Shared<droid.Sound>> = .None
     dark: bool = false
     /// The activity on the screen and its view, or nothing.
     activity: droid.Obj = droid.NULL
@@ -45,10 +47,14 @@ pub fn post(handle: u64, move event: Event) {
 }
 
 priv fn shut(move s: Shared) {
-    let Shared { sink, inbox, .. } = move s
+    let Shared { sink, inbox, sound, .. } = move s
     sink.release()
     match move inbox {
         .Some(open) => open.release()
+        .None => ()
+    }
+    match move sound {
+        .Some(kept) => droid.drop_sound(move kept)
         .None => ()
     }
 }

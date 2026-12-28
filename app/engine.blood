@@ -7,6 +7,16 @@ pub enum Event {
     Resumed
     Paused
     Booted
+    /// The alarm of the live link rang.
+    Alarm
+    /// The phone has a network again.
+    Online
+    ScreenOn
+    DevicesAdded
+    DevicesRemoved { ids: Vec<i32> }
+    /// Earphones were pulled out.
+    Noisy
+    Ble { event: droid.ble.Event }
     Act { action: core.Action }
 }
 

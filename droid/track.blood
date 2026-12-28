@@ -1,0 +1,472 @@
+/// The sound of Android, one operation for each thing asked of it: what decides is in `sound.blood` and
+/// `mic.blood`. A track, a focus request, a routing listener and a record are references kept until released.
+namespace droid
+
+@derive(Copy)
+pub struct Stamp { pub frame: i64, pub nanos: i64 }
+
+pub shareable service Audio {
+    fn mode() -> i32;
+    /// The devices of one direction, with their address as Android gives it. `watch` is not filled.
+    fn devices(direction: i32) -> Vec<core.Device>;
+    /// The ids of the outputs among these `AudioDeviceInfo`.
+    fn sinks(infos: Obj) -> Vec<i32>;
+    /// The Bluetooth class of a device. Nothing without the permission or with a hidden address.
+    fn device_class(address: str) -> Option<i32>;
+    fn watch(devices_id: i64, noisy_id: i64);
+    fn unwatch();
+    fn random() -> u32;
+
+    fn focus_new(id: i64) -> Obj fails { Thrown };
+    fn focus_request(focus: Obj) -> i32 fails { Thrown };
+    fn focus_abandon(focus: Obj);
+
+    fn min_buffer(rate: i32) -> i32 fails { Thrown };
+    /// A stream of PCM 16 bit mono, for the assistant.
+    fn track_new(content: i32, rate: i32, bytes: i32) -> Obj fails { Thrown };
+    fn track_prefer(track: Obj, device: i32) -> bool fails { Thrown };
+    fn track_play(track: Obj, start_frames: i32) fails { Thrown };
+    /// Never blocks: the bytes taken, negative for an error.
+    fn track_write(track: Obj, pcm: [u8]) -> i32 fails { Thrown };
+    /// The same with `count` samples of an array made by [Audio.samples_new].
+    fn track_write_samples(track: Obj, samples: Obj, from: i32, count: i32) -> i32 fails { Thrown };
+    fn samples_new(data: [i16]) -> Obj;
+    fn samples_release(samples: Obj);
+    fn track_head(track: Obj) -> i64 fails { Thrown };
+    fn track_routed(track: Obj) -> Option<core.Device> fails { Thrown };
+    fn track_frames(track: Obj) -> i32 fails { Thrown };
+    fn track_timestamp(track: Obj) -> Option<Stamp> fails { Thrown };
+    /// Tells the `Routed` of this id each change of routing.
+    fn track_listen(track: Obj, id: i64) -> Obj fails { Thrown };
+    fn track_unlisten(track: Obj, listener: Obj) fails { Thrown };
+    fn track_pause(track: Obj) fails { Thrown };
+    fn track_flush(track: Obj) fails { Thrown };
+    fn track_release(track: Obj);
+
+    /// The bytes of a file of `res/raw`.
+    fn raw(name: str) -> Vec<u8>;
+    fn nanos() -> i64;
+    fn elapsed_ms() -> i64;
+    fn sleep_ms(ms: i64);
+    fn log(line: str);
+
+    fn mic_allowed() -> bool;
+    fn record_min_buffer(rate: i32) -> i32 fails { Thrown };
+    fn record_new(source: i32, rate: i32, bytes: i32) -> Obj fails { Thrown };
+    fn record_state(record: Obj) -> i32 fails { Thrown };
+    fn record_prefer(record: Obj, device: i32) fails { Thrown };
+    fn record_start(record: Obj) fails { Thrown };
+    fn record_recording(record: Obj) -> i32 fails { Thrown };
+    /// Waits for sound. Nothing when the microphone failed.
+    fn record_read(record: Obj, count: i32) -> Option<Vec<u8>> fails { Thrown };
+    fn record_stop(record: Obj) fails { Thrown };
+    fn record_release(record: Obj);
+}
+
+priv const AUDIO_MANAGER: str = "android/media/AudioManager"
+priv const INFO: str = "android/media/AudioDeviceInfo"
+priv const TRACK: str = "android/media/AudioTrack"
+priv const RECORD: str = "android/media/AudioRecord"
+priv const CONTEXT: str = "android/content/Context"
+priv const ATTRIBUTES: str = "android/media/AudioAttributes"
+priv const ATTRIBUTES_BUILDER: str = "android/media/AudioAttributes$$Builder"
+priv const FORMAT: str = "android/media/AudioFormat"
+priv const FORMAT_BUILDER: str = "android/media/AudioFormat$$Builder"
+priv const TRACK_BUILDER: str = "android/media/AudioTrack$$Builder"
+priv const FOCUS: str = "android/media/AudioFocusRequest"
+priv const FOCUS_BUILDER: str = "android/media/AudioFocusRequest$$Builder"
+priv const FOCUS_LISTENER: str = "android/media/AudioManager$$OnAudioFocusChangeListener"
+priv const ROUTED_LISTENER: str = "android/media/AudioRouting$$OnRoutingChangedListener"
+priv const CALLBACK: str = "android/media/AudioDeviceCallback"
+priv const HANDLER: str = "android/os/Handler"
+priv const RECEIVER: str = "android/content/BroadcastReceiver"
+
+priv const USAGE_ASSISTANT: i32 = 16
+priv const ENCODING_PCM_16BIT: i32 = 2
+priv const CHANNEL_OUT_MONO: i32 = 4
+priv const CHANNEL_IN_MONO: i32 = 16
+priv const MODE_STREAM: i32 = 1
+priv const WRITE_NON_BLOCKING: i32 = 1
+priv const GAIN_TRANSIENT: i32 = 2
+
+/// The kept objects of [Audio.watch].
+@derive(Copy)
+priv struct Watched { callback: Obj = NULL, receiver: Obj = NULL }
+
+/// The audio of this phone. To provide once, around all that plays or records.
+pub layer Audio.Live: Audio needs { Java } {
+    let watched: std.sync.Mutex<Watched> = std.sync.Mutex.new(Watched {})
+
+    fn mode() -> i32 {
+        Java.enter()
+        defer Java.leave()
+        try { int(manager()?, "$AUDIO_MANAGER.getMode()I", [])? } catch { e => died(e) }
+    }
+    fn devices(direction: i32) -> Vec<core.Device> {
+        Java.enter()
+        defer Java.leave()
+        try { list(direction)? } catch { e => died(e) }
+    }
+    fn sinks(infos: Obj) -> Vec<i32> {
+        Java.enter()
+        defer Java.leave()
+        let ids: Vec<i32> = []
+        try {
+            for info in Java.items(infos) {
+                if bool(info, "$INFO.isSink()Z", [])? { ids.push(int(info, "$INFO.getId()I", [])?) }
+            }
+        } catch { e => died<()>(e) }
+        ids
+    }
+    fn device_class(address: str) -> Option<i32> {
+        Java.enter()
+        defer Java.leave()
+        try { class_of_device(address)? } catch { Thrown {} => .None }
+    }
+
+    fn watch(devices_id: i64, noisy_id: i64) {
+        Java.enter()
+        defer Java.leave()
+        let (callback, receiver) = try { listen_audio(devices_id, noisy_id)? } catch { e => died<(Obj, Obj)>(e) }
+        watched.with({ (mut w: Watched) -> () =>
+            w.callback = callback
+            w.receiver = receiver
+        })
+    }
+    fn unwatch() {
+        Java.enter()
+        defer Java.leave()
+        let (callback, receiver) = watched.with({ (mut w: Watched) -> (Obj, Obj) =>
+            (std.mem.replace(mut w.callback, NULL), std.mem.replace(mut w.receiver, NULL))
+        })
+        if callback.is_null() { return }
+        try {
+            unit(manager()?, "$AUDIO_MANAGER.unregisterAudioDeviceCallback(L$CALLBACK;)V", [.Obj { o: callback }])?
+            unit(Java.app(), "$CONTEXT.unregisterReceiver(L$RECEIVER;)V", [.Obj { o: receiver }])?
+        } catch { e => died<()>(e) }
+        Java.release(callback)
+        Java.release(receiver)
+    }
+    fn random() -> u32 {
+        Java.enter()
+        defer Java.leave()
+        try { int(Java.make("java/util/Random()", [])?, "java/util/Random.nextInt()I", [])?.to_u32() } catch { e => died(e) }
+    }
+
+    fn focus_new(id: i64) -> Obj fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        focus_request_of(id)?
+    }
+    fn focus_request(focus: Obj) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(manager()?, "$AUDIO_MANAGER.requestAudioFocus(L$FOCUS;)I", [.Obj { o: focus }])?
+    }
+    fn focus_abandon(focus: Obj) {
+        Java.enter()
+        defer Java.leave()
+        try { let _ = int(manager()?, "$AUDIO_MANAGER.abandonAudioFocusRequest(L$FOCUS;)I", [.Obj { o: focus }])? } catch { e => died<()>(e) }
+        Java.release(focus)
+    }
+
+    fn min_buffer(rate: i32) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        Java.static_call("$TRACK.getMinBufferSize(III)I", [.Int { v: rate }, .Int { v: CHANNEL_OUT_MONO }, .Int { v: ENCODING_PCM_16BIT }])?.as_int()
+    }
+    fn track_new(content: i32, rate: i32, bytes: i32) -> Obj fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        Java.keep(build_track(content, rate, bytes)?)
+    }
+    fn track_prefer(track: Obj, device: i32) -> bool fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        // OUTPUTS.
+        let info = info_of(2, device)?
+        !info.is_null() && bool(track, "$TRACK.setPreferredDevice(L$INFO;)Z", [.Obj { o: info }])?
+    }
+    fn track_play(track: Obj, start_frames: i32) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        let _ = int(track, "$TRACK.setStartThresholdInFrames(I)I", [.Int { v: start_frames }])?
+        unit(track, "$TRACK.play()V", [])?
+    }
+    fn track_write(track: Obj, pcm: [u8]) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(track, "$TRACK.write([BIII)I", [.Bytes { b: pcm.to_vec() }, .Int { v: 0 }, .Int { v: pcm.len().to_i32() }, .Int { v: WRITE_NON_BLOCKING }])?
+    }
+    fn track_write_samples(track: Obj, samples: Obj, from: i32, count: i32) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(track, "$TRACK.write([SIII)I", [.Obj { o: samples }, .Int { v: from }, .Int { v: count }, .Int { v: WRITE_NON_BLOCKING }])?
+    }
+    fn samples_new(data: [i16]) -> Obj {
+        Java.enter()
+        defer Java.leave()
+        Java.keep(Java.new_shorts(data))
+    }
+    fn samples_release(samples: Obj) {
+        Java.release(samples)
+    }
+    // The position is an unsigned number of 32 bits.
+    fn track_head(track: Obj) -> i64 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(track, "$TRACK.getPlaybackHeadPosition()I", [])?.to_i64() & 0xffffffff
+    }
+    fn track_routed(track: Obj) -> Option<core.Device> fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        let info = obj(track, "$TRACK.getRoutedDevice()L$INFO;", [])?
+        if info.is_null() { .None } else { .Some(device(info)?) }
+    }
+    fn track_frames(track: Obj) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(track, "$TRACK.getBufferSizeInFrames()I", [])?
+    }
+    fn track_timestamp(track: Obj) -> Option<Stamp> fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        let stamp = Java.make("android/media/AudioTimestamp()", [])?
+        if bool(track, "$TRACK.getTimestamp(Landroid/media/AudioTimestamp;)Z", [.Obj { o: stamp }])? {
+            .Some(Stamp {
+                frame: Java.field(stamp, "android/media/AudioTimestamp.framePosition:J")?.as_long()
+                nanos: Java.field(stamp, "android/media/AudioTimestamp.nanoTime:J")?.as_long()
+            })
+        } else { .None }
+    }
+    fn track_listen(track: Obj, id: i64) -> Obj fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        let listener = Java.make("top/supergeoff/relais/Routed(J)", [.Long { v: id }])?
+        unit(track, "$TRACK.addOnRoutingChangedListener(L$ROUTED_LISTENER;L$HANDLER;)V", [.Obj { o: listener }, .Obj { o: main_handler()? }])?
+        Java.keep(listener)
+    }
+    fn track_unlisten(track: Obj, listener: Obj) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        defer Java.release(listener)
+        unit(track, "$TRACK.removeOnRoutingChangedListener(L$ROUTED_LISTENER;)V", [.Obj { o: listener }])?
+    }
+    fn track_pause(track: Obj) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        unit(track, "$TRACK.pause()V", [])?
+    }
+    fn track_flush(track: Obj) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        unit(track, "$TRACK.flush()V", [])?
+    }
+    fn track_release(track: Obj) {
+        Java.enter()
+        defer Java.leave()
+        try { unit(track, "$TRACK.release()V", [])? } catch { e => died<()>(e) }
+        Java.release(track)
+    }
+
+    fn raw(name: str) -> Vec<u8> {
+        Java.enter()
+        defer Java.leave()
+        try { resource(name)? } catch { e => died(e) }
+    }
+    fn nanos() -> i64 {
+        Java.enter()
+        defer Java.leave()
+        try { Java.static_call("java/lang/System.nanoTime()J", [])?.as_long() } catch { e => died(e) }
+    }
+    fn elapsed_ms() -> i64 {
+        Java.enter()
+        defer Java.leave()
+        try { Java.static_call("android/os/SystemClock.elapsedRealtime()J", [])?.as_long() } catch { e => died(e) }
+    }
+    fn sleep_ms(ms: i64) {
+        Java.enter()
+        defer Java.leave()
+        try { let _ = Java.static_call("android/os/SystemClock.sleep(J)V", [.Long { v: ms }])? } catch { e => died(e) }
+    }
+    fn log(line: str) {
+        Java.enter()
+        defer Java.leave()
+        try { let _ = Java.static_call("android/util/Log.d(Ljava/lang/String;Ljava/lang/String;)I", [.Text { s: "RELAIS" }, .Text { s: line.clone() }])? } catch { e => died(e) }
+    }
+
+    fn mic_allowed() -> bool {
+        Java.enter()
+        defer Java.leave()
+        granted("android.permission.RECORD_AUDIO")
+    }
+    fn record_min_buffer(rate: i32) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        Java.static_call("$RECORD.getMinBufferSize(III)I", [.Int { v: rate }, .Int { v: CHANNEL_IN_MONO }, .Int { v: ENCODING_PCM_16BIT }])?.as_int()
+    }
+    fn record_new(source: i32, rate: i32, bytes: i32) -> Obj fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        Java.keep(Java.make("$RECORD(IIIII)", [.Int { v: source }, .Int { v: rate }, .Int { v: CHANNEL_IN_MONO }, .Int { v: ENCODING_PCM_16BIT }, .Int { v: bytes }])?)
+    }
+    fn record_state(record: Obj) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(record, "$RECORD.getState()I", [])?
+    }
+    fn record_prefer(record: Obj, device: i32) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        // INPUTS.
+        let info = info_of(1, device)?
+        if !info.is_null() { let _ = bool(record, "$RECORD.setPreferredDevice(L$INFO;)Z", [.Obj { o: info }])? }
+    }
+    fn record_start(record: Obj) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        unit(record, "$RECORD.startRecording()V", [])?
+    }
+    fn record_recording(record: Obj) -> i32 fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        int(record, "$RECORD.getRecordingState()I", [])?
+    }
+    fn record_read(record: Obj, count: i32) -> Option<Vec<u8>> fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        let buffer = byte_array(count)?
+        let read = int(record, "$RECORD.read([BII)I", [.Obj { o: buffer }, .Int { v: 0 }, .Int { v: count }])?
+        if read < 0 { .None } else {
+            let bytes = Java.bytes(buffer)
+            bytes.truncate(read.to_u64())
+            .Some(move bytes)
+        }
+    }
+    fn record_stop(record: Obj) fails { Thrown } {
+        Java.enter()
+        defer Java.leave()
+        unit(record, "$RECORD.stop()V", [])?
+    }
+    fn record_release(record: Obj) {
+        Java.enter()
+        defer Java.leave()
+        try { unit(record, "$RECORD.release()V", [])? } catch { e => died<()>(e) }
+        Java.release(record)
+    }
+}
+
+priv fn service(name: str) -> Obj needs { Java } fails { Thrown } {
+    obj(Java.app(), "$CONTEXT.getSystemService(Ljava/lang/String;)Ljava/lang/Object;", [.Text { s: name.clone() }])?
+}
+priv fn manager() -> Obj needs { Java } fails { Thrown } { service("audio")? }
+
+
+priv fn infos(direction: i32) -> Vec<Obj> needs { Java } fails { Thrown } {
+    Java.items(obj(manager()?, "$AUDIO_MANAGER.getDevices(I)[L$INFO;", [.Int { v: direction }])?)
+}
+
+priv fn device(info: Obj) -> core.Device needs { Java } fails { Thrown } {
+    let label = obj(info, "$INFO.getProductName()Ljava/lang/CharSequence;", [])?
+    core.Device {
+        id: int(info, "$INFO.getId()I", [])?
+        kind: int(info, "$INFO.getType()I", [])?
+        address: text(info, "$INFO.getAddress()Ljava/lang/String;", [])? ?? ""
+        name: if label.is_null() { "" } else { text(label, "java/lang/Object.toString()Ljava/lang/String;", [])? ?? "" }
+        watch: false
+    }
+}
+
+priv fn list(direction: i32) -> Vec<core.Device> needs { Java } fails { Thrown } {
+    let found: Vec<core.Device> = []
+    for info in infos(direction)? { found.push(device(info)?) }
+    found
+}
+
+priv fn info_of(direction: i32, id: i32) -> Obj needs { Java } fails { Thrown } {
+    for info in infos(direction)? {
+        if int(info, "$INFO.getId()I", [])? == id { return info }
+    }
+    NULL
+}
+
+priv fn class_of_device(address: str) -> Option<i32> needs { Java } fails { Thrown } {
+    if !granted("android.permission.BLUETOOTH_CONNECT") { return .None }
+    let bluetooth = service("bluetooth")?
+    if bluetooth.is_null() { return .None }
+    let adapter = obj(bluetooth, "android/bluetooth/BluetoothManager.getAdapter()Landroid/bluetooth/BluetoothAdapter;", [])?
+    if adapter.is_null() { return .None }
+    let remote = obj(adapter, "android/bluetooth/BluetoothAdapter.getRemoteDevice(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;", [.Text { s: address.clone() }])?
+    let class = obj(remote, "android/bluetooth/BluetoothDevice.getBluetoothClass()Landroid/bluetooth/BluetoothClass;", [])?
+    if class.is_null() { return .None }
+    .Some(int(class, "android/bluetooth/BluetoothClass.getDeviceClass()I", [])?)
+}
+
+priv fn main_handler() -> Obj needs { Java } fails { Thrown } {
+    let looper = Java.static_call("android/os/Looper.getMainLooper()Landroid/os/Looper;", [])?.as_obj()
+    Java.make("$HANDLER(Landroid/os/Looper;)", [.Obj { o: looper }])?
+}
+
+priv fn listen_audio(devices_id: i64, noisy_id: i64) -> (Obj, Obj) needs { Java } fails { Thrown } {
+    let callback = Java.make("top/supergeoff/relais/Devices(J)", [.Long { v: devices_id }])?
+    unit(manager()?, "$AUDIO_MANAGER.registerAudioDeviceCallback(L$CALLBACK;L$HANDLER;)V", [.Obj { o: callback }, .Obj { o: main_handler()? }])?
+    let receiver = Java.make("top/supergeoff/relais/Receiver(J)", [.Long { v: noisy_id }])?
+    // ACTION_AUDIO_BECOMING_NOISY.
+    let filter = Java.make("android/content/IntentFilter(Ljava/lang/String;)", [.Text { s: "android.media.AUDIO_BECOMING_NOISY" }])?
+    let _ = obj(Java.app(), "$CONTEXT.registerReceiver(L$RECEIVER;Landroid/content/IntentFilter;)Landroid/content/Intent;", [.Obj { o: receiver }, .Obj { o: filter }])?
+    (Java.keep(callback), Java.keep(receiver))
+}
+
+priv fn attributes(content: i32) -> Obj needs { Java } fails { Thrown } {
+    let builder = Java.make("$ATTRIBUTES_BUILDER()", [])?
+    let _ = obj(builder, "$ATTRIBUTES_BUILDER.setUsage(I)L$ATTRIBUTES_BUILDER;", [.Int { v: USAGE_ASSISTANT }])?
+    let _ = obj(builder, "$ATTRIBUTES_BUILDER.setContentType(I)L$ATTRIBUTES_BUILDER;", [.Int { v: content }])?
+    obj(builder, "$ATTRIBUTES_BUILDER.build()L$ATTRIBUTES;", [])?
+}
+
+priv fn focus_request_of(id: i64) -> Obj needs { Java } fails { Thrown } {
+    let builder = Java.make("$FOCUS_BUILDER(I)", [.Int { v: GAIN_TRANSIENT }])?
+    // CONTENT_TYPE_SPEECH.
+    let _ = obj(builder, "$FOCUS_BUILDER.setAudioAttributes(L$ATTRIBUTES;)L$FOCUS_BUILDER;", [.Obj { o: attributes(1)? }])?
+    let listener = Java.make("top/supergeoff/relais/Focus(J)", [.Long { v: id }])?
+    let _ = obj(builder, "$FOCUS_BUILDER.setOnAudioFocusChangeListener(L$FOCUS_LISTENER;L$HANDLER;)L$FOCUS_BUILDER;", [.Obj { o: listener }, .Obj { o: main_handler()? }])?
+    Java.keep(obj(builder, "$FOCUS_BUILDER.build()L$FOCUS;", [])?)
+}
+
+priv fn build_track(content: i32, rate: i32, bytes: i32) -> Obj needs { Java } fails { Thrown } {
+    let format = Java.make("$FORMAT_BUILDER()", [])?
+    let _ = obj(format, "$FORMAT_BUILDER.setSampleRate(I)L$FORMAT_BUILDER;", [.Int { v: rate }])?
+    let _ = obj(format, "$FORMAT_BUILDER.setEncoding(I)L$FORMAT_BUILDER;", [.Int { v: ENCODING_PCM_16BIT }])?
+    let _ = obj(format, "$FORMAT_BUILDER.setChannelMask(I)L$FORMAT_BUILDER;", [.Int { v: CHANNEL_OUT_MONO }])?
+    let builder = Java.make("$TRACK_BUILDER()", [])?
+    let _ = obj(builder, "$TRACK_BUILDER.setAudioAttributes(L$ATTRIBUTES;)L$TRACK_BUILDER;", [.Obj { o: attributes(content)? }])?
+    let _ = obj(builder, "$TRACK_BUILDER.setAudioFormat(L$FORMAT;)L$TRACK_BUILDER;", [.Obj { o: obj(format, "$FORMAT_BUILDER.build()L$FORMAT;", [])? }])?
+    let _ = obj(builder, "$TRACK_BUILDER.setBufferSizeInBytes(I)L$TRACK_BUILDER;", [.Int { v: bytes }])?
+    let _ = obj(builder, "$TRACK_BUILDER.setTransferMode(I)L$TRACK_BUILDER;", [.Int { v: MODE_STREAM }])?
+    obj(builder, "$TRACK_BUILDER.build()L$TRACK;", [])?
+}
+
+/// A `byte[]` that Java can write into.
+priv fn byte_array(length: i32) -> Obj needs { Java } fails { Thrown } {
+    let byte = Java.static_field("java/lang/Byte.TYPE:Ljava/lang/Class;")?.as_obj()
+    Java.static_call("java/lang/reflect/Array.newInstance(Ljava/lang/Class;I)Ljava/lang/Object;", [.Obj { o: byte }, .Int { v: length }])?.as_obj()
+}
+
+priv fn resource(name: str) -> Vec<u8> needs { Java } fails { Thrown } {
+    let resources = obj(Java.app(), "$CONTEXT.getResources()Landroid/content/res/Resources;", [])?
+    let package = obj(Java.app(), "$CONTEXT.getPackageName()Ljava/lang/String;", [])?
+    let id = int(resources, "android/content/res/Resources.getIdentifier(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+        [.Text { s: name.clone() }, .Text { s: "raw" }, .Obj { o: package }])?
+    let stream = obj(resources, "android/content/res/Resources.openRawResource(I)Ljava/io/InputStream;", [.Int { v: id }])?
+    let buffer = byte_array(8192)?
+    let out: Vec<u8> = []
+    loop {
+        let read = int(stream, "java/io/InputStream.read([B)I", [.Obj { o: buffer }])?
+        if read < 0 { break }
+        let part = Java.bytes(buffer)
+        part.truncate(read.to_u64())
+        out.append_move(move part)
+    }
+    unit(stream, "java/io/InputStream.close()V", [])?
+    out
+}

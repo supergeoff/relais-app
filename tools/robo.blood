@@ -94,7 +94,9 @@ pub fn robolectric(only: str) needs { Machine } fails { Failed } {
     let libraries = jars()?
 
     // Only the package at the root of a library exports: the exports of the APK are copied into it.
-    write(step, "robo/exports.blood", std.bytes.of_str(read(step, "host/exports.blood")?.replace("\nnamespace host\n", "\nnamespace robo\n")))?
+    for file in ["exports", "callbacks"] {
+        write(step, "robo/$file.blood", std.bytes.of_str(read(step, "host/$file.blood")?.replace("\nnamespace host\n", "\nnamespace robo\n")))?
+    }
     let list = classes()
     list.append_move(doubles())
     let suites: Vec<str> = []

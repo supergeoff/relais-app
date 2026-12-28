@@ -1,0 +1,67 @@
+namespace tools
+
+/// The part of the manifest from this tag to its end.
+fn tag(manifest: str, start: str, end: str) -> str {
+    let at = manifest.find(start) ?? { return "" }
+    let rest = manifest[at..]
+    rest[0..rest.find(end) ?? 0].clone()
+}
+
+fn has(text: str, wanted: Vec<str>) -> bool {
+    for w in wanted { if !text.contains(w) { return false } }
+    true
+}
+
+test "A-002 A-003 A-004 A-005 A-006 A-007 A-008 A-017 A-018 what the manifest says" {
+    provide { std.sys.Host } {
+        let manifest = read("Test", "app/AndroidManifest.xml")?
+        assert has(manifest, ["package=\"top.supergeoff.relais\"", "android:name=\"android.hardware.bluetooth_le\" android:required=\"true\""])
+        assert has(tag(manifest, "<application", ">"), [
+            "\".App\"", "allowBackup=\"false\"", "enableOnBackInvokedCallback=\"true\"", "@xml/data_extraction_rules", "@mipmap/ic_launcher",
+            "label=\"RELAIS\"", "@style/Relais",
+        ])
+        assert has(tag(manifest, "<activity", "</activity>"), [
+            "\".MainActivity\"", "exported=\"true\"", "launchMode=\"singleTop\"", "windowSoftInputMode=\"adjustResize\"",
+            "android.intent.action.MAIN", "android.intent.category.LAUNCHER",
+        ])
+        assert has(tag(manifest, "<service", "/>"), ["\".RelayService\"", "exported=\"false\"", "foregroundServiceType=\"connectedDevice\""])
+        assert manifest.contains("<receiver android:name=\".AlarmReceiver\" android:exported=\"false\" />")
+        assert has(tag(manifest, "<receiver android:name=\".BootReceiver\"", "</receiver>"), [
+            "exported=\"false\"", "android.intent.action.BOOT_COMPLETED", "android.intent.action.MY_PACKAGE_REPLACED",
+        ])
+        let permissions: u64 = 0
+        for line in manifest.lines() { if line.contains("<uses-permission") { permissions += 1 } }
+        assert permissions == 12
+        assert manifest.contains("BLUETOOTH_SCAN\" android:usesPermissionFlags=\"neverForLocation\"")
+        for name in [
+            "BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "POST_NOTIFICATIONS", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
+            "CHANGE_NETWORK_STATE", "RECEIVE_BOOT_COMPLETED", "WAKE_LOCK", "INTERNET", "ACCESS_NETWORK_STATE", "RECORD_AUDIO",
+            "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        ] { assert manifest.contains("\"android.permission.$name\"") }
+
+        let rules = read("Test", "app/res/xml/data_extraction_rules.xml")?
+        for part in [tag(rules, "<cloud-backup", "</cloud-backup>"), tag(rules, "<device-transfer", "</device-transfer>")] {
+            for domain in ["root", "file", "database", "sharedpref", "external", "device_root", "device_file", "device_database", "device_sharedpref"] {
+                assert part.contains("<exclude domain=\"$domain\"")
+            }
+        }
+    }
+}
+
+test "A-280 the icon has a monochrome version on its dark ground" {
+    provide { std.sys.Host } {
+        let icon = read("Test", "app/res/mipmap-anydpi/ic_launcher.xml")?
+        assert has(icon, ["<adaptive-icon", "<background", "<foreground", "<monochrome"])
+        assert read("Test", "app/res/values/theme.xml")?.contains("#0A0A0A")
+    }
+}
+
+test "O-002 a step that fails stops what follows" {
+    provide { std.sys.Host } {
+        let failed = try {
+            let _ = run("Étape voulue", "false", [])?
+            false
+        } catch { Failed { step } => step == "Étape voulue" }
+        assert failed
+    }
+}

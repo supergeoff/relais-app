@@ -1,0 +1,1295 @@
+/// The sound over an Android written down here.
+namespace droid
+
+priv const NORMAL: i32 = 0
+priv const IN_CALL: i32 = 2
+
+/// Where Android says a track is routed.
+@derive(Copy)
+priv enum Goes { Asked, Elsewhere, Unknown }
+
+/// What happens to the sound while a track is written: the fake cannot call it, so it moves its counters.
+@derive(Copy, Eq)
+priv enum Meanwhile { Nothing, RouteChange, FocusLoss, NewChime, PhoneCall, Rerouted }
+
+/// The operation during which it happens.
+@derive(Copy, Eq)
+priv enum During { Write, Samples, Listen }
+
+priv struct World {
+    mode: i32 = NORMAL
+    outputs: Vec<core.Device> = []
+    inputs: Vec<core.Device> = []
+    watch_class: Vec<str> = []
+    answer: str = "PHONE"
+    beep: str = "PHONE"
+    device: Option<(str, str)> = .None
+    focus_answer: i32 = 1
+    goes: Goes = .Asked
+    meanwhile: Meanwhile = .Nothing
+    during: During = .Write
+    /// Whether `setPreferredDevice` accepts.
+    prefers: bool = true
+    /// The same as `takes`, for the samples of a chime.
+    sample_takes: i64 = 1000000
+    /// Bytes or samples that one write takes, at most. Negative: the track is broken.
+    takes: i64 = 1000000
+    head: i64 = 0
+    /// Samples by which the head advances at each sleep.
+    pace: i64 = 0
+    frames: i32 = 2400
+    stamp: Option<Stamp> = .None
+    elapsed: i64 = 0
+    nanos: i64 = 0
+    preferred: i32 = 0
+    numbers: u64 = 0
+    journal: Vec<str> = []
+    badge_sent: u64 = 0
+    mic_allowed: bool = true
+    mic_state: i32 = 1
+    mic_recording: i32 = 3
+    mic_reads: Vec<Option<Vec<u8>>> = []
+}
+
+priv fn note(world: std.sync.Shared<std.sync.Mutex<World>>, line: str) {
+    std.sync.Shared.with_mutex(world, { mut w => w.journal.push(line.clone()) })
+}
+
+priv fn drop_world(move world: std.sync.Shared<std.sync.Mutex<World>>) { std.sync.Shared.release_mutex(move world) }
+
+priv fn number(mut w: World) -> Obj {
+    w.numbers += 1
+    Obj.from_raw(w.numbers + 100)
+}
+
+priv fn meddle(sound: std.sync.Shared<Sound>, world: std.sync.Shared<std.sync.Mutex<World>>, now: During) {
+    let what: Meanwhile = std.sync.Shared.with_mutex(world, { w => if w.during == now { w.meanwhile } else { .Nothing } })
+    sound.with({ s =>
+        match what {
+            .RouteChange => { let _ = s.routes.fetch_add(1, .SeqCst) }
+            .FocusLoss => s.interrupted.store(s.numbers.load(.SeqCst), .SeqCst)
+            .NewChime => { let _ = s.asked.fetch_add(1, .SeqCst) }
+            .PhoneCall => std.sync.Shared.with_mutex(world, { mut w => w.mode = IN_CALL })
+            .Rerouted => std.sync.Shared.with_mutex(world, { mut w => w.goes = .Elsewhere })
+            .Nothing => ()
+        }
+    })
+}
+
+priv layer Audio.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>, move sound: std.sync.Shared<Sound>): Audio {
+    defer drop_world(move world)
+    defer drop_sound(move sound)
+    fn mode() -> i32 { std.sync.Shared.with_mutex(world, { w => w.mode }) }
+    fn devices(direction: i32) -> Vec<core.Device> {
+        std.sync.Shared.with_mutex(world, { w => if direction == 2 { w.outputs.clone() } else { w.inputs.clone() } })
+    }
+    fn sinks(infos: Obj) -> Vec<i32> { [infos.raw().to_u32().to_i32()] }
+    fn device_class(address: str) -> Option<i32> {
+        std.sync.Shared.with_mutex(world, { w => if w.watch_class.contains(address.clone()) { .Some(0x0704) } else { .None } })
+    }
+    fn watch(devices_id: i64, noisy_id: i64) { note(world, "watch $devices_id $noisy_id") }
+    fn unwatch() { note(world, "unwatch") }
+    fn random() -> u32 { 7 }
+    fn focus_new(id: i64) -> Obj fails { Thrown } { std.sync.Shared.with_mutex(world, { mut w => number(mut w) }) }
+    fn focus_request(focus: Obj) -> i32 fails { Thrown } {
+        note(world, "focus")
+        std.sync.Shared.with_mutex(world, { w => w.focus_answer })
+    }
+    fn focus_abandon(focus: Obj) { note(world, "abandon") }
+    fn min_buffer(rate: i32) -> i32 fails { Thrown } { 1000 }
+    fn track_new(content: i32, rate: i32, bytes: i32) -> Obj fails { Thrown } {
+        note(world, "track $content $rate $bytes")
+        std.sync.Shared.with_mutex(world, { mut w => number(mut w) })
+    }
+    fn track_prefer(track: Obj, device: i32) -> bool fails { Thrown } {
+        std.sync.Shared.with_mutex(world, { mut w => w.preferred = device })
+        note(world, "prefer $device")
+        std.sync.Shared.with_mutex(world, { w => w.prefers })
+    }
+    fn track_play(track: Obj, start_frames: i32) fails { Thrown } { note(world, "play $start_frames") }
+    fn track_write(track: Obj, pcm: [u8]) -> i32 fails { Thrown } {
+        meddle(sound, world, .Write)
+        std.sync.Shared.with_mutex(world, { w => std.num.min(pcm.len().to_i64(), w.takes).to_i32() })
+    }
+    fn track_write_samples(track: Obj, samples: Obj, from: i32, count: i32) -> i32 fails { Thrown } {
+        note(world, "samples ${samples.raw()} $from $count")
+        meddle(sound, world, .Samples)
+        std.sync.Shared.with_mutex(world, { w => std.num.min(count.to_i64(), w.sample_takes).to_i32() })
+    }
+    fn samples_new(data: [i16]) -> Obj {
+        note(world, "chime of ${data.len()} from ${data[0]}")
+        Obj.from_raw(data.len())
+    }
+    fn samples_release(samples: Obj) {}
+    fn track_head(track: Obj) -> i64 fails { Thrown } { std.sync.Shared.with_mutex(world, { w => w.head }) }
+    fn track_routed(track: Obj) -> Option<core.Device> fails { Thrown } {
+        std.sync.Shared.with_mutex(world, { w =>
+            match w.goes {
+                .Asked => {
+                    let found: Option<core.Device> = .None
+                    for d in w.outputs { if d.id == w.preferred { found = .Some(d.clone()) } }
+                    found
+                }
+                .Elsewhere => .Some(speaker_device())
+                .Unknown => .None
+            }
+        })
+    }
+    fn track_frames(track: Obj) -> i32 fails { Thrown } { std.sync.Shared.with_mutex(world, { w => w.frames }) }
+    fn track_timestamp(track: Obj) -> Option<Stamp> fails { Thrown } { std.sync.Shared.with_mutex(world, { w => w.stamp }) }
+    fn track_listen(track: Obj, id: i64) -> Obj fails { Thrown } {
+        note(world, "listen $id")
+        meddle(sound, world, .Listen)
+        Obj.from_raw(9)
+    }
+    fn track_unlisten(track: Obj, listener: Obj) fails { Thrown } { note(world, "unlisten") }
+    fn track_pause(track: Obj) fails { Thrown } { note(world, "pause") }
+    fn track_flush(track: Obj) fails { Thrown } { note(world, "flush") }
+    fn track_release(track: Obj) { note(world, "release") }
+    fn raw(name: str) -> Vec<u8> {
+        // As long as the files of `res/raw`.
+        let length: u64 = if name == "open" { 6400 } else if name == "sent" { 19200 } else if name == "cancelled" { 17920 } else { 25600 }
+        // Every sample is 1.
+        let bytes: Vec<u8> = []
+        for i in 0..length { bytes.push(if i % 2 == 0 { 1 } else { 0 }) }
+        bytes
+    }
+    fn nanos() -> i64 { std.sync.Shared.with_mutex(world, { w => w.nanos }) }
+    fn elapsed_ms() -> i64 { std.sync.Shared.with_mutex(world, { w => w.elapsed }) }
+    fn sleep_ms(ms: i64) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            w.elapsed += ms
+            w.nanos += ms * 1000000
+            w.head += w.pace
+        })
+    }
+    fn log(line: str) { note(world, line) }
+    fn mic_allowed() -> bool { std.sync.Shared.with_mutex(world, { w => w.mic_allowed }) }
+    fn record_min_buffer(rate: i32) -> i32 fails { Thrown } { 640 }
+    fn record_new(source: i32, rate: i32, bytes: i32) -> Obj fails { Thrown } {
+        note(world, "record $source $rate $bytes")
+        if bytes < 0 { fail Thrown { class: "" } }
+        Obj.from_raw(1)
+    }
+    fn record_state(record: Obj) -> i32 fails { Thrown } { std.sync.Shared.with_mutex(world, { w => w.mic_state }) }
+    fn record_prefer(record: Obj, device: i32) fails { Thrown } { note(world, "record prefers $device") }
+    fn record_start(record: Obj) fails { Thrown } { note(world, "record starts") }
+    fn record_recording(record: Obj) -> i32 fails { Thrown } { std.sync.Shared.with_mutex(world, { w => w.mic_recording }) }
+    fn record_read(record: Obj, count: i32) -> Option<Vec<u8>> fails { Thrown } {
+        note(world, "read $count")
+        std.sync.Shared.with_mutex(world, { mut w => (try w.mic_reads.remove(0)).ok() ?? .None })
+    }
+    fn record_stop(record: Obj) fails { Thrown } { note(world, "record stops") }
+    fn record_release(record: Obj) { note(world, "record released") }
+}
+
+priv layer SoundEvents.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): SoundEvents {
+    defer drop_world(move world)
+    fn badge(message: core.ToBadge) {
+        std.sync.Shared.with_mutex(world, { mut w => w.badge_sent += 1 })
+        if message is .Hush { stream } { note(world, "hush $stream") }
+    }
+}
+
+priv layer core.Prefs.Fake(move world: std.sync.Shared<std.sync.Mutex<World>>): core.Prefs {
+    defer drop_world(move world)
+    fn text(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(world, { w =>
+            if key == "answer" { return .Some(w.answer.clone()) }
+            if key == "beepOn" { return .Some(w.beep.clone()) }
+            if w.device is .Some((address, name)) {
+                if key == "deviceAddress" { return .Some(address.clone()) }
+                if key == "deviceName" { return .Some(name.clone()) }
+            }
+            .None
+        })
+    }
+    fn int(key: str) -> Option<i32> { .None }
+    fn long(key: str) -> Option<i64> { .None }
+    fn flag(key: str) -> Option<bool> { .None }
+    fn write(changes: Vec<core.Change>) {}
+}
+
+priv fn port(id: i32, kind: i32, address: str, name: str) -> core.Device {
+    core.Device { id, kind, address: address.clone(), name: name.clone(), watch: false }
+}
+priv fn speaker_device() -> core.Device { port(1, 2, "", "Phone") }
+priv fn buds() -> core.Device { port(2, 8, "AA", "Buds") }
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex(World { outputs: [speaker_device(), buds()] })
+}
+
+priv fn set(world: std.sync.Shared<std.sync.Mutex<World>>, change: |mut World| -> () from { change }) {
+    std.sync.Shared.with_mutex(world, { mut w => change(mut w) })
+}
+
+priv fn seen(world: std.sync.Shared<std.sync.Mutex<World>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(world, { mut w => std.mem.take(mut w.journal) })
+}
+
+priv fn count(journal: Vec<str>, line: str) -> u64 {
+    let n: u64 = 0
+    for entry in journal { if entry == line { n += 1 } }
+    n
+}
+
+/// What the engine does with the steps of a change of route.
+priv fn apply(world: std.sync.Shared<std.sync.Mutex<World>>, s: Sound, steps: Vec<core.Reroute>) needs { Audio } {
+    for step in steps {
+        match step {
+            .Tell { silent } => note(world, "silent $silent")
+            .Use { route } => s.use(route.clone())
+        }
+    }
+}
+
+priv fn start(sound: std.sync.Shared<Sound>) -> u64 needs { call.Outputs } {
+    let line = call.Outputs.open()
+    assert line.is_some()
+    line ?? 0
+}
+
+priv fn refused() -> bool needs { call.Outputs } { call.Outputs.open().is_none() }
+
+priv fn free(line: u64) -> i64 needs { call.Outputs } {
+    let got: Result<i64, call.LineLost> = try call.Outputs.free(line)
+    if got is .Ok(n) { n } else { -1 }
+}
+
+priv fn position(line: u64) -> i64 needs { call.Outputs } {
+    let got: Result<i64, call.LineLost> = try call.Outputs.position(line)
+    if got is .Ok(n) { n } else { -1 }
+}
+
+priv fn written(line: u64, bytes: u64) -> bool needs { call.Outputs } {
+    let pcm: Vec<u8> = Vec.filled(bytes, 1)
+    let got: Result<(), call.LineLost> = try call.Outputs.write(line, pcm.view_of())
+    got is .Ok(_)
+}
+
+test "A-189 A-190 the voice is a 24 kHz speech stream of the assistant, with a focus and a buffer of 100 ms" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            let _ = start(sound)
+            let journal = seen(w)
+            assert journal == ["focus", "track 1 24000 4800", "prefer 1", "play 480", "listen 1"]
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-190 a focus lost pauses the voice, a duck does not" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            let _ = seen(w)
+            sound.with({ s => s.focus_changed(1, -3) })
+            assert free(line) == 4320
+            // Another request's focus.
+            sound.with({ s => s.focus_changed(99, -1) })
+            assert free(line) == 4320
+            sound.with({ s => s.focus_changed(1, -2) })
+            assert seen(w) == ["pause"]
+            assert free(line) == -1
+            assert position(line) == -1
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-191 no voice during a phone call or without the focus, which is given back" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            set(w, { mut x => x.mode = IN_CALL })
+            assert refused()
+            assert seen(w) == ["focus", "abandon"]
+            set(w, { mut x =>
+                x.mode = NORMAL
+                x.focus_answer = 0
+            })
+            assert refused()
+            assert seen(w) == ["focus", "abandon"]
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-190 A-191 a focus lost while the line opens hands nothing over" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            set(w, { mut x => x.meanwhile = .FocusLoss })
+            let _ = seen(w)
+            assert refused()
+            let journal = seen(w)
+            assert count(journal, "release") == 1
+            assert count(journal, "abandon") == 1
+            set(w, { mut x => x.meanwhile = .Nothing })
+            // Not banned.
+            let _ = start(sound)
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-192 A-197 the voice of the badge takes no focus and goes to the link" {
+    let w = world()
+    set(w, { mut x => x.answer = "BADGE" })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            sound.with({ s => apply(w, s, s.badge(true)) })
+            let _ = seen(w)
+            let line = start(sound)
+            assert free(line) > 0
+            assert written(line, 4800)
+            assert std.sync.Shared.with_mutex(w, { x => x.badge_sent }) > 0
+            assert seen(w) == []
+            call.Outputs.close(line)
+            assert seen(w) == ["hush 7"]
+            // The badge leaves: its line is silenced.
+            let next = start(sound)
+            sound.with({ s => apply(w, s, s.badge(false)) })
+            assert free(next) == -1
+            assert seen(w) == ["silent true"]
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-193 silence is played until the routing is confirmed, and it takes room in the buffer" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            // One block of 10 ms of silence, 240 samples.
+            assert free(line) == 4800 - 480
+            set(w, { mut x => x.head = 100 })
+            assert position(line) == 0
+            assert free(line) == 4800 - 280
+            set(w, { mut x => x.head = 500 })
+            assert position(line) == 260
+            assert free(line) == 4800
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-193 A-194 a routing never confirmed fails after half a second and bans the device until the call ends" {
+    let w = world()
+    set(w, { mut x => x.goes = .Unknown })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            assert refused()
+            assert std.sync.Shared.with_mutex(w, { x => x.elapsed }) == 500
+            let journal = seen(w)
+            assert count(journal, "release") == 1
+            assert count(journal, "abandon") == 1
+            assert count(journal, "listen 1") == 0
+            set(w, { mut x => x.goes = .Asked })
+            assert refused()
+            assert seen(w) == []
+            sound.with({ s => apply(w, s, s.call_ended()) })
+            let _ = start(sound)
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-194 a change of route tries a banned device again" {
+    let w = world()
+    set(w, { mut x => x.goes = .Elsewhere })
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            assert refused()
+            set(w, { mut x =>
+                x.goes = .Asked
+                x.device = .None
+            })
+            sound.with({ s => apply(w, s, s.changed()) })
+            let _ = start(sound)
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-195 a track routed elsewhere is paused at once and its device banned" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            let _ = seen(w)
+            set(w, { mut x => x.goes = .Unknown })
+            sound.with({ s => s.routing_changed(1) })
+            assert seen(w) == []
+            set(w, { mut x => x.goes = .Elsewhere })
+            sound.with({ s => s.routing_changed(1) })
+            assert seen(w) == ["pause"]
+            assert free(line) == -1
+            call.Outputs.close(line)
+            assert seen(w) == ["unlisten", "pause", "flush", "release", "abandon"]
+            set(w, { mut x => x.goes = .Asked })
+            assert refused()
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-195 a write checks the routing too" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            set(w, { mut x => x.goes = .Elsewhere })
+            let _ = seen(w)
+            assert written(line, 100)
+            assert seen(w) == ["pause"]
+            assert free(line) == -1
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-189 A-193 what the track does not take at once is held and written first" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            set(w, { mut x => x.takes = 40 })
+            assert written(line, 100)
+            assert free(line) == 0
+            // The rest leaves as room comes: 60, then 20 bytes.
+            assert free(line) == 4800 - 580
+            set(w, { mut x => x.takes = -3 })
+            assert !written(line, 2)
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-196 A-199 earphones unplugged silence the conversation before the lines, then the next route is told" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            let _ = seen(w)
+            // Warned while still listed: silent.
+            sound.with({ s => apply(w, s, s.noisy()) })
+            assert seen(w) == ["silent true", "silent true", "pause"]
+            assert free(line) == -1
+            // Removed: the chosen device is gone, nothing replaces it.
+            set(w, { mut x => x.outputs = [speaker_device()] })
+            sound.with({ s => apply(w, s, s.devices_removed([2])) })
+            assert seen(w) == []
+            // Back.
+            set(w, { mut x => x.outputs = [speaker_device(), buds()] })
+            sound.with({ s => apply(w, s, s.devices_added()) })
+            // The line killed before is paused again, as long as it is not closed.
+            assert seen(w) == ["silent false", "pause"]
+            // Removed at once, without a warning.
+            set(w, { mut x => x.outputs = [speaker_device()] })
+            sound.with({ s => apply(w, s, s.devices_removed([2])) })
+            assert seen(w) == ["silent true", "silent true", "pause"]
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-196 the noisy broadcast leaves the speaker of the phone alone" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            sound.with({ s => apply(w, s, s.noisy()) })
+            assert seen(w) == []
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-196 A-197 a route lost while a line opens gives the track and the focus back" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            set(w, { mut x => x.meanwhile = .RouteChange })
+            let _ = seen(w)
+            assert refused()
+            let journal = seen(w)
+            assert count(journal, "release") == 1
+            assert count(journal, "abandon") == 1
+            set(w, { mut x => x.meanwhile = .Nothing })
+            // Out of date, not banned.
+            let _ = start(sound)
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-197 A-198 A-202 silent keeps the replay of the badge on the speaker; an absent choice is silent" {
+    let w = world()
+    set(w, { mut x => x.answer = "SILENT" })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            assert sound.with({ s => s.silent() })
+            let _ = start(sound)
+            assert count(seen(w), "prefer 1") == 1
+            set(w, { mut x =>
+                x.answer = "PHONE"
+                x.device = .Some(("ZZ", "Gone"))
+            })
+            sound.with({ s => apply(w, s, s.changed()) })
+            assert seen(w) == []
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-199 the chosen device is found again by name under a masked address, and by address or name at the opening" {
+    let w = world()
+    set(w, { mut x =>
+        x.device = .Some(("AA", "Buds"))
+        x.outputs = [speaker_device(), port(5, 8, "XX:XX:XX:XX:EE:FF", "Buds")]
+    })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            assert sound.with({ s => s.outputs() })[1].address == ""
+            let _ = seen(w)
+            let _ = start(sound)
+            assert count(seen(w), "prefer 5") == 1
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-200 A-201 the outputs are listed by id, a watch by its class, a call output left aside" {
+    let w = world()
+    set(w, { mut x =>
+        x.outputs = [port(9, 8, "BB", "Watch"), port(4, 7, "CC", "Sco"), speaker_device(), port(3, 3, "BB", "Jack")]
+        x.watch_class = ["BB"]
+    })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let found = sound.with({ s => s.outputs() })
+            assert found.len() == 3
+            assert found[0].kind == .Phone && found[0].id == 1
+            // A wired headset is never asked its Bluetooth class.
+            assert found[1].kind == .Earphones && found[1].id == 3
+            assert found[2].kind == .Watch && found[2].bluetooth
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "a closed sound stops listening, pauses the voice and tells nothing more" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let line = start(sound)
+            let _ = seen(w)
+            sound.with({ s => s.close() })
+            assert seen(w) == ["unwatch", "pause"]
+            assert free(line) == -1
+            sound.with({ s => apply(w, s, s.noisy()) })
+            assert seen(w) == []
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "the start listens to the devices and to the noisy broadcast" {
+    let w = world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            assert seen(w) == ["watch 1 3", "silent false"]
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+/// The chimes asked for, played one after the other until the queue is empty.
+priv fn beeps(sound: std.sync.Shared<Sound>, cues: Vec<Chime>) needs { Audio, core.Prefs } {
+    sound.with({ s =>
+        for cue in cues { s.chime(cue) }
+        s.chimes.close()
+    })
+    drive_beeps(sound)
+}
+
+priv fn chime_world() -> std.sync.Shared<std.sync.Mutex<World>> {
+    let w = world()
+    set(w, { mut x => x.pace = 1000 })
+    w
+}
+
+test "A-192 A-204 A-206 A-208 a chime is a sonification without focus, with 30 ms of zeros, dated in the journal" {
+    let w = chime_world()
+    set(w, { mut x => x.stamp = .Some(Stamp { frame: 160, nanos: 20000000 }) })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            beeps(sound, [.Open])
+            let journal = seen(w)
+            // 3200 samples and 480 zeros; the other chimes last 600, 560 and 800 ms.
+            assert journal[..4] == ["chime of 3680 from 4", "chime of 10080 from 4", "chime of 9440 from 4", "chime of 13280 from 4"]
+            assert journal[4..8] == ["track 4 16000 4800", "prefer 1", "play 320", "samples 3680 0 3680"]
+            assert count(journal, "focus") == 0
+            // Frame 160 of the silence was presented at 20 ms: the first sample, frame 160, too.
+            assert count(journal, "chime OPEN: first sample after 20 ms") == 1
+            assert journal[journal.len() - 1] == "release"
+            assert count(journal, "flush") == 0
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-206 a chime that does not leave ends a second after its length, then drains" {
+    let w = chime_world()
+    set(w, { mut x =>
+        x.pace = 0
+        x.takes = 1000000
+    })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            beeps(sound, [.Open])
+            // 230 ms of samples, a second of margin, 100 ms to leave the device.
+            assert std.sync.Shared.with_mutex(w, { x => x.elapsed }) == 1330
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-203 A-207 a later chime replaces those waiting and the one playing" {
+    let w = chime_world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            beeps(sound, [.Open, .Sent])
+            // The first one was replaced before it started.
+            assert count(seen(w), "track 4 16000 4800") == 1
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+    let w2 = chime_world()
+    set(w2, { mut x => x.pace = 0 })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w2.share(), sound.share()), SoundEvents.Fake(w2.share()), core.Prefs.Fake(w2.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w2, s, s.start()) })
+            sound.with({ s => s.chime(.Sent) })
+            set(w2, { mut x => x.meanwhile = .NewChime })
+            sound.with({ s => s.chimes.close() })
+            drive_beeps(sound)
+            // Replaced during the silence: nothing of it is written.
+            let journal = seen(w2)
+            assert count(journal, "samples 10080 0 10080") == 0
+            assert journal[journal.len() - 1] == "release"
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w2)
+}
+
+test "A-207 a chime stops when a call takes the phone, and nothing of it is heard elsewhere" {
+    let w = chime_world()
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            set(w, { mut x => x.meanwhile = .PhoneCall })
+            let _ = seen(w)
+            beeps(sound, [.Open])
+            let journal = seen(w)
+            assert count(journal, "pause") == 1
+            assert count(journal, "flush") == 1
+            assert count(journal, "release") == 1
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-205 A-206 no chime without the setting, during a call, without the device or without its routing" {
+    let w = chime_world()
+    set(w, { mut x => x.beep = "BADGE" })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            beeps(sound, [.Alert])
+            assert count(seen(w), "track 4 16000 4800") == 0
+        }
+        drop_sound(move sound)
+    }
+    set(w, { mut x =>
+        x.beep = "PHONE"
+        x.device = .Some(("ZZ", "Gone"))
+    })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            beeps(sound, [.Alert])
+            assert count(seen(w), "track 4 16000 4800") == 0
+        }
+        drop_sound(move sound)
+    }
+    set(w, { mut x =>
+        x.device = .Some(("AA", "Buds"))
+        x.goes = .Elsewhere
+    })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            beeps(sound, [.Alert])
+            let journal = seen(w)
+            assert count(journal, "release") == 1
+            assert count(journal, "samples 13280 0 13280") == 0
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+test "A-209 A-210 the microphone records for recognition with room for four reads of 40 ms, on the phone itself" {
+    let w = world()
+    set(w, { mut x =>
+        x.inputs = [port(7, 7, "AA", "Headset"), port(8, 15, "", "Mic")]
+        x.mic_reads = [.Some(Vec.filled(1280, 3u8)), .Some([])]
+    })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            let _ = seen(w)
+            let got: Result<(), MicError> = try {
+                let mic = mic_open()?
+                let heard: Result<u64, MicStopped> = try { mic.read()?.len() }
+                assert heard == .Ok(1280)
+                let empty: Result<u64, MicStopped> = try { mic.read()?.len() }
+                assert empty == .Ok(0)
+                let stopped: Result<u64, MicStopped> = try { mic.read()?.len() }
+                assert stopped is .Err(_)
+                mic.close()
+            }
+            assert got is .Ok(_)
+            assert seen(w) == ["record 6 16000 5120", "record prefers 8", "record starts", "read 1280", "read 1280", "read 1280", "record stops", "record released"]
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+priv fn failure() -> Option<MicError> needs { Audio } {
+    let got: Result<(), MicError> = try { mic_open()?.close() }
+    if got is .Err(e) { .Some(e) } else { .None }
+}
+
+test "A-211 no permission is told apart from a microphone that does not open" {
+    let w = world()
+    set(w, { mut x => x.mic_allowed = false })
+    {
+        let sound = std.sync.Shared.new(Sound.new())
+        provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+            sound.with({ s => apply(w, s, s.start()) })
+            assert failure() == .Some(.Denied)
+            set(w, { mut x =>
+                x.mic_allowed = true
+                x.mic_state = 0
+            })
+            let _ = seen(w)
+            assert failure() == .Some(.Unavailable)
+            assert seen(w) == ["record 6 16000 5120", "record released"]
+            set(w, { mut x =>
+                x.mic_state = 1
+                x.mic_recording = 1
+            })
+            assert failure() == .Some(.Unavailable)
+        }
+        drop_sound(move sound)
+    }
+    drop_world(move w)
+}
+
+priv fn elapsed(world: std.sync.Shared<std.sync.Mutex<World>>) -> i64 {
+    std.sync.Shared.with_mutex(world, { w => w.elapsed })
+}
+
+/// A sound started over this Android, with nothing in the journal.
+priv fn started(sound: std.sync.Shared<Sound>, world: std.sync.Shared<std.sync.Mutex<World>>) needs { Audio, core.Prefs } {
+    sound.with({ s => apply(world, s, s.start()) })
+    let _ = seen(world)
+}
+
+test "A-190 a lasting loss of the focus pauses the voice too" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        let line = start(sound)
+        let _ = seen(w)
+        sound.with({ s => s.focus_changed(1, -1) })
+        assert seen(w) == ["pause"]
+        assert free(line) == -1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-190 a focus lost told before the line is handed over is remembered" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        // The request of the next line is number 1.
+        sound.with({ s => s.focus_changed(1, -1) })
+        assert refused()
+        let _ = start(sound)
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-194 a use of a route lifts the ban of its device" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    set(w, { mut x => x.goes = .Elsewhere })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        assert refused()
+        set(w, { mut x => x.goes = .Asked })
+        assert refused()
+        sound.with({ s => s.use(.On { output: s.outputs()[1].clone() }) })
+        let _ = start(sound)
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-194 a line older than the route bans nothing when Android moves it" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        let _ = start(sound)
+        sound.with({ s => { let _ = s.routes.fetch_add(1, .SeqCst) } })
+        set(w, { mut x => x.goes = .Elsewhere })
+        sound.with({ s => s.routing_changed(1) })
+        assert count(seen(w), "pause") == 1
+        set(w, { mut x => x.goes = .Asked })
+        let _ = start(sound)
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-193 A-196 a route that changes during the silence ends the wait and bans nothing" {
+    let w = world()
+    set(w, { mut x => x.goes = .Unknown })
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x => x.meanwhile = .RouteChange })
+        assert refused()
+        assert elapsed(w) == 10
+        set(w, { mut x =>
+            x.meanwhile = .Nothing
+            x.goes = .Asked
+        })
+        let _ = start(sound)
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-196 a use of a route and the closing put the lines opened meanwhile out of date" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        let before = sound.with({ s => s.routes.load(.SeqCst) })
+        sound.with({ s => s.use(.Silent) })
+        assert sound.with({ s => s.routes.load(.SeqCst) }) == before + 1
+        sound.with({ s => s.close() })
+        assert sound.with({ s => s.routes.load(.SeqCst) }) == before + 2
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-195 a change of routing told while the line is handed over is not lost" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x =>
+            x.meanwhile = .Rerouted
+            x.during = .Listen
+        })
+        let line = start(sound)
+        assert count(seen(w), "pause") == 1
+        assert free(line) == -1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-190 A-195 a focus lost after the routing hands nothing over and removes the listener" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x =>
+            x.meanwhile = .FocusLoss
+            x.during = .Listen
+        })
+        assert refused()
+        let journal = seen(w)
+        assert count(journal, "unlisten") == 1
+        assert count(journal, "release") == 1
+        assert count(journal, "abandon") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-193 a device refused by the track takes neither voice nor chime" {
+    let w = world()
+    set(w, { mut x => x.prefers = false })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        assert refused()
+        let journal = seen(w)
+        assert count(journal, "play 480") == 0
+        assert count(journal, "release") == 1
+        assert count(journal, "abandon") == 1
+        beeps(sound, [.Open])
+        let chimed = seen(w)
+        assert count(chimed, "play 320") == 0
+        assert count(chimed, "release") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-199 at the opening a device listed under another id is found by its address, and no other one" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x => x.outputs = [speaker_device(), port(7, 8, "AA", "Buds")] })
+        let _ = start(sound)
+        assert count(seen(w), "prefer 7") == 1
+        set(w, { mut x => x.outputs = [speaker_device()] })
+        assert refused()
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-189 the room of a line is not more than the buffer of its track" {
+    let w = world()
+    set(w, { mut x => x.frames = 1000 })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        let line = start(sound)
+        assert free(line) == 2000 - 480
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-192 A-197 each line of the badge has its own stream, and none without a link" {
+    let w = world()
+    set(w, { mut x => x.answer = "BADGE" })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        sound.with({ s => apply(w, s, s.badge(true)) })
+        for _ in 0..2 {
+            let line = start(sound)
+            assert written(line, 4800)
+            call.Outputs.close(line)
+        }
+        let journal = seen(w)
+        assert count(journal, "hush 7") == 1
+        assert count(journal, "hush 8") == 1
+        // The steps of the loss of the link are not run yet.
+        let _ = sound.with({ s => s.badge(false) })
+        assert refused()
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-197 without a link the answer of the badge is silent" {
+    let w = world()
+    set(w, { mut x => x.answer = "BADGE" })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        assert sound.with({ s => s.silent() })
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-207 the closing ends the chimes that wait" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        sound.with({ s =>
+            s.chime(.Open)
+            s.close()
+        })
+        drive_beeps(sound)
+        assert count(seen(w), "track 4 16000 4800") == 0
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-205 no chime during a call" {
+    let w = world()
+    set(w, { mut x => x.mode = IN_CALL })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        beeps(sound, [.Open])
+        assert count(seen(w), "track 4 16000 4800") == 0
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-207 a chime replaced while it plays ends at once and is not drained" {
+    let w = world()
+    set(w, { mut x => x.pace = 0 })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x =>
+            x.meanwhile = .NewChime
+            x.during = .Samples
+        })
+        beeps(sound, [.Open])
+        assert count(seen(w), "samples 3680 0 3680") == 1
+        assert elapsed(w) == 5
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-207 a chime replaced during the silence gives up at once" {
+    let w = world()
+    set(w, { mut x => x.goes = .Unknown })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x => x.meanwhile = .NewChime })
+        beeps(sound, [.Open])
+        assert elapsed(w) == 10
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-207 a chime stops when Android moves its track" {
+    let w = world()
+    set(w, { mut x => x.device = .Some(("AA", "Buds")) })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x =>
+            x.meanwhile = .Rerouted
+            x.during = .Samples
+        })
+        beeps(sound, [.Open])
+        let journal = seen(w)
+        assert count(journal, "samples 3680 0 3680") == 1
+        assert count(journal, "pause") == 1
+        assert count(journal, "flush") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-207 a chime stops when a call starts while it plays" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x =>
+            x.meanwhile = .PhoneCall
+            x.during = .Samples
+        })
+        beeps(sound, [.Open])
+        let journal = seen(w)
+        assert count(journal, "samples 3680 0 3680") == 1
+        assert count(journal, "flush") == 1
+        assert elapsed(w) == 5
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-207 a chime whose device is taken during the silence writes nothing" {
+    let w = world()
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x => x.meanwhile = .PhoneCall })
+        beeps(sound, [.Open])
+        let journal = seen(w)
+        assert count(journal, "samples 3680 0 3680") == 0
+        assert count(journal, "flush") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-206 a chime goes on after a partial write from where it was" {
+    let w = world()
+    set(w, { mut x => x.pace = 1000 })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        set(w, { mut x => x.sample_takes = 1000 })
+        beeps(sound, [.Open])
+        let journal = seen(w)
+        assert count(journal, "samples 3680 0 3680") == 1
+        assert count(journal, "samples 3680 1000 2680") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-206 the end of a chime counts the silence before it" {
+    let w = world()
+    set(w, { mut x => x.pace = 3200 })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        beeps(sound, [.Open])
+        // 3200 samples of chime after 160 of silence: the head passes them at its second step.
+        assert elapsed(w) == 110
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-206 a chime whose track is broken is dropped at once" {
+    let w = world()
+    set(w, { mut x => x.sample_takes = -1 })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        beeps(sound, [.Open])
+        assert elapsed(w) == 0
+        assert count(seen(w), "release") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}
+
+test "A-208 the journal writes the cue as the original" {
+    let w = world()
+    set(w, { mut x => x.pace = 1000 })
+    let sound = std.sync.Shared.new(Sound.new())
+    provide { Audio.Fake(w.share(), sound.share()), SoundEvents.Fake(w.share()), core.Prefs.Fake(w.share()), Outputs.Live(sound.share()) } {
+        started(sound, w)
+        beeps(sound, [.Cancelled])
+        assert count(seen(w), "chime CANCELLED: first sample after 5 ms") == 1
+    }
+    drop_sound(move sound)
+    drop_world(move w)
+}

@@ -6,3 +6,4 @@ local.properties
 /.blood/
 /host/vendor/
 /robo/exports.blood
+/robo/callbacks.blood

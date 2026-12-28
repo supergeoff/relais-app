@@ -1,0 +1,151 @@
+/// `droid.Audio.Live` over the `AudioManager`, the `AudioTrack` and the `AudioRecord` of Robolectric.
+namespace robo
+
+priv const TRACK: str = "android/media/AudioTrack"
+priv const ATTRIBUTES: str = "android/media/AudioAttributes"
+priv const SHADOW: str = "org/robolectric/shadows/ShadowAudioManager"
+
+/// A-189 A-206 the tracks carry the attributes of the assistant, the rate, PCM 16 bit mono and the buffer
+@export("Java_top_supergeoff_relais_RoboSound_tracksCarryTheirAttributes")
+pub fn tracks_carry_their_attributes(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Audio.Live } {
+            try {
+                check_track(1, 24000)?
+                check_track(4, 16000)?
+                passed("RoboSound.tracksCarryTheirAttributes")?
+            } catch { e => droid.died(e) }
+        } }
+    } }
+}
+
+priv fn check_track(content: i32, rate: i32) needs { droid.Java, droid.Audio } fails { droid.Thrown } {
+    let track = droid.Audio.track_new(content, rate, std.num.max(droid.Audio.min_buffer(rate)?, 4800))?
+    let attributes = droid.obj(track, "$TRACK.getAudioAttributes()L$ATTRIBUTES;", [])?
+    // USAGE_ASSISTANT.
+    assert droid.int(attributes, "$ATTRIBUTES.getUsage()I", [])? == 16
+    assert droid.int(attributes, "$ATTRIBUTES.getContentType()I", [])? == content
+    assert droid.int(track, "$TRACK.getSampleRate()I", [])? == rate
+    // ENCODING_PCM_16BIT, one channel.
+    assert droid.int(track, "$TRACK.getAudioFormat()I", [])? == 2
+    assert droid.int(track, "$TRACK.getChannelCount()I", [])? == 1
+    assert droid.Audio.track_frames(track)? >= 2400
+    droid.Audio.track_play(track, rate / 50)?
+    let silence: Vec<u8> = Vec.filled(480, 0)
+    assert droid.Audio.track_write(track, silence.view_of())? == 480
+    let samples = droid.Audio.samples_new([1, 2, 3, 4])
+    // Robolectric does not play `short` samples and always answers 0: only the call itself is proved here.
+    assert droid.Audio.track_write_samples(track, samples, 1, 3)? == 0
+    droid.Audio.samples_release(samples)
+    let listener = droid.Audio.track_listen(track, 1)?
+    droid.Audio.track_unlisten(track, listener)?
+    droid.Audio.track_pause(track)?
+    droid.Audio.track_flush(track)?
+    droid.Audio.track_release(track)
+}
+
+/// A-190 the focus is asked for a short time, for speech of the assistant, and given back
+@export("Java_top_supergeoff_relais_RoboSound_focusIsAskedForAShortTime")
+pub fn focus_is_asked_for_a_short_time(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Audio.Live } {
+            try {
+                check_focus()?
+                passed("RoboSound.focusIsAskedForAShortTime")?
+            } catch { e => droid.died(e) }
+        } }
+    } }
+}
+
+priv fn audio_shadow() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let manager = droid.obj(droid.Java.app(), "android/content/Context.getSystemService(Ljava/lang/String;)Ljava/lang/Object;", [.Text { s: "audio" }])?
+    droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/media/AudioManager;)L$SHADOW;", [.Obj { o: manager }])?.as_obj()
+}
+
+priv fn check_focus() needs { droid.Java, droid.Audio } fails { droid.Thrown } {
+    assert droid.Audio.mode() == 0
+    let focus = droid.Audio.focus_new(3)?
+    assert droid.Audio.focus_request(focus)? == 1
+    let last = droid.obj(audio_shadow()?, "$SHADOW.getLastAudioFocusRequest()L$SHADOW$$AudioFocusRequest;", [])?
+    let asked = droid.Java.field(last, "$SHADOW$$AudioFocusRequest.audioFocusRequest:Landroid/media/AudioFocusRequest;")?.as_obj()
+    // AUDIOFOCUS_GAIN_TRANSIENT.
+    assert droid.int(asked, "android/media/AudioFocusRequest.getFocusGain()I", [])? == 2
+    let attributes = droid.obj(asked, "android/media/AudioFocusRequest.getAudioAttributes()L$ATTRIBUTES;", [])?
+    assert droid.int(attributes, "$ATTRIBUTES.getUsage()I", [])? == 16
+    assert droid.int(attributes, "$ATTRIBUTES.getContentType()I", [])? == 1
+    droid.unit(audio_shadow()?, "$SHADOW.setNextFocusRequestResponse(I)V", [.Int { v: 0 }])?
+    assert droid.Audio.focus_request(focus)? == 0
+    droid.Audio.focus_abandon(focus)
+    let abandoned = droid.obj(audio_shadow()?, "$SHADOW.getLastAbandonedAudioFocusRequest()Landroid/media/AudioFocusRequest;", [])?
+    assert !abandoned.is_null()
+}
+
+/// A-200 A-204 the outputs of Android are read with their types, and the chimes with their sizes
+@export("Java_top_supergeoff_relais_RoboSound_outputsAndChimesAreRead")
+pub fn outputs_and_chimes_are_read(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Audio.Live } {
+            try { check_outputs()? } catch { e => droid.died<()>(e) }
+            assert droid.Audio.raw("open").len() == 6400
+            assert droid.Audio.raw("sent").len() == 19200
+            assert droid.Audio.raw("cancelled").len() == 17920
+            assert droid.Audio.raw("alert").len() == 25600
+            droid.Audio.watch(droid.DEVICES_WATCHER, droid.NOISY_RECEIVER)
+            droid.Audio.unwatch()
+            let _ = droid.Audio.random()
+            droid.Audio.log("robo")
+            try { passed("RoboSound.outputsAndChimesAreRead")? } catch { e => droid.died<()>(e) }
+        } }
+    } }
+}
+
+priv fn check_outputs() needs { droid.Java, droid.Audio } fails { droid.Thrown } {
+    let list = droid.Java.make("java/util/ArrayList()", [])?
+    // BUILTIN_SPEAKER and BLUETOOTH_A2DP.
+    let kinds: [i32; 2] = [2, 8]
+    let builder_class = "org/robolectric/shadows/AudioDeviceInfoBuilder"
+    for kind in kinds {
+        let builder = droid.Java.static_call("$builder_class.newBuilder()L$builder_class;", [])?.as_obj()
+        let _ = droid.obj(builder, "$builder_class.setType(I)L$builder_class;", [.Int { v: kind }])?
+        let device = droid.obj(builder, "$builder_class.build()Landroid/media/AudioDeviceInfo;", [])?
+        assert droid.bool(list, "java/util/ArrayList.add(Ljava/lang/Object;)Z", [.Obj { o: device }])?
+    }
+    droid.unit(audio_shadow()?, "$SHADOW.setOutputDevices(Ljava/util/List;)V", [.Obj { o: list }])?
+    let found = droid.Audio.devices(2)
+    assert found.len() == 2
+    assert found[0].kind == 2 && found[1].kind == 8
+    // Without the permission, no Bluetooth class is read.
+    assert droid.Audio.device_class("AA:BB:CC:DD:EE:FF") is .None
+}
+
+/// A-209 A-210 A-211 without the permission the microphone says so; with it, it opens and reads 40 ms
+@export("Java_top_supergeoff_relais_RoboSound_microphoneNeedsItsPermission")
+pub fn microphone_needs_its_permission(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Audio.Live } {
+            let refused: Result<(), droid.MicError> = try { droid.mic_open()?.close() }
+            assert refused == .Err(.Denied)
+            try { grant("android.permission.RECORD_AUDIO")? } catch { e => droid.died<()>(e) }
+            let opened: Result<(), droid.MicError> = try {
+                let mic = droid.mic_open()?
+                let read: Result<u64, droid.MicStopped> = try { mic.read()?.len() }
+                assert read == .Ok(1280)
+                mic.close()
+            }
+            assert opened == .Ok(())
+            try { passed("RoboSound.microphoneNeedsItsPermission")? } catch { e => droid.died<()>(e) }
+        } }
+    } }
+}
+
+priv fn grant(permission: str) needs { droid.Java } fails { droid.Thrown } {
+    let shadow = "org/robolectric/shadows/ShadowApplication"
+    let application = droid.Java.static_call("org/robolectric/Shadows.shadowOf(Landroid/app/Application;)L$shadow;", [.Obj { o: droid.Java.app() }])?.as_obj()
+    let name = droid.Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: permission.clone() }])?
+    let names = droid.Java.new_array("java/lang/String", [name])?
+    droid.unit(application, "$shadow.grantPermissions([Ljava/lang/String;)V", [.Obj { o: names }])?
+}

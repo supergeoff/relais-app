@@ -1,0 +1,36 @@
+/// What the objects made by the app hear from Android, on the main thread.
+namespace app
+
+/// `Receiver.onReceive`: its `id` says who listens.
+pub fn received(handle: u64, me: droid.Obj, intent: droid.Obj) needs { droid.Java } {
+    let id = id_of(me, "Receiver")
+    if id == droid.SCREEN_RECEIVER {
+        post(handle, .ScreenOn)
+    } else if id == droid.NOISY_RECEIVER {
+        post(handle, .Noisy)
+    } else if droid.ble.broadcast_event(intent) is .Some(event) {
+        post(handle, .Ble { event })
+    }
+}
+
+fn id_of(me: droid.Obj, class: str) -> i64 needs { droid.Java } {
+    try { droid.Java.field(me, "top/supergeoff/relais/$class.id:J")?.as_long() } catch { e => droid.died(e) }
+}
+
+pub fn focus_changed(handle: u64, me: droid.Obj, change: i32) needs { droid.Java, droid.Audio } {
+    let id = id_of(me, "Focus").to_u64()
+    let .Some(sound) = sound_of(handle) else { return }
+    sound.with { s => s.focus_changed(id, change) }
+    droid.drop_sound(move sound)
+}
+
+pub fn routing_changed(handle: u64, me: droid.Obj) needs { droid.Java, droid.Audio } {
+    let id = id_of(me, "Routed").to_u64()
+    let .Some(sound) = sound_of(handle) else { return }
+    sound.with { s => s.routing_changed(id) }
+    droid.drop_sound(move sound)
+}
+
+fn sound_of(handle: u64) -> Option<std.sync.Shared<droid.Sound>> {
+    with(handle) { mut s => match s.sound { .Some(sound) => .Some(sound.share()), .None => .None } }
+}
