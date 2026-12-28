@@ -1,0 +1,29 @@
+namespace tools
+
+priv const USAGE: str = "Usage : blood run tools.main -- assemble | sign | apk | remote <commande>..."
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        complain(USAGE)
+        return 2
+    }
+    try {
+        if args[0] == "assemble" { assemble()? }
+        else if args[0] == "sign" { sign()? }
+        else if args[0] == "apk" { apk()? }
+        else {
+            complain(USAGE)
+            return 2
+        }
+        0
+    } catch { Failed { .. } => 1 }
+}
+
+/// The tests and the static check come first.
+fn apk() needs { Machine } fails { Failed } {
+    let _ = run("Tests", "blood", ["test"])?
+    let _ = run("Contrôle statique", "blood", ["lint"])?
+    assemble()?
+    sign()?
+}

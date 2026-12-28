@@ -1,0 +1,135 @@
+/// The APK: classes, native library, resources, signature.
+namespace tools
+
+/// A step that failed, already told to the user.
+@derive(Eq, Show)
+pub struct Failed { pub step: str }
+
+bundle Machine = { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+
+/// Where everything built goes. Git ignores it.
+pub const OUT: str = "build"
+pub const APK: str = "build/relais.apk"
+pub const UNSIGNED: str = "build/relais-unsigned.apk"
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    // A closed terminal has nobody left to tell.
+    try { std.sys.Stdio.write_out("$line\n")? } catch { std.sys.IoError {} => complain("La sortie est fermée.") }
+}
+pub fn complain(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Runs a program to its end. What it says is shown only when it fails, unless `show`.
+pub fn run(step: str, program: str, args: Vec<str>, cwd: str = "", show: bool = false) -> str needs { Machine } fails { Failed } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = cwd.clone()
+    let o = try { std.sys.Process.run_status(c)? } catch { e => {
+        complain("$step : $program ne se lance pas (${e.path}).")
+        fail Failed { step: step.clone() }
+    } }
+    if show { say(o.stdout) }
+    if o.status != .Code(0) {
+        complain("${o.stdout}\n${o.stderr}\n$step : échec de $program.")
+        fail Failed { step: step.clone() }
+    }
+    o.stdout
+}
+
+pub fn read(step: str, path: str) -> str needs { Machine } fails { Failed } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError {} | std.Malformed {} => {
+        complain("$step : $path est illisible.")
+        fail Failed { step: step.clone() }
+    } }
+}
+pub fn write(step: str, path: str, bytes: [u8]) needs { Machine } fails { Failed } {
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch { std.sys.IoError {} => {
+        complain("$step : $path ne s'écrit pas.")
+        fail Failed { step: step.clone() }
+    } }
+}
+
+fn env(name: str, otherwise: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? otherwise.clone() }
+fn home(rest: str) -> str needs { std.sys.Env } { "${env("HOME", "")}$rest" }
+fn sdk() -> str needs { std.sys.Env } { env("ANDROID_HOME", home("/Android/Sdk")) }
+fn build_tool(name: str) -> str needs { std.sys.Env } { "${sdk()}/build-tools/35.0.0/$name" }
+fn java(name: str) -> str needs { std.sys.Env } {
+    let home = env("JAVA_HOME", "")
+    if home == "" { name.clone() } else { "$home/bin/$name" }
+}
+pub fn android_jar() -> str needs { std.sys.Env } { "${sdk()}/platforms/android-35/android.jar" }
+
+/// The folder of an official package, which Blood has verified against the hash of `package.lock`.
+fn official(name: str) -> str needs { Machine } fails { Failed } {
+    let lock = read("Lecture du verrou", "package.lock")?
+    let at = lock.find("name: \"$name\"") ?? {
+        complain("$name manque dans package.lock.")
+        fail Failed { step: "Lecture du verrou" }
+    }
+    let rest = lock[at..]
+    let start = (rest.find("blake3:") ?? 0) + 7
+    let cache = env("BLOOD_PKG_CACHE", home("/.cache/blood/v1/pkgs"))
+    "$cache/${rest[start..start + 64]}"
+}
+
+/// Copies the official host of `ui.android`, in C and Java, from the verified package.
+fn vendor() needs { Machine } fails { Failed } {
+    let step = "Copie de l'hôte de ui.android"
+    let (ui, android) = (official("ui")?, official("ui.android")?)
+    let _ = run(step, "rm", ["-rf", "host/vendor"])?
+    let _ = run(step, "mkdir", ["-p", "host/vendor/android", "host/vendor/mac"])?
+    let _ = run(step, "cp", ["-R", "$android/AndroidApp.h", "$android/host", "$android/java", "host/vendor/android/"])?
+    let _ = run(step, "cp", ["$ui/ui_host_abi.h", "$ui/ui_host_abi_gen.h", "$ui/ui_clips.h", "$ui/ui_icons.h", "host/vendor/"])?
+    let _ = run(step, "cp", ["$ui/mac/ui_types.h", "host/vendor/mac/"])?
+}
+
+/// Writes the generated classes under `dir`.
+pub fn write_classes(dir: str, list: Vec<Class>) needs { Machine } fails { Failed } {
+    for c in list {
+        let path = "$dir/${c.name}.class"
+        let _ = run("Classes", "mkdir", ["-p", path[0..path.rfind("/") ?? 0].clone()])?
+        write("Classes", path, c.bytes())?
+    }
+}
+
+/// The APK, without its signature.
+pub fn assemble() needs { Machine } fails { Failed } {
+    vendor()?
+    let _ = run("Dossiers", "rm", ["-rf", "$OUT/apk"])?
+    let _ = run("Dossiers", "mkdir", ["-p", "$OUT/apk/classes", "$OUT/apk/dex", "$OUT/apk/lib/arm64-v8a"])?
+
+    write_classes("$OUT/apk/classes", classes())?
+    let sources = run("Classes", "find", ["host/vendor/android/java", "-name", "*.java"])?
+    let javac: Vec<str> = ["-nowarn", "-Xlint:none", "-cp", android_jar(), "-d", "$OUT/apk/classes"]
+    for s in sources.lines() { javac.push(s.clone()) }
+    let _ = run("Classes de l'hôte", java("javac"), javac)?
+    let _ = run("Classes", java("jar"), ["cf", "$OUT/apk/classes.jar", "-C", "$OUT/apk/classes", "."])?
+    let _ = run("Conversion en DEX", build_tool("d8"), ["--min-api", "31", "--lib", android_jar(), "--output", "$OUT/apk/dex", "$OUT/apk/classes.jar"])?
+
+    let _ = run("Bibliothèque native", "blood", [
+        "build", "host.main", "--emit", "cdylib", "--target", "android-arm64", "-o", "$OUT/apk/lib/arm64-v8a/libapp.so",
+    ])?
+
+    // `ui` reads its font from an asset.
+    let _ = run("Ressources", "mkdir", ["-p", "$OUT/apk/assets/fonts"])?
+    let _ = run("Ressources", "cp", ["app/res/font/figtree_variable.ttf", "$OUT/apk/assets/fonts/"])?
+    let _ = run("Ressources", build_tool("aapt2"), ["compile", "--dir", "app/res", "-o", "$OUT/apk/res.zip"])?
+    let _ = run("Ressources", build_tool("aapt2"), [
+        "link", "-I", android_jar(), "--manifest", "app/AndroidManifest.xml", "-o", "$OUT/apk/base.apk",
+        "--min-sdk-version", "31", "--target-sdk-version", "35", "--version-code", "8", "--version-name", "2.3.0",
+        "--debug-mode", "-0", "pcm", "-0", "ttf", "-A", "$OUT/apk/assets", "$OUT/apk/res.zip",
+    ])?
+    let _ = run("Assemblage", "zip", ["-q", "-X", "../base.apk", "classes.dex"], "$OUT/apk/dex")?
+    // Loaded from the APK itself: neither compressed nor extracted.
+    let _ = run("Assemblage", "zip", ["-q", "-X", "-0", "base.apk", "lib/arm64-v8a/libapp.so"], "$OUT/apk")?
+    let _ = run("Alignement", build_tool("zipalign"), ["-P", "16", "-f", "4", "$OUT/apk/base.apk", UNSIGNED])?
+}
+
+/// Signs with the development key of this machine, as Gradle did.
+pub fn sign() needs { Machine } fails { Failed } {
+    let key = env("RELAIS_KEYSTORE", home("/.android/debug.keystore"))
+    let _ = run("Signature", build_tool("apksigner"), [
+        "sign", "--ks", key, "--ks-pass", "pass:android", "--out", APK, UNSIGNED,
+    ])?
+    let here = run("Signature", "pwd", [])?
+    say("APK : ${here.trim()}/$APK")
+}

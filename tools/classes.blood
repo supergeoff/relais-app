@@ -1,0 +1,89 @@
+/// The classes that Android creates or calls. Their native methods are exported by the packages `app` and
+/// `host`, as `Java_top_supergeoff_relais_<class>_<method>`.
+namespace tools
+
+priv const HOME: str = "top/supergeoff/relais"
+priv fn m(move name: str, move descriptor: str) -> Method { Method { name, descriptor } }
+priv fn p(move name: str, move descriptor: str) -> Method { Method { name, descriptor, access: PROTECTED } }
+
+pub fn classes() -> Vec<Class> {
+    let bundle = "(Landroid/os/Bundle;)V"
+    let gatt = "Landroid/bluetooth/BluetoothGatt;"
+    let characteristic = "Landroid/bluetooth/BluetoothGattCharacteristic;"
+    let descriptor = "Landroid/bluetooth/BluetoothGattDescriptor;"
+    let receive = "(Landroid/content/Context;Landroid/content/Intent;)V"
+    [
+        // The state of the app is behind `engine`. The class is loaded before any other one of the app.
+        Class { name: "$HOME/App", parent: "android/app/Application", methods: [m("onCreate", "()V")], longs: ["engine"], library: .Some("app") },
+        Class {
+            name: "$HOME/MainActivity"
+            parent: "android/app/Activity"
+            methods: [
+                p("onCreate", bundle.clone()), p("onStart", "()V"), p("onResume", "()V"), p("onPause", "()V"), p("onStop", "()V"),
+                p("onDestroy", "()V"), p("onNewIntent", "(Landroid/content/Intent;)V"), p("onSaveInstanceState", bundle.clone()),
+                m("onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V"), m("onBackPressed", "()V"),
+            ]
+        },
+        Class {
+            name: "$HOME/RelayService"
+            parent: "android/app/Service"
+            methods: [
+                m("onCreate", "()V"), m("onStartCommand", "(Landroid/content/Intent;II)I"), m("onDestroy", "()V"),
+                m("onBind", "(Landroid/content/Intent;)Landroid/os/IBinder;"),
+            ]
+        },
+        Class { name: "$HOME/BootReceiver", parent: "android/content/BroadcastReceiver", methods: [m("onReceive", receive.clone())] },
+        Class { name: "$HOME/AlarmReceiver", parent: "android/content/BroadcastReceiver", methods: [m("onReceive", receive.clone())] },
+        // Those below are made by the app itself. Their `id` says who listens.
+        Class { name: "$HOME/Receiver", parent: "android/content/BroadcastReceiver", methods: [m("onReceive", receive.clone())], with_id: true },
+        Class { name: "$HOME/Task", interfaces: ["java/lang/Runnable"], methods: [m("run", "()V")], with_id: true },
+        Class { name: "$HOME/Back", interfaces: ["android/window/OnBackInvokedCallback"], methods: [m("onBackInvoked", "()V")], with_id: true },
+        Class {
+            name: "$HOME/Gatt"
+            parent: "android/bluetooth/BluetoothGattCallback"
+            methods: [
+                m("onConnectionStateChange", "(${gatt}II)V"), m("onMtuChanged", "(${gatt}II)V"),
+                m("onServicesDiscovered", "(${gatt}I)V"), m("onDescriptorWrite", "($gatt${descriptor}I)V"),
+                m("onCharacteristicWrite", "($gatt${characteristic}I)V"),
+                // Android 13 and later call the first one, the others the second.
+                m("onCharacteristicChanged", "($gatt${characteristic}[B)V"),
+                m("onCharacteristicChanged", "($gatt$characteristic)V"),
+                
+            ]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Scan"
+            parent: "android/bluetooth/le/ScanCallback"
+            methods: [m("onScanResult", "(ILandroid/bluetooth/le/ScanResult;)V"), m("onScanFailed", "(I)V")]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Devices"
+            parent: "android/media/AudioDeviceCallback"
+            methods: [
+                m("onAudioDevicesAdded", "([Landroid/media/AudioDeviceInfo;)V"),
+                m("onAudioDevicesRemoved", "([Landroid/media/AudioDeviceInfo;)V"),
+            ]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Focus"
+            interfaces: ["android/media/AudioManager$$OnAudioFocusChangeListener"]
+            methods: [m("onAudioFocusChange", "(I)V")]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Routed"
+            interfaces: ["android/media/AudioRouting$$OnRoutingChangedListener"]
+            methods: [m("onRoutingChanged", "(Landroid/media/AudioRouting;)V")]
+            with_id: true
+        },
+        Class {
+            name: "$HOME/Network"
+            parent: "android/net/ConnectivityManager$$NetworkCallback"
+            methods: [m("onAvailable", "(Landroid/net/Network;)V")]
+            with_id: true
+        },
+    ]
+}
