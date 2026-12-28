@@ -16,7 +16,7 @@ pub enum Work {
     Version
     /// The name and the version of the server. `release` is the sign-in that waits for them.
     Fetch { release: Option<u64> }
-    Models
+    Models { ask: u64 }
     /// Cancels everything.
     End
 }
@@ -38,7 +38,7 @@ priv fn say(tell: std.sync.Sink<RelayEvent>, move event: RelayEvent) {
     }
 }
 
-/// Runs until `Work.End` or the closing of `jobs`, whose sink the loop holds.
+/// Runs until `Work.End`. Releasing the sinks of the loop does not stop it: it holds one of `jobs` itself.
 pub fn run_worker(generation: u64, move jobs: std.sync.Channel<Work>, move wiring: Wiring)
     needs { net.Http, net.Time, net.Ids, account.Store, core.Prefs, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
         std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -64,7 +64,7 @@ priv enum Handed {
     Follow { run: u64, control: std.sync.Channel<()> }
     Version
     Fetch { release: Option<u64> }
-    Models
+    Models { ask: u64 }
 }
 
 priv fn hand(handoff: std.sync.Channel<Handed>, move item: Handed) {
@@ -83,24 +83,32 @@ priv fn drop_handed(move item: Handed) {
         .Job { stop, .. } => std.sync.Channel.release(move stop)
         .Call { commands, .. } => std.sync.Channel.release(move commands)
         .Follow { control, .. } => std.sync.Channel.release(move control)
-        .Version | .Fetch { .. } | .Models => ()
+        .Version | .Fetch { .. } | .Models { .. } => ()
     }
 }
 
-/// Runs one item: any task may take any of them.
-priv fn run_handed(generation: u64, handoff: std.sync.Channel<Handed>, back: std.sync.Sink<Work>, wiring: Wiring)
+/// Runs the items one after the other: any task may take any of them. `idle` counts the tasks that wait, so
+/// that there are never more of them than items once under way together.
+priv fn run_handed(generation: u64, handoff: std.sync.Channel<Handed>, back: std.sync.Sink<Work>, wiring: Wiring,
+    idle: std.sync.Atomic<u64>, ready_links: std.sync.Atomic<u64>)
     needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.TlsRoots, std.sys.Dns } {
-    let item = try { handoff.recv()? } catch { std.sync.ChannelClosed {} => return }
-    match move item {
-        .Job { id, job, stop } => run_job(generation, id, move job, move stop, back, wiring.tell)
-        .Call { at, chat_id, commands } => run_call(generation, at, move chat_id, move commands, wiring.tell)
-        .Follow { run, control } => run_follow(generation, run, move control, wiring)
-        .Version => read_version(generation, wiring.tell)
-        .Fetch { release } => fetch(generation, release, wiring.tell)
-        .Models => read_models(generation, wiring.tell)
+    loop {
+        let item = try { handoff.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move item {
+            .Job { id, job, stop } => run_job(generation, id, move job, move stop, back, wiring.tell)
+            .Call { at, chat_id, commands } => run_call(generation, at, move chat_id, move commands, wiring.tell, ready_links)
+            .Follow { run, control } => run_follow(generation, run, move control, wiring)
+            .Version => read_version(generation, wiring.tell)
+            .Fetch { release } => fetch(generation, release, wiring.tell)
+            .Models { ask } => read_models(generation, ask, wiring.tell)
+        }
+        let _ = idle.fetch_add(1, .SeqCst)
     }
 }
+
+/// How long the ready calls have to close once the worker ends.
+priv const CLOSE_GRACE_MS: i64 = 1000
 
 /// Releasing `sink` cancels the job.
 priv struct Stop { id: u64, sink: std.sync.Sink<()> }
@@ -113,6 +121,8 @@ priv fn serve_jobs(generation: u64, jobs: std.sync.Channel<Work>, back: std.sync
         std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let handoff: std.sync.Channel<Handed> = std.sync.Channel.unbounded()
     defer std.sync.Channel.close_drain(move handoff, { move left => drop_handed(move left) })
+    let idle = std.sync.Atomic.new(0u64)
+    let ready_links = std.sync.Atomic.new(0u64)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let stops: Vec<Stop> = Vec.new_linear<Stop>()
@@ -168,19 +178,32 @@ priv fn serve_jobs(generation: u64, jobs: std.sync.Channel<Work>, back: std.sync
                     hand(handoff, .Fetch { release })
                     handed += 1
                 }
-                .Models => {
-                    hand(handoff, .Models)
+                .Models { ask } => {
+                    hand(handoff, .Models { ask })
                     handed += 1
                 }
                 .End => break
             }
-            // One task for what was just handed over.
-            if handed > 0 { tasks.push_linear(fork { run_handed(generation, handoff, back, wiring) }) }
+            // One task for what was just handed over: a waiting one, else a new one.
+            if handed > 0 {
+                if idle.load(.SeqCst) > 0 {
+                    let _ = idle.fetch_sub(1, .SeqCst)
+                } else {
+                    tasks.push_linear(fork { run_handed(generation, handoff, back, wiring, idle, ready_links) })
+                }
+            }
+        }
+        // The calls that are ready close with their code before all is cancelled.
+        release_lines(move lines)
+        let waited: i64 = 0
+        while ready_links.load(.SeqCst) > 0 && waited < CLOSE_GRACE_MS {
+            net.Pause.sleep(10)
+            waited += 10
         }
         std.tasks.scope_token().cancel()
+        std.sync.Channel.close(handoff)
         release_stops(move stops)
         release_stops(move follows)
-        release_lines(move lines)
         tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
     }
 }
@@ -189,7 +212,9 @@ priv fn run_job(generation: u64, id: u64, move job: phone.Job, move stop: std.sy
     tell: std.sync.Sink<RelayEvent>) needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks } {
     race {
         {
-            say(tell, .Done { generation, id, done: phone.run(job) })
+            let done = phone.run(job)
+            // A cancelled job only failed its requests: it tells nothing.
+            if !std.tasks.scope_cancelled() { say(tell, .Done { generation, id, done }) }
             match back.send(.Finished { id }) {
                 .Ok(_) | .Err(_) => ()
             }
@@ -207,12 +232,12 @@ priv fn closed(channel: std.sync.Channel<()>) {
 }
 
 priv fn run_call(generation: u64, at: u64, move chat_id: Option<str>, move commands: std.sync.Channel<call.Command>,
-    tell: std.sync.Sink<RelayEvent>)
+    tell: std.sync.Sink<RelayEvent>, ready_links: std.sync.Atomic<u64>)
     needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.TlsRoots, std.sys.Dns } {
     let ready = std.sync.Atomic.new(false)
     race {
-        open_link(generation, at, chat_id, commands, ready, tell),
+        open_link(generation, at, chat_id, commands, ready, tell, ready_links),
         // Once ready, the link closes itself when the commands end; before, only the cancellation cuts it.
         {
             while !commands.is_closed() { net.Pause.sleep(10) }
@@ -221,11 +246,12 @@ priv fn run_call(generation: u64, at: u64, move chat_id: Option<str>, move comma
             }
         },
     }
+    if ready.load(.SeqCst) { let _ = ready_links.fetch_sub(1, .SeqCst) }
     std.sync.Channel.release(move commands)
 }
 
 priv fn open_link(generation: u64, at: u64, chat_id: Option<str>, commands: std.sync.Channel<call.Command>,
-    ready: std.sync.Atomic<bool>, tell: std.sync.Sink<RelayEvent>)
+    ready: std.sync.Atomic<bool>, tell: std.sync.Sink<RelayEvent>, ready_links: std.sync.Atomic<u64>)
     needs { webui.Web, call.talk.ModelChoice, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         std.sys.TlsRoots, std.sys.Dns } {
     let opened = try call.talk.open_auth(chat_id)
@@ -236,6 +262,7 @@ priv fn open_link(generation: u64, at: u64, chat_id: Option<str>, commands: std.
                 let event: call.Event = match said {
                     .Ready { ready: found } => {
                         ready.store(true, .SeqCst)
+                        let _ = ready_links.fetch_add(1, .SeqCst)
                         .Ready { link: at, ready: call.Ready { model: found.model.clone(), voice: found.voice.clone() } }
                     }
                     .Message { event: message } => .Message { link: at, event: message.clone() }
@@ -307,12 +334,12 @@ priv fn fetch(generation: u64, release: Option<u64>, tell: std.sync.Sink<RelayEv
     say(tell, .Fetched { generation, release, version, expired })
 }
 
-priv fn read_models(generation: u64, tell: std.sync.Sink<RelayEvent>) needs { webui.Web } {
+priv fn read_models(generation: u64, ask: u64, tell: std.sync.Sink<RelayEvent>) needs { webui.Web } {
     let models: Result<Vec<str>, net.Problem> = match move try webui.models(false) {
         .Ok(found) => .Ok(found.usable.clone())
         .Err(problem) => .Err(problem)
     }
-    say(tell, .Models { generation, models })
+    say(tell, .Models { generation, ask, models })
 }
 
 /// Follows the signals of the server until `control` closes. Each item of `control` checks the connection.
@@ -330,7 +357,10 @@ priv fn run_follow(generation: u64, run: u64, move control: std.sync.Channel<()>
 priv fn follow_in_turn(generation: u64, run: u64, control: std.sync.Channel<()>, wiring: Wiring)
     needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     // The one before may still hold its socket.
-    while !std.sync.Shared.with_mutex(wiring.turn, { mut busy => take_turn(mut busy) }) { net.Pause.sleep(10) }
+    while !std.sync.Shared.with_mutex(wiring.turn, { mut busy => take_turn(mut busy) }) {
+        if std.tasks.scope_cancelled() { return }
+        net.Pause.sleep(10)
+    }
     defer std.sync.Shared.with_mutex(wiring.turn, { mut busy => busy = false })
     follow_signals(generation, run, control, wiring.tell)
 }
@@ -349,6 +379,8 @@ priv struct Alarm { due_ms: i64, id: u64 }
 
 priv const READ_MS: u64 = 10
 priv const WRITE_MS: u64 = 10000
+/// A signal may be large, and the original set no limit.
+priv const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
 
 priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>, tell: std.sync.Sink<RelayEvent>)
     needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -467,7 +499,7 @@ priv fn connect(id: u64) -> Socket
         allow_insecure: url.starts_with("ws:"),
         allow_private_ips: true,
         connect_timeout_ms: 10000,
-        client: http.WsClientConfig {},
+        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES },
     }
     try {
         provide { http.DnsLookup } {

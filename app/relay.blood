@@ -18,8 +18,8 @@ pub enum RelayEvent {
     SignOut
     /// Asks the server for the name and the version, for the page of the account.
     Refresh
-    /// The models that a call can use: `RelayEffect.Models` answers.
-    AskModels
+    /// The models that a call can use: `RelayEffect.Models` answers with the same `ask`.
+    AskModels { ask: u64 }
     /// Whether a badge is wanted: the signals of the server are then followed for it.
     Watch { on: bool }
     /// The network came back, or changed.
@@ -40,7 +40,7 @@ pub enum RelayEvent {
     /// The end of `Work.Fetch`, whatever it could read.
     Fetched { generation: u64, release: Option<u64>, version: Option<str>, expired: bool }
     Version { generation: u64, version: str }
-    Models { generation: u64, models: Result<Vec<str>, net.Problem> }
+    Models { generation: u64, ask: u64, models: Result<Vec<str>, net.Problem> }
     Done { generation: u64, id: u64, done: phone.Done }
     Call { generation: u64, event: call.Event }
     /// When the access given to a call ends, in epoch seconds.
@@ -73,7 +73,7 @@ pub enum RelayEffect {
     CallEnded
     /// A signal of the server, told before the alerts handle it, so that the device can be kept awake.
     Live { signal: webui.live.Signal }
-    Models { models: Result<Vec<str>, net.Problem> }
+    Models { ask: u64, models: Result<Vec<str>, net.Problem> }
     /// Runs `run_sign_in` in its own task.
     SignIn { attempt: u64, address: str }
     /// Runs `run_revoke` in its own task.
@@ -255,7 +255,7 @@ priv fn Relay.handle(mut r: Relay, move event: RelayEvent, now: net.Now, mut out
         .Refresh => if r.base is .In { .. } {
             out.push(.Work { generation: r.current.generation, work: .Fetch { release: .None } })
         }
-        .AskModels => out.push(.Work { generation: r.current.generation, work: .Models })
+        .AskModels { ask } => out.push(.Work { generation: r.current.generation, work: .Models { ask } })
         .Watch { on } => {
             r.watching = on
             r.tune(mut out)
@@ -304,9 +304,9 @@ priv fn Relay.handle(mut r: Relay, move event: RelayEvent, now: net.Now, mut out
             r.version = .Some(version.clone())
             r.called_version = .Some(version.clone())
         }
-        .Models { generation, models } => {
+        .Models { generation, ask, models } => {
             if models is .Err(.SessionExpired) { r.expired(generation, mut out) }
-            out.push(.Models { models })
+            out.push(.Models { ask, models })
         }
         .Done { generation, id, done } => r.to_phone(generation, .Job { id, done }, now, mut out)
         .Call { generation, event: told } => r.to_phone(generation, .Call { event: told }, now, mut out)

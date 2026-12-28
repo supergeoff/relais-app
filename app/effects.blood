@@ -237,11 +237,16 @@ fn Engine.relay_did(mut e: Engine, move out: Vec<RelayEffect>) needs { Machine, 
                 e.vigil.event(signal, net.Time.now().ticks_ms, mut held)
                 e.watch(move held)
             }
-            .Models { models } => {
-                // The pages know which question is the last one.
-                for one in std.mem.replace(mut e.asked, []) {
-                    let found: core.Models = match models { .Ok(ids) => .Listed { ids: ids.clone() }, .Err(_) => .Failed }
-                    e.turn_pages(.Models { activity: one.activity, asked: one.asked, models: move found })
+            .Models { ask, models } => {
+                let found: core.Models = match models { .Ok(ids) => .Listed { ids: ids.clone() }, .Err(_) => .Failed }
+                for i in 0..e.asked.len() {
+                    if e.asked[i].ask == ask {
+                        let activity = e.asked[i].activity
+                        let asked = e.asked[i].asked
+                        e.asked.retain({ one => one.ask != ask })
+                        e.turn_pages(.Models { activity, asked, models: move found })
+                        break
+                    }
                 }
             }
             .SignIn { attempt, address } => e.give(.SignIn { attempt, address })
@@ -545,8 +550,11 @@ fn Engine.turn_pages(mut e: Engine, move event: PagesEvent) needs { Machine, cal
             .SignOut => e.relay_hears(.SignOut)
             .RefreshVersion => e.relay_hears(.Refresh)
             .AskModels { activity, asked } => {
-                e.asked.push(Asked { activity, asked })
-                e.relay_hears(.AskModels)
+                // The pages only wait for the last question of an activity.
+                e.asked.retain({ one => one.activity != activity })
+                e.asks += 1
+                e.asked.push(Asked { activity, asked, ask: e.asks })
+                e.relay_hears(.AskModels { ask: e.asks })
             }
             .StartTrial => e.try_call(.Start)
             .SendTrial => e.try_call(.Send)

@@ -27,6 +27,12 @@ struct Fake {
     cancels_at_exchange: bool = false
     /// Chats that the last connection is told to wait.
     blocked: Vec<str> = []
+    /// The last connection of the signals is then sent a frame of 1.1 MB.
+    large: bool = false
+    /// What each call said, then how it ended: `close 1000` or `cut`.
+    calls: Vec<str> = []
+    /// The calls then never become ready.
+    mute_calls: bool = false
     stop: bool = false
 }
 
@@ -43,7 +49,7 @@ fn pending_chat(id: str) -> str {
 }
 
 fn route(method: str, path: str, body: str, fake: std.sync.Shared<std.sync.Mutex<Fake>>,
-    guard: std.sync.Shared<std.sync.Mutex<Guard>>) -> (u64, str) {
+    guard: std.sync.Shared<std.sync.Mutex<Guard>>) -> (u64, str) needs { std.sys.Clock } {
     if path == "/api/v1/auths/sessions/requests" {
         std.sync.Shared.with_mutex(fake, { mut f =>
             f.redirects.push(member(body, "redirect_uri"))
@@ -72,6 +78,10 @@ fn route(method: str, path: str, body: str, fake: std.sync.Shared<std.sync.Mutex
     if path == "/api/config" || path == "/api/v1/users/user/settings" { return (200, "{}") }
     if path == "/api/v1/activity/waiting" { return (200, r#"{"items":[]}"#) }
     if path == "/api/v1/chats/" { return (200, "[]") }
+    if path == "/api/v1/chats/slow" {
+        std.sys.Clock.sleep(std.time.millis(700))
+        return (200, pending_chat("slow"))
+    }
     if path == "/api/v1/chats/waits" { return (200, pending_chat("waits")) }
     (404, "{}")
 }
@@ -94,11 +104,18 @@ fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) n
     send_text(mut sock, r#"0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#, far)
     let rx = std.bytes.Bytes.new()
     loop {
-        let (stop, blocked) = std.sync.Shared.with_mutex(fake, { mut f =>
-            let blocked: Vec<str> = if side + 1 == f.lives.len() { std.mem.replace(mut f.blocked, []) } else { [] }
-            (f.stop, blocked)
+        let (stop, blocked, large) = std.sync.Shared.with_mutex(fake, { mut f =>
+            let last = side + 1 == f.lives.len()
+            let blocked: Vec<str> = if last { std.mem.replace(mut f.blocked, []) } else { [] }
+            let large = last && f.large
+            if large { f.large = false }
+            (f.stop, blocked, large)
         })
         if stop { break }
+        if large {
+            let padding = std.text.from_utf8_lossy(Vec.filled(1_100_000, 'a').view_of())
+            send_text(mut sock, "42[\"events\",{\"chat_id\":\"x\",\"data\":{\"type\":\"$padding\"}}]", far)
+        }
         for chat in blocked {
             send_text(mut sock, "42[\"events\",{\"chat_id\":\"$chat\",\"data\":{\"type\":\"chat:active\",\"data\":{\"pending_approval\":true}}}]", far)
         }
@@ -140,6 +157,50 @@ fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) n
     std.sync.Shared.with_mutex(fake, { mut f => f.lives[side].ended = true })
 }
 
+/// One call: ready at its first message unless muted, then each frame is noted.
+fn voice_link(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let call = std.sync.Shared.with_mutex(fake, { mut f =>
+        f.calls.push("")
+        f.calls.len() - 1
+    })
+    let far = http.read_deadline(std.sys.Clock.now(), 10000)
+    let rx = std.bytes.Bytes.new()
+    let first = true
+    let how = "cut"
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let got: u64 = 0
+        try {
+            got = sock.read(mut chunk, 4096, far)?
+        } catch {
+            std.sys.IoError { .. } => got = 0,
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+                | tls.Error.Io { .. } => got = 0,
+        }
+        if got == 0 { break }
+        rx.push_bytes(chunk.view_of())
+        let closed = false
+        loop {
+            let .Frame { frame, consumed } = http.ws_decode_frame(rx.view_of(), 65536) else { break }
+            rx.consume(consumed)
+            if frame.opcode == 8 {
+                let code = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+                how = "close $code"
+                closed = true
+                break
+            }
+            let text = std.text.from_utf8_lossy(frame.payload.view_of())
+            std.sync.Shared.with_mutex(fake, { mut f => f.calls[call].push("$text|") })
+            if first && !std.sync.Shared.with_mutex(fake, { mut f => f.mute_calls }) {
+                send_text(mut sock, "{\"type\":\"bridge.ready\",\"model\":\"m\",\"voice\":\"v\",\"sample_rate\":24000}", far)
+            }
+            first = false
+        }
+        if closed { break }
+    }
+    std.sync.Shared.with_mutex(fake, { mut f => f.calls[call].push(how) })
+}
+
 fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, guard: std.sync.Shared<std.sync.Mutex<Guard>>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let dl = http.read_deadline(std.sys.Clock.now(), 5000)
@@ -163,12 +224,12 @@ fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, gu
     let path = words[1].split("?")[0].clone()
     std.sync.Shared.with_mutex(fake, { mut f => f.requests += 1 })
     let out = std.bytes.Bytes.new()
-    if path == "/ws/socket.io/" {
+    if path == "/ws/socket.io/" || path == "/api/v1/audio/realtime" {
         out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
         out.push_str(http.websocket_accept_key(key))
         out.push_str("\r\n\r\n")
         sock.write_all(out.view_of(), dl)?
-        signals(mut sock, fake)
+        if path == "/ws/socket.io/" { signals(mut sock, fake) } else { voice_link(mut sock, fake) }
         return
     }
     let (status, reply) = route(words[0], path, std.text.from_utf8_lossy(body.view_of()), fake, guard)
@@ -282,7 +343,7 @@ fn apply(mut l: Loop, scene: Scene, move out: Vec<RelayEffect>) needs { net.Time
             .Badge { message, .. } => {
                 l.badge.push("${link.encode(message)} ")
             }
-            .Models { models } => if models is .Ok(found) { l.models = found.clone() }
+            .Models { ask, models } => if ask == 7 && models is .Ok(found) { l.models = found.clone() }
             _ => ()
         }
     }
@@ -834,6 +895,7 @@ test "A-085 R-192 the_network_back_starts_again, the next socket waits for the e
             assert connections(scene) == 1 && !ended(scene, 0)
             step_loop(mut l, scene, .NetworkBack)
             until(mut l, scene, { _ => ended(scene, 0) && joined(scene, 1) })
+            assert peek(scene) { mut f => f.lives[1].previous_ended } == .Some(true)
             pass(mut l, scene, 200)
             assert connections(scene) == 2 && l.relay.live
             stop_loop(move l, scene)
@@ -889,7 +951,7 @@ test "A-082 theModelIsReadAtTheNextConversation, the models that a call can use"
             play({ scene =>
             signed_account(scene.address, 4102444800)
             let l = start_loop(scene)
-            step_loop(mut l, scene, .AskModels)
+            step_loop(mut l, scene, .AskModels { ask: 7 })
             until(mut l, scene, { l => !l.models.is_empty() })
             assert l.models == ["m", "n"]
             provide { account.Session.Live, webui.Memory.Live("fr-FR"), net.Pause.Live, app.Choice } {
@@ -958,6 +1020,186 @@ test "the_last_look_is_kept A-078" {
             step_loop(mut l, scene, .SignOut)
             assert core.Prefs.long("alertsSeen") == .None
             until(mut l, scene, { _ => !peek(scene) { mut f => f.revoked.is_empty() } })
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+/// A worker of generation 0, driven by hand.
+fn worker(scene: Scene) -> std.sync.Sink<Work> {
+    let jobs: std.sync.Channel<Work> = std.sync.Channel.unbounded()
+    let sink = jobs.sink()
+    give(scene, .Worker { generation: 0, jobs })
+    sink
+}
+
+fn tell_worker(to: std.sync.Sink<Work>, move work: Work) {
+    match to.send(move work) {
+        .Ok(_) | .Err(_) => ()
+    }
+}
+
+/// The events of the tasks during `ms`, or until one of them is `wanted`.
+fn heard(scene: Scene, ms: i64, wanted: |RelayEvent| -> bool) -> Vec<RelayEvent> needs { net.Time } {
+    let found: Vec<RelayEvent> = []
+    let end = net.Time.now().ticks_ms + ms
+    while net.Time.now().ticks_ms < end {
+        if scene.events.recv_timeout(5_000_000) is .Ok(event) {
+            found.push(event.clone())
+            if wanted(found[found.len() - 1]) { break }
+        }
+    }
+    found
+}
+
+fn is_ready(event: RelayEvent) -> bool { event is .Call { event: .Ready { .. }, .. } }
+
+/// Waits for the fake to have noted something.
+fn noted(scene: Scene, done: |Fake| -> bool) needs { net.Time, std.sys.Clock } {
+    let end = net.Time.now().ticks_ms + PATIENCE_MS
+    while !std.sync.Shared.with_mutex(scene.fake, { mut f => done(f) }) {
+        assert net.Time.now().ticks_ms < end
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+fn call_said(f: Fake, at: u64) -> str { if f.calls.len() > at { f.calls[at].clone() } else { "" } }
+
+test "A-083 R-192 a call: its chat, ready, a command, then a hang up and the end of the worker close it with 1000" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            core.set(.Model { model: .Some("m") })
+            let to = worker(scene)
+            tell_worker(to, .Open { at: 1, chat_id: .Some("waits") })
+            let events = heard(scene, PATIENCE_MS, is_ready)
+            let opening = false
+            let ready = false
+            for event in events {
+                if event is .Opening { generation, access_ends_s } { opening = generation == 0 && access_ends_s == .Some(4102444800) }
+                if event is .Call { event: .Ready { link, .. }, .. } { ready = link == 1 }
+            }
+            assert opening && ready
+            tell_worker(to, .Send { at: 1, command: .Cancel { response_id: "r1" } })
+            noted(scene, { f => call_said(f, 0).contains("response.cancel") })
+            tell_worker(to, .Hangup { at: 1 })
+            tell_worker(to, .End)
+            noted(scene, { f => call_said(f, 0).ends_with("close 1000") })
+            let said = peek(scene) { mut f => call_said(f, 0) }
+            assert said.contains("\"chat_id\":\"waits\"")
+            std.sync.Sink.release(move to)
+            std.sync.Channel.close(scene.orders)
+            std.sync.Shared.with_mutex(scene.fake, { mut f => f.stop = true })
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-083 R-192 a hang up before ready cuts the call, and nothing more is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            core.set(.Model { model: .Some("m") })
+            std.sync.Shared.with_mutex(scene.fake, { mut f => f.mute_calls = true })
+            let to = worker(scene)
+            tell_worker(to, .Open { at: 1, chat_id: .None })
+            noted(scene, { f => call_said(f, 0).contains("auth") })
+            tell_worker(to, .Hangup { at: 1 })
+            noted(scene, { f => call_said(f, 0).ends_with("cut") })
+            for event in heard(scene, 200, { _ => false }) {
+                assert !(event is .Call { .. })
+            }
+            tell_worker(to, .End)
+            std.sync.Sink.release(move to)
+            std.sync.Channel.close(scene.orders)
+            std.sync.Shared.with_mutex(scene.fake, { mut f => f.stop = true })
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-083 a forgotten job tells nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let to = worker(scene)
+            tell_worker(to, .Job { id: 1, job: .Refresh { chat_id: .Some("slow") } })
+            tell_worker(to, .Forget { id: 1 })
+            tell_worker(to, .Job { id: 2, job: .Refresh { chat_id: .Some("slow") } })
+            let events = heard(scene, 2000, { _ => false })
+            let done: Vec<u64> = []
+            for event in events {
+                if event is .Done { id, .. } { done.push(id) }
+            }
+            assert done == [2]
+            tell_worker(to, .End)
+            std.sync.Sink.release(move to)
+            std.sync.Channel.close(scene.orders)
+            std.sync.Shared.with_mutex(scene.fake, { mut f => f.stop = true })
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-084 R-192 a signal of 1.1 MB does not close the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .Watch { on: true })
+            until(mut l, scene, { _ => joined(scene, 0) })
+            std.sync.Shared.with_mutex(scene.fake, { mut f => f.large = true })
+            pass(mut l, scene, 1000)
+            assert connections(scene) == 1 && !ended(scene, 0)
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "A-085 R-192 one socket at a time: a following waits for its turn, and leaves the wait when it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            std.sync.Shared.with_mutex(scene.turn, { mut busy => busy = true })
+            step_loop(mut l, scene, .Watch { on: true })
+            pass(mut l, scene, 500)
+            assert connections(scene) == 0
+            std.sync.Shared.with_mutex(scene.turn, { mut busy => busy = false })
+            until(mut l, scene, { _ => joined(scene, 0) })
+            std.sync.Shared.with_mutex(scene.turn, { mut busy => assert busy })
+            step_loop(mut l, scene, .Watch { on: false })
+            until(mut l, scene, { _ => ended(scene, 0) })
+            std.sync.Shared.with_mutex(scene.turn, { mut busy => busy = true })
+            step_loop(mut l, scene, .Watch { on: true })
+            step_loop(mut l, scene, .Watch { on: false })
             stop_loop(move l, scene)
             })
         }

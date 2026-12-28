@@ -58,7 +58,8 @@ struct Serving { at: u64, side: Side }
 @derive(Copy)
 struct Owned { activity: u64, me: droid.Obj }
 @derive(Copy)
-struct Asked { activity: u64, asked: u64 }
+/// A question of the pages about the models, and the number the relay answers with.
+struct Asked { activity: u64, asked: u64, ask: u64 }
 
 linear struct Engine {
     handle: u64
@@ -79,6 +80,7 @@ linear struct Engine {
     dues: Vec<Due> = []
     served: Vec<Serving> = []
     asked: Vec<Asked> = []
+    asks: u64 = 0
     workers: Vec<ToWorker>
     mics: Vec<ToMic>
     orders: std.sync.Sink<TaskOrder>
