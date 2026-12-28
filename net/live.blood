@@ -1,0 +1,141 @@
+/// The layers of the running program, over the machine's network, clock and random source.
+namespace net
+
+/// The `User-Agent` of OkHttp 5.3.2, which the server already knows.
+const USER_AGENT: str = "okhttp/5.3.2"
+
+/// As in OkHttp, no limit: the body grows as it arrives, nothing is reserved ahead.
+const MAX_REPLY_BYTES: u64 = std.u64.MAX
+
+/// One exchange: no redirect, no cookie, TLS 1.3 only. Cleartext goes to `127.0.0.1` only. The client around
+/// keeps its connections and the certificates.
+pub layer net.Http.Live: net.Http needs { http.Client } {
+    fn once(request: Request) -> Reply fails { Problem } {
+        if request.url.starts_with("http:") && !is_loopback(request.url) {
+            fail Problem.Unreachable { unsent: true }
+        }
+        // A token that cannot be a header never leaves.
+        let wired = try {
+            wire(request)?
+        } catch {
+            _ => fail Problem.Unreachable { unsent: true },
+        }
+        try {
+            let response = http.Client.execute(wired)?
+            Reply { status: response.status.to_u64(), text: std.text.from_utf8_lossy(response.body.view_of()) }
+        } catch {
+            error => fail Problem.Unreachable { unsent: never_left(error) },
+        }
+    }
+}
+
+/// The settings of the one client of the program. As in OkHttp, five idle connections are kept for five minutes.
+pub fn client_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 5, idle_pool_timeout_ms: 300_000 }
+}
+
+fn is_loopback(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
+}
+
+fn wire(request: Request) -> http.ClientRequest fails { http.InvalidHeader } {
+    let out = match request.method {
+        .Get => http.ClientRequest.get(request.url),
+        .Post => http.ClientRequest.post(request.url),
+        .Delete => http.ClientRequest.delete(request.url),
+    }
+    out = out.with_header("User-Agent", USER_AGENT)?
+    if request.bearer is .Some(token) {
+        out = out.with_header("Authorization", "Bearer $token")?
+    }
+    if request.body is .Some(body) {
+        out = out.with_header("Content-Type", "application/json; charset=utf-8")?
+        out = out.with_text_body(body)
+    }
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+    out.with_timeout(timeout).with_max_response_bytes(MAX_REPLY_BYTES)
+}
+
+/// A refused connection or an unknown name: the server surely received nothing.
+fn never_left(error: http.ClientError) -> bool {
+    match error {
+        .Request { kind, .. } => match kind {
+            .Connect | .Dns | .InvalidUrl | .InvalidHeader | .Insecure => true,
+            _ => false,
+        },
+        .Response => false,
+    }
+}
+
+/// The name of the desktop's time zone: `TZ`, then the target of `/etc/localtime`.
+pub fn local_zone() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("TZ") is .Some(name) {
+        if !name.is_empty() { return zone_name(name) }
+    }
+    try {
+        zone_name(std.sys.Fs.read_link("/etc/localtime")?)
+    } catch {
+        // A copied file has no name: Java then says UTC.
+        std.sys.IoError {} => "UTC",
+    }
+}
+
+/// The desktop clock. `name` is what `zone` answers, usually `local_zone()`. Its ticks stop while the
+/// machine sleeps: Android brings its own layer.
+pub layer net.Time.Live(name: str): net.Time needs { std.sys.Clock } {
+    fn now() -> Now {
+        Now {
+            wall_ms: std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000),
+            ticks_ms: (std.sys.Clock.now() / 1_000_000).to_i64(),
+        }
+    }
+
+    fn offset_s(wall_ms: i64) -> i64 {
+        try {
+            std.sys.Clock.zone_offset(std.time.Timestamp { ns: wall_ms * 1_000_000 })?
+        } catch {
+            std.sys.IoError {} => {
+                assert false
+                0
+            },
+        }
+    }
+
+    fn zone() -> str {
+        name.clone()
+    }
+}
+
+/// `Europe/Paris` from `:Europe/Paris` or from the path of its zone file.
+fn zone_name(text: str) -> str {
+    let marker = "zoneinfo/"
+    try {
+        let at = text.find(marker)?
+        text[at + marker.len()..].clone()
+    } catch {
+        std.NotFound {} => if text.starts_with(":") { text[1..].clone() } else { text.clone() },
+    }
+}
+
+/// Version 4 identifiers from the system's random source.
+pub layer net.Ids.Live: net.Ids needs { std.sys.Random } {
+    fn uuid() -> str {
+        try {
+            std.Uuid.v4()?.text()
+        } catch {
+            std.os.Errno {} => {
+                assert false
+                ""
+            },
+        }
+    }
+}
+
+/// A cancelled task stops waiting.
+pub layer net.Pause.Live: net.Pause needs { std.tasks.Tasks } {
+    fn sleep(ms: i64) {
+        match try std.tasks.sleep(std.time.millis(ms)) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+}

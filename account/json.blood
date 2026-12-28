@@ -1,0 +1,110 @@
+/// Reads and writes the few JSON objects of the account.
+namespace account
+
+fn text_of(move out: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A compact object of string fields, `names` and `values` in the same order.
+fn json_object(names: [str], values: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..names.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, names[i])
+        out.push_str(":")
+        std.json.push_str(mut out, values[i])
+    }
+    out.push_str("}")
+    text_of(move out)
+}
+
+fn object(text: str) -> Option<std.json.Value> {
+    let bytes = std.bytes.of_str(text)
+    try {
+        let value = std.json.decode_value_bytes(bytes.view_of(), std.json.MAX_DEPTH)?
+        if value is .Object { Option.Some(value) } else { Option.None }
+    } catch {
+        std.json.Bad {} => Option.None,
+    }
+}
+
+fn member(json: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = json else { return .None }
+    let found: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if std.buf.get(keys, i) == name { found = .Some(std.buf.get(values, i).clone()) }
+    }
+    found
+}
+
+/// Only a quoted value is a string.
+fn string(json: std.json.Value, name: str) -> Option<str> {
+    match member(json, name)? {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+/// A whole number, quoted or not, as kotlinx reads it.
+fn long(json: std.json.Value, name: str) -> Option<i64> {
+    match member(json, name)? {
+        .Str { value } => whole(value),
+        .Number { value } => whole(value.text),
+        _ => .None,
+    }
+}
+
+/// Digits with an optional minus sign and an optional power of ten.
+fn whole(text: str) -> Option<i64> {
+    let lower = text.replace("E", "e")
+    let parts = lower.split("e")
+    if parts.len() > 2 || parts[0].starts_with("+") { return .None }
+    try {
+        let number = std.num.parse_i64(parts[0])?
+        if parts.len() == 2 {
+            let power = std.num.parse_i64(parts[1])?
+            if power < 0 || power > 18 { return .None }
+            for _ in 0..power {
+                number = number.checked_mul(10)?
+            }
+        }
+        Option.Some(number)
+    } catch {
+        std.Malformed {} => Option.None,
+        std.Overflow {} => Option.None,
+    }
+}
+
+/// The object of a reply: anything but a 200 with an object is a server error.
+fn reply_object(reply: net.Reply) -> std.json.Value fails { net.Problem } {
+    if reply.status != 200 { fail net.Problem.Server { status: reply.status } }
+    let .Some(json) = object(reply.text) else { fail net.Problem.Server { status: reply.status } }
+    json
+}
+
+fn named(reply: net.Reply, name: str) -> str fails { net.Problem } {
+    let .Some(value) = string(reply_object(reply)?, name) else { fail net.Problem.Server { status: 200 } }
+    value
+}
+
+/// Reads the credentials returned by `exchange` and `refresh`.
+fn credentials(reply: net.Reply, server: str) -> Stored fails { net.Problem } {
+    let json = reply_object(reply)?
+    let session_id = string(json, "session_id")
+    let token = string(json, "token")
+    let expires_at = long(json, "expires_at")
+    let refresh_token = string(json, "refresh_token")
+    let .Some(id) = session_id else { fail net.Problem.Server { status: 200 } }
+    let .Some(access) = token else { fail net.Problem.Server { status: 200 } }
+    let .Some(ends) = expires_at else { fail net.Problem.Server { status: 200 } }
+    let .Some(renewal) = refresh_token else { fail net.Problem.Server { status: 200 } }
+    Stored {
+        server: server.clone(),
+        session_id: id.clone(),
+        access_token: access.clone(),
+        expires_at: ends,
+        refresh_token: renewal.clone(),
+        refresh_expires_at: long(json, "refresh_expires_at"),
+    }
+}

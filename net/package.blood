@@ -1,4 +1,7 @@
 /// What every part of the relay shares: time, identifiers, one HTTP attempt and JSON reading.
 Package {
     name: "net"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
 }
