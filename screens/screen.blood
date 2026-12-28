@@ -156,7 +156,8 @@ pub fn Screen.event(mut s: screens.Screen, handle: u64, ev: ui.engine.HostEvent,
     }
     if s.dark_window != s.shown.around.dark {
         s.dark_window = s.shown.around.dark
-        let _ = s.surface.inner.shell.set_theme(if s.dark_window { .Dark } else { .Light })
+        // The host of Android has no theme of its own: the surface takes it when it is made.
+        s.surface = ui.android.Surface.new<core.Action>(CAPACITY, if s.dark_window { .Dark } else { .Light })
     }
     let editor_bytes: u32 = 0u32
     if ev.kind == ui.android.EV_EDGES {
