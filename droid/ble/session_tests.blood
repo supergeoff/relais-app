@@ -1,0 +1,619 @@
+namespace droid.ble
+
+priv struct Bench {
+    s: Session
+    now: i64 = 10000
+    acked: u64 = 0
+    written: Vec<Vec<u8>> = []
+    voices: Vec<Vec<u8>> = []
+    received: link.Reassembly
+    messages: Vec<str> = []
+    states: Vec<core.LinkStatus> = []
+    stays: Vec<i64> = []
+    logs: Vec<str> = []
+    pcm: Vec<u64> = []
+    events: Vec<str> = []
+    tested_as: core.LinkTest = .Idle
+    linked: u64 = 0
+}
+
+priv fn b_bench() -> Bench {
+    let b = Bench { s: Session.new(0), received: link.Reassembly.new() }
+    b.s.mtu(247)
+    b
+}
+
+priv fn b_take(mut b: Bench, move out: Vec<Out>) {
+    for item in move out {
+        match item {
+            .Write { bytes } => b.written.push(bytes.clone())
+            .WriteVoice { bytes } => b.voices.push(bytes.clone())
+            .Status { status } => b.states.push(status)
+            .Forgotten => b.events.push("forgotten")
+            .Test { result } => b.tested_as = match result {
+                .Idle => .Idle
+                .Running => .Running
+                .Done { delay_ms } => .Done { delay_ms }
+                .Failed { text } => .Failed { text: text.clone() }
+            }
+            .Attach => b.events.push("attach")
+            .Detach => b.events.push("detach")
+            .Stay { ms } => b.stays.push(ms)
+            .Log { line } => b.logs.push(line.clone())
+            .Join { link: number, session } => {
+                b.linked = number
+                b.events.push("join $session")
+            }
+            .Leave { link: number } => b.events.push("leave $number")
+            .Receive { .. } => b.events.push("receive")
+            .Voice { turn, pcm, .. } => {
+                b.events.push("voice $turn")
+                b.pcm.push(pcm.len())
+            }
+            .After { .. } | .Post { .. } | .Ended | .Problem { .. } | .ClearProblem { .. } => assert false
+        }
+    }
+}
+
+priv fn b_badge(mut b: Bench, json: str) needs { core.Prefs } {
+    for fragment in link.fragments(json, 247) {
+        let out: Vec<Out> = []
+        b.s.message(fragment.view_of(), b.now, mut out)
+        b_take(mut b, move out)
+    }
+}
+
+priv fn b_say_hello(mut b: Bench, version: i64 = link.VERSION) needs { core.Prefs } {
+    b_badge(mut b, "{\"type\":\"hello\",\"version\":$version,\"session\":\"s1\"}")
+}
+
+priv fn b_confirm(mut b: Bench) {
+    let out: Vec<Out> = []
+    b.s.written(b.now, mut out)
+    b_take(mut b, move out)
+}
+
+/// Confirms every write, as the badge does.
+priv fn b_confirm_all(mut b: Bench) {
+    while b.acked < b.written.len() {
+        if b.received.add(b.written[b.acked].view_of()) is .Some(message) { b.messages.push(message) }
+        b.acked += 1
+        b_confirm(mut b)
+    }
+}
+
+priv fn b_send(mut b: Bench, move message: link.FromPhone) needs { core.Prefs } {
+    let out: Vec<Out> = []
+    b.s.send_from(b.linked, move message, b.now, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_close(mut b: Bench) {
+    let out: Vec<Out> = []
+    b.s.closed(b.now, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_voice(mut b: Bench, turn: u8, seq: u8) {
+    let frame: Vec<u8> = [turn, 0, 0, 0, seq, 0, 0, 0, 0]
+    for _ in 0..link.BLOCK_BYTES { frame.push(23) }
+    let out: Vec<Out> = []
+    b.s.voice(frame.view_of(), mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_start_test(mut b: Bench) needs { core.Prefs } {
+    let out: Vec<Out> = []
+    b.s.start_test(b.now, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_tick(mut b: Bench) {
+    let out: Vec<Out> = []
+    b.s.tick(b.now, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_end_test(mut b: Bench, reason: str) {
+    let out: Vec<Out> = []
+    b.s.end_test(reason, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_settings_changed(mut b: Bench) needs { core.Prefs } {
+    let out: Vec<Out> = []
+    b.s.settings_changed(mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_spoken(seq: u8, stream: u8 = 1) -> Vec<u8> {
+    let frame: Vec<u8> = [stream, 0, 0, 0, seq, 0, 0, 0, 0]
+    for _ in 0..link.BLOCK_BYTES { frame.push(0) }
+    frame
+}
+
+priv fn b_say(mut b: Bench, move frame: Vec<u8>) {
+    let out: Vec<Out> = []
+    b.s.say(move frame, b.now, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_voice_written(mut b: Bench, sent: bool) {
+    let out: Vec<Out> = []
+    b.s.voice_written(sent, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_hush(mut b: Bench, stream: u32, move stop: Option<Vec<u8>>) {
+    let out: Vec<Out> = []
+    b.s.hush(stream, move stop, b.now, mut out)
+    b_take(mut b, move out)
+}
+
+priv fn b_stop_frame(seq: u8) -> Vec<u8> { [1, 0, 0, 0, seq, 0, 0, 0, 0] }
+
+priv fn b_linked(mut b: Bench, speaker: bool = true) needs { core.Prefs } {
+    b.s.speaker(speaker)
+    b_say_hello(mut b)
+    b_confirm_all(mut b)
+}
+
+priv fn b_settings() -> core.Settings needs { core.Prefs } { core.Settings.read() }
+
+test "A-164 A-198 a resting badge lets the phone sleep" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_confirm_all(mut b)
+        b_badge(mut b, "{\"type\":\"awake\",\"on\":false}")
+        assert b.stays[b.stays.len() - 1] == 10000
+        b.stays = []
+        b_badge(mut b, "{\"type\":\"battery\",\"percent\":50}")
+        b_send(mut b, .AlertGone { id: "a1" })
+        b_confirm_all(mut b)
+        assert b.stays.len() >= 2
+        for ms in b.stays { assert ms == 10000 }
+        b_badge(mut b, "{\"type\":\"awake\",\"on\":true}")
+        assert b.stays[b.stays.len() - 1] == 600000
+        b_badge(mut b, "{\"type\":\"awake\",\"on\":false}")
+        b_close(mut b)
+        b.stays = []
+        b_say_hello(mut b)
+        for ms in b.stays { assert ms == 600000 }
+    }
+}
+
+test "A-164 an old badge keeps the lock" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_confirm_all(mut b)
+        b_badge(mut b, "{\"type\":\"battery\",\"percent\":50}")
+        b_voice(mut b, 1, 0)
+        assert !b.stays.is_empty()
+        for ms in b.stays { assert ms == 600000 }
+    }
+}
+
+test "A-166 nothing passes before the hello" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_badge(mut b, "{\"type\":\"start\",\"turn\":1}")
+        b_voice(mut b, 1, 0)
+        b_badge(mut b, "{\"type\":\"send\",\"turn\":1}")
+        b_badge(mut b, "{\"type\":\"battery\",\"percent\":50}")
+        b_send(mut b, .AlertGone { id: "a1" })
+        assert b.written.is_empty()
+        assert b.events.is_empty()
+        assert b_settings().battery == .None
+    }
+}
+
+test "A-168 a question goes through and its answer comes back" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_badge(mut b, "{\"type\":\"start\",\"turn\":1}")
+        for seq in 0u8..5 { b_voice(mut b, 1, seq) }
+        b_badge(mut b, "{\"type\":\"send\",\"turn\":1}")
+        b_send(mut b, .Answer { turn: 1, text: "oui", cut: false })
+        b_confirm_all(mut b)
+        assert b.events == ["join s1", "receive", "voice 1", "voice 1", "voice 1", "voice 1", "voice 1", "receive"]
+        assert b.messages[b.messages.len() - 1].contains("\"type\":\"answer\"")
+        assert b.states == [.Linked]
+        assert b_settings().last_wake == .Some(10000)
+    }
+}
+
+test "A-167 an older badge is asked to update" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b, link.VERSION - 1)
+        b_badge(mut b, "{\"type\":\"start\",\"turn\":1}")
+        b_confirm_all(mut b)
+        assert b.states == [.UpdateBadge]
+        assert b.messages == ["{\"type\":\"hello\",\"version\":1}"]
+        assert b.events.is_empty()
+    }
+}
+
+test "A-167 a newer badge asks to update the app, and the version is remembered while it sleeps" {
+    provide { MemoryPrefs } {
+        core.set(.Badge { address: .Some("badge address") })
+        let b = b_bench()
+        b_start_test(mut b)
+        b_say_hello(mut b, link.VERSION + 1)
+        b_confirm_all(mut b)
+        assert b.states == [.UpdateApp]
+        assert b.messages.len() == 1
+        assert b.tested_as == .Failed { text: "Mets à jour RELAIS." }
+        b_close(mut b)
+        assert core.idle_status(b_settings()) == .UpdateApp
+        b_say_hello(mut b, link.VERSION - 1)
+        b_close(mut b)
+        assert core.idle_status(b_settings()) == .UpdateBadge
+        b_say_hello(mut b)
+        b_close(mut b)
+        assert core.idle_status(b_settings()) == .Waiting
+    }
+}
+
+test "A-166 A-178 the beep setting follows hello" {
+    provide { MemoryPrefs } {
+        core.set(.Beep { beep: .None })
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_confirm_all(mut b)
+        assert b.messages == ["{\"type\":\"hello\",\"version\":1}", "{\"type\":\"settings\",\"beep\":false}"]
+        // The beep of the phone is not the badge's.
+        core.set(.Beep { beep: .Phone })
+        b_settings_changed(mut b)
+        core.set(.Beep { beep: .Badge })
+        b_settings_changed(mut b)
+        b_settings_changed(mut b)
+        b_confirm_all(mut b)
+        assert b.messages.len() == 3
+        assert b.messages[2] == "{\"type\":\"settings\",\"beep\":true}"
+    }
+}
+
+test "A-175 the battery is kept" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_badge(mut b, "{\"type\":\"battery\",\"percent\":82}")
+        assert b_settings().battery == .Some(82)
+    }
+}
+
+test "A-171 writes one fragment at a time, and nothing of an ended link is written" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b.s.mtu(23)
+        b_say_hello(mut b)
+        assert b.written.len() == 1
+        b_confirm(mut b)
+        assert b.written.len() == 2
+        for fragment in b.written { assert fragment.len() <= 20 }
+        b_close(mut b)
+        b_confirm(mut b)
+        assert b.written.len() == 2
+        // The next link starts with the first fragment of its own hello.
+        b.s.mtu(23)
+        b_say_hello(mut b)
+        assert b.written.len() == 3
+        assert b.written[2][0] == 128
+        assert std.text.from_utf8_slice(b.written[2].view_of()[1..])?.starts_with("{\"type\":\"hello\"")
+    }
+}
+
+test "A-169 a large MTU keeps the fragments within an attribute" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b.s.mtu(517)
+        b_say_hello(mut b)
+        let long = ""
+        for _ in 0..2000 { long.push("a") }
+        b_send(mut b, .Answer { turn: 1, text: long, cut: false })
+        b_confirm_all(mut b)
+        let largest: u64 = 0
+        for fragment in b.written { largest = std.num.max(largest, fragment.len()) }
+        assert largest == 512
+    }
+}
+
+test "A-169 the MTU is 23 until the badge says more" {
+    provide { MemoryPrefs } {
+        let b = Bench { s: Session.new(0), received: link.Reassembly.new() }
+        b_say_hello(mut b)
+        assert b.written[0].len() == 20
+    }
+}
+
+test "A-176 A-179 a forgotten phone ends the link test and the link, and is marked for repair" {
+    provide { MemoryPrefs } {
+        core.set(.BadgeVersion { version: .Some(0) })
+        let b = b_bench()
+        b.s.speaker(true)
+        b_say_hello(mut b)
+        b_confirm_all(mut b)
+        core.set(.BadgeVersion { version: .Some(0) })
+        b_start_test(mut b)
+        b_badge(mut b, "{\"type\":\"forget_phone\"}")
+        assert b.tested_as == .Failed { text: core.REPAIR_TEXT }
+        assert b_settings().needs_repair
+        assert b_settings().badge_version == .None
+        assert b.events == ["join s1", "attach", "leave 1", "detach", "forgotten"]
+    }
+}
+
+test "A-179 A-180 an ended test says why once" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_end_test(mut b, "Liaison arrêtée.")
+        assert b.tested_as == .Idle
+        b_start_test(mut b)
+        b_end_test(mut b, "Liaison arrêtée.")
+        b_end_test(mut b, "Active le Bluetooth.")
+        assert b.tested_as == .Failed { text: "Liaison arrêtée." }
+    }
+}
+
+test "A-179 the link test gives its delay" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_start_test(mut b)
+        assert b.tested_as == .Running
+        b.now += 1200
+        b_say_hello(mut b)
+        assert b.tested_as == .Done { delay_ms: 1200 }
+        b_confirm_all(mut b)
+        // Already linked: the delay of one write and its answer.
+        b_start_test(mut b)
+        b.now += 40
+        b_confirm_all(mut b)
+        assert b.tested_as == .Done { delay_ms: 40 }
+    }
+}
+
+test "A-180 the link test ends after 30 seconds" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_start_test(mut b)
+        b.now += 29999
+        b_tick(mut b)
+        assert b.tested_as == .Running
+        b.now += 1
+        b_tick(mut b)
+        let not_found: core.LinkTest = .Failed { text: "Badge introuvable. Allume-le, puis recommence." }
+        assert b.tested_as == not_found
+        b_say_hello(mut b)
+        assert b.tested_as == not_found
+    }
+}
+
+test "A-177 a failure told to the badge is kept as the last error" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_send(mut b, .Failed { turn: 7, failure: .NotUnderstood })
+        assert b_settings().last_error == .Some(core.Said { at_ms: 10000, text: "Je n'ai pas compris" })
+    }
+}
+
+test "A-168 each link has its own voice decoder, and an earlier one is not listened to" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_say_hello(mut b)
+        b_voice(mut b, 1, 0)
+        b_voice(mut b, 1, 3)
+        // Two lost frames are replaced by silence.
+        assert b.pcm == [640, 1920]
+        let first = b.linked
+        b_close(mut b)
+        b_say_hello(mut b)
+        b_voice(mut b, 1, 9)
+        assert b.pcm[2] == 640
+        let before = b.written.len()
+        b_confirm_all(mut b)
+        let count = b.written.len()
+        let out: Vec<Out> = []
+        b.s.send_from(first, .AlertGone { id: "a1" }, b.now, mut out)
+        assert out.is_empty()
+        assert count >= before
+    }
+}
+
+test "A-170 A-168 the voice is offered once the badge is linked, until the link is cut" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b.s.speaker(true)
+        assert b.events.is_empty()
+        b_say_hello(mut b)
+        assert b.events == ["join s1", "attach"]
+        assert !b_settings().badge_without_voice
+        b_close(mut b)
+        assert b.events == ["join s1", "attach", "leave 1", "detach"]
+        b_say(mut b, b_spoken(0))
+        assert b.voices.is_empty()
+    }
+}
+
+test "A-170 A-163 a badge without the characteristic is not spoken to and it is remembered" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b, false)
+        assert b.events == ["join s1"]
+        b_close(mut b)
+        assert b_settings().badge_without_voice
+        b.s.speaker(true)
+        b.s.mtu(247)
+        b_say_hello(mut b)
+        assert !b_settings().badge_without_voice
+    }
+}
+
+test "A-170 a link too narrow for a frame carries no voice" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b.s.mtu(171)
+        b.s.speaker(true)
+        b_say_hello(mut b)
+        assert b.events == ["join s1"]
+    }
+}
+
+test "A-171 one voice frame at a time and messages go first" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        let before = b.written.len()
+        b_say(mut b, b_spoken(0))
+        b_say(mut b, b_spoken(1))
+        assert b.voices.len() == 1
+        b_send(mut b, .Speaking { turn: 1, on: true })
+        // Held by the frame under way, and only by it.
+        assert b.written.len() == before
+        b_voice_written(mut b, true)
+        assert b.written.len() == before + 1
+        assert b.voices.len() == 1
+        b_confirm(mut b)
+        assert b.voices.len() == 2
+    }
+}
+
+// 30 ms for each fragment, written with response; a voice frame goes at once.
+test "A-171 A-181 a long message lets the voice through" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        let before = b.written.len()
+        let long = ""
+        for _ in 0..9500 { long.push("a") }
+        b_send(mut b, .Answer { turn: 1, text: long, cut: false })
+        let acked = before
+        let confirmed = b.voices.len()
+        let said: u64 = 0
+        let due: Option<u64> = .None
+        for ms in 0u64..3000 {
+            if ms % 20 == 0 {
+                b_say(mut b, b_spoken((said % 256).to_u8()))
+                said += 1
+            }
+            while confirmed < b.voices.len() {
+                confirmed += 1
+                b_voice_written(mut b, true)
+            }
+            if due == .Some(ms) {
+                due = .None
+                acked += 1
+                b_confirm(mut b)
+            }
+            if due.is_none() && b.written.len() > acked { due = .Some(ms + 30) }
+        }
+        assert b.written.len() - before >= 40
+        assert b.written.len() == acked
+        b_hush(mut b, 1, .None)
+        assert b.logs == ["voice: $said frames sent, 0 dropped in 0 ms"]
+    }
+}
+
+test "A-172 A-181 a congested link keeps a bounded queue of the newest frames" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        for i in 0u8..100 { b_say(mut b, b_spoken(i)) }
+        for _ in 0..100 { b_voice_written(mut b, true) }
+        assert b.voices.len() == 21
+        assert b.voices[0][4] == 0
+        for i in 0u64..20 { assert b.voices[i + 1][4].to_u64() == 80 + i }
+        b.now += 7
+        b_hush(mut b, 1, .None)
+        assert b.logs == ["voice: 21 frames sent, 79 dropped in 7 ms"]
+    }
+}
+
+test "A-173 a frame refused is dropped but a stop is tried again, 50 times at most" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        b_say(mut b, b_spoken(0))
+        b_say(mut b, b_spoken(1))
+        b_voice_written(mut b, false)
+        assert b.voices[b.voices.len() - 1][4] == 1
+        b_hush(mut b, 1, .Some(b_stop_frame(2)))
+        b_voice_written(mut b, true)
+        b_voice_written(mut b, false)
+        assert b.voices.len() == 4
+        assert b.voices[2].len() == 9 && b.voices[3].len() == 9
+        b_voice_written(mut b, true)
+        assert b.voices.len() == 4
+        b_hush(mut b, 1, .Some(b_stop_frame(3)))
+        for _ in 0..80 { b_voice_written(mut b, false) }
+        assert b.voices.len() == 54
+    }
+}
+
+test "A-174 the frames waiting for a closed line are dropped" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        for i in 0u8..3 { b_say(mut b, b_spoken(i)) }
+        b_say(mut b, b_spoken(0, 2))
+        b_hush(mut b, 1, .Some(b_stop_frame(3)))
+        for _ in 0..5 { b_voice_written(mut b, true) }
+        assert b.voices.len() == 3
+        assert b.voices[0][0] == 1 && b.voices[0].len() == 169
+        assert b.voices[1][0] == 2 && b.voices[1].len() == 169
+        assert b.voices[2][0] == 1 && b.voices[2].len() == 9
+    }
+}
+
+test "A-170 172 is enough for the voice" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b.s.mtu(172)
+        b.s.speaker(true)
+        b_say_hello(mut b)
+        assert b.events == ["join s1", "attach"]
+    }
+}
+
+test "A-171 exactly two frames pass between two fragments" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        let before = b.written.len()
+        let long = ""
+        for _ in 0..1000 { long.push("a") }
+        b_send(mut b, .Answer { turn: 1, text: long, cut: false })
+        for i in 0u8..10 { b_say(mut b, b_spoken(i)) }
+        assert b.written.len() == before + 1
+        for round in 1u64..4 {
+            b_confirm(mut b)
+            assert b.written.len() == before + round && b.voices.len() == 2 * round - 1
+            b_voice_written(mut b, true)
+            assert b.written.len() == before + round && b.voices.len() == 2 * round
+            b_voice_written(mut b, true)
+            assert b.written.len() == before + round + 1 && b.voices.len() == 2 * round
+        }
+    }
+}
+
+test "A-179 the test waits for every fragment already waiting" {
+    provide { MemoryPrefs } {
+        let b = b_bench()
+        b_linked(mut b)
+        let long = ""
+        for _ in 0..1000 { long.push("a") }
+        b_send(mut b, .Answer { turn: 1, text: long, cut: false })
+        b_start_test(mut b)
+        for _ in 0..5 {
+            b_confirm(mut b)
+            assert b.tested_as == .Running
+        }
+        b.now += 90
+        b_confirm(mut b)
+        assert b.tested_as == .Done { delay_ms: 90 }
+    }
+}

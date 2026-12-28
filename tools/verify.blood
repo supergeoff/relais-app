@@ -1,0 +1,152 @@
+/// The seven conditions of `docs/blood/SPEC.md` before the branch replaces `main`, on a clean clone.
+namespace tools
+
+priv const INVENTORY: str = "docs/blood/inventaire"
+priv const PROOFS: str = "docs/blood/preuves.md"
+priv const REVIEW: str = "docs/blood/relecture.md"
+
+/// Files that are not Blood and stay.
+priv const KEPT: [str; 12] = [
+    "app/AndroidManifest.xml", "app/res/", "docs/", "licenses/", "bench/scenarios/", "bench/recordings/", "link/testdata/",
+    "screens/testdata/", "LICENSE", "README.md", ".gitignore", "mise.toml",
+]
+/// The official packages, and those that they bring.
+priv const PACKAGES: [str; 5] = ["http", "tls", "regex", "ui", "ui.android"]
+priv const BROUGHT: [str; 12] = [
+    "abi", "color", "gpu", "html", "motion", "schedule", "tls.io", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens",
+]
+
+/// The numbers written in a text, as `R-012`.
+fn numbers(text: str) -> Set<str> {
+    let found: Set<str> = Set.new()
+    let at: u64 = 0
+    while at + 5 <= text.len() {
+        let letter = text.byte(at)
+        let word = (letter == 'R' || letter == 'A' || letter == 'O') && text.byte(at + 1) == '-'
+        if word && digit(text.byte(at + 2)) && digit(text.byte(at + 3)) && digit(text.byte(at + 4)) {
+            let _ = found.insert(text[at..at + 5].clone())
+            at += 5
+        } else {
+            at += 1
+        }
+    }
+    found
+}
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// What a source file proves: the names of its tests, and what is said above a test of `robo`.
+fn proved(path: str, source: str) -> str {
+    let out = ""
+    for line in source.lines() {
+        if line.starts_with("test \"") || (path.starts_with("robo/") && line.starts_with("/// ")) { out.push("$line\n") }
+    }
+    out
+}
+
+fn stray(path: str) -> bool {
+    if path.ends_with(".blood") || path == "package.lock" { return false }
+    for start in KEPT { if path.starts_with(start) { return false } }
+    true
+}
+
+/// The behaviours that no test and no recording proves.
+fn unproved(files: Vec<str>) -> Vec<str> needs { Machine } fails { Failed } {
+    let step = "Comportements"
+    let proofs = read(step, PROOFS)?
+    for path in files { if path.ends_with(".blood") { proofs.push(proved(path, read(step, path)?)) } }
+    let have = numbers(proofs)
+    let missing: Vec<str> = []
+    for name in ["relay", "app", "outils"] {
+        for line in read(step, "$INVENTORY/$name.md")?.lines() {
+            if !line.starts_with("- **") { continue }
+            let number: str = line[4..9].clone()
+            if !have.contains(number.clone()) { missing.push(number) }
+        }
+    }
+    missing
+}
+
+fn verdict(number: i64, what: str, problems: Vec<str>) -> bool needs { Machine } {
+    say("${if problems.is_empty() { "ok    " } else { "ÉCHEC " }} $number. $what")
+    for problem in problems { say("         $problem") }
+    problems.is_empty()
+}
+
+/// Runs a command which shows what it did; its failure is a problem of the condition.
+fn passes(program: str, args: Vec<str>) -> Option<str> needs { Machine } {
+    let line = program.clone()
+    for a in args { line.push(" $a") }
+    say("— $line")
+    try {
+        let _ = run(line, program, args, "", true)?
+        Option.None
+    } catch { Failed { .. } => .Some(line.clone()) }
+}
+
+fn all_pass(commands: Vec<Vec<str>>) -> Vec<str> needs { Machine } {
+    let bad: Vec<str> = []
+    for c in commands { if passes("blood", c) is .Some(line) { bad.push(line) } }
+    bad
+}
+
+fn unfinished(files: Vec<str>) -> Vec<str> needs { Machine } fails { Failed } {
+    // Written in two parts, or this file would find itself.
+    let words = ["TO${"DO"}", "FIX${"ME"}", "ST${"UB"}", "un${"implemented"}"]
+    let found: Vec<str> = []
+    for path in files {
+        if !path.ends_with(".blood") { continue }
+        let source = read("Fonctions factices", path)?
+        for word in words { if source.contains(word) { found.push("$path : $word") } }
+    }
+    found
+}
+
+fn unknown_packages() -> Vec<str> needs { Machine } fails { Failed } {
+    let found: Vec<str> = []
+    for part in read("Dépendances", "package.lock")?.split("name: \"") {
+        let name: str = part[0..part.find("\"") ?? 0].clone()
+        let known = name.is_empty()
+        for official in PACKAGES { known = known || name == official }
+        for official in BROUGHT { known = known || name == official }
+        if !known { found.push("paquet $name") }
+    }
+    found
+}
+
+/// Checks everything, says each result, and fails when one condition is missing.
+pub fn verify() needs { Machine } fails { Failed } {
+    let files: Vec<str> = []
+    for path in run("Fichiers", "git", ["ls-files", "-z"])?.split("\0") { if !path.is_empty() { files.push(path.clone()) } }
+
+    let built = all_pass([["check"], ["lint"], ["test"], ["run", "tools.main", "--", "assemble"], ["run", "tools.main", "--", "sign"]])
+    let replayed = all_pass([["run", "bench.main", "--", "replay"], ["run", "tools.main", "--", "robolectric"]])
+    let missing = unproved(files)?
+    for number in missing { replayed.push("$number n'est prouvé par rien") }
+    let journey = all_pass([["run", "bench.main", "--", "emulator", "screens", APK], ["run", "bench.main", "--", "emulator", "journey", APK]])
+    let update = all_pass([["run", "bench.main", "--", "emulator", "update", APK]])
+    let outside = files.filter({ path => stray(path) })
+    for name in unknown_packages()? { outside.push(name.clone()) }
+    let review: Vec<str> = if read("Relecture", REVIEW)?.contains("Verdict : ACCEPTÉ") { [] } else { ["$REVIEW n'accepte pas l'ensemble"] }
+
+    let good = verdict(1, "Contrôle, tests et APK", built)
+    good = verdict(2, "Comportements prouvés", replayed) && good
+    good = verdict(3, "Parcours complet dans l'émulateur", journey) && good
+    good = verdict(4, "Mise à jour depuis la 2.3", update) && good
+    good = verdict(5, "Aucun fichier ni paquet hors de la liste", outside) && good
+    good = verdict(6, "Aucune fonction factice", unfinished(files)?) && good
+    good = verdict(7, "Relecture globale", review) && good
+    if !good { fail Failed { step: "Vérification" } }
+}
+
+test "the numbers of a text" {
+    let found = numbers("test \"R-012 A-280 and O-1 X-123\"")
+    assert found.len() == 2
+    assert found.contains("R-012")
+    assert found.contains("A-280")
+}
+test "only the listed files may not be Blood" {
+    assert !stray("app/res/raw/open.pcm")
+    assert !stray("core/home.blood")
+    assert stray("scripts/apk.sh")
+    assert stray("app/build.gradle.kts")
+}

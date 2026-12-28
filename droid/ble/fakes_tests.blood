@@ -1,0 +1,48 @@
+/// Preferences in memory, for the tests of the badge link.
+namespace droid.ble
+
+priv struct Stored { values: Map<str, core.Change> = Map.new() }
+
+priv layer MemoryPrefs: core.Prefs {
+    let state: std.sync.Mutex<Stored> = std.sync.Mutex.new(Stored {})
+
+    fn text(key: str) -> Option<str> {
+        state.with({ (mut s: Stored) -> Option<str> =>
+            let .Some(.Text { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value.clone())
+        })
+    }
+    fn int(key: str) -> Option<i32> {
+        state.with({ (mut s: Stored) -> Option<i32> =>
+            let .Some(.Int { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+    fn long(key: str) -> Option<i64> {
+        state.with({ (mut s: Stored) -> Option<i64> =>
+            let .Some(.Long { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+    fn flag(key: str) -> Option<bool> {
+        state.with({ (mut s: Stored) -> Option<bool> =>
+            let .Some(.Flag { value, .. }) = s.values.get_view(key) else { return .None }
+            .Some(value)
+        })
+    }
+    fn write(changes: Vec<core.Change>) {
+        state.with({ (mut s: Stored) -> () =>
+            for change in changes {
+                match change {
+                    .Text { key, value } => s.values.insert(key.clone(), .Text { key: key.clone(), value: value.clone() })
+                    .Int { key, value } => s.values.insert(key.clone(), .Int { key: key.clone(), value })
+                    .Long { key, value } => s.values.insert(key.clone(), .Long { key: key.clone(), value })
+                    .Flag { key, value } => s.values.insert(key.clone(), .Flag { key: key.clone(), value })
+                    .Remove { key } => {
+                        let _ = s.values.remove(key)
+                    }
+                }
+            }
+        })
+    }
+}

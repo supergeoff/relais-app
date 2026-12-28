@@ -1,0 +1,56 @@
+/// What the link asks of Android, without any Java type: a device is a number that only the radio understands.
+namespace droid.ble
+
+/// The two locks of the processor, `relais:session` and `relais:retry`.
+@derive(Copy, Eq, Show)
+pub enum Lock { Session, Retry }
+
+pub shareable service Radio {
+    /// Whether `BLUETOOTH_CONNECT` is granted.
+    fn allowed() -> bool;
+    /// Whether `BLUETOOTH_SCAN` is granted.
+    fn may_scan() -> bool;
+    fn enabled() -> bool;
+    /// Registers the receiver of the Bluetooth broadcasts.
+    fn watch();
+    fn unwatch();
+    /// The number of the search started, or none without a scanner.
+    fn start_scan() -> Option<u64>;
+    fn stop_scan(scan: u64);
+    /// Lets go of the callback of a search that cannot be stopped.
+    fn drop_scan(scan: u64);
+    /// `device` is the one a search found, or 0 to find it by its address. The number of the connection, or none
+    /// when Android makes none.
+    fn connect(address: str, device: u64, auto: bool) -> Option<u64>;
+    /// Disconnects and closes.
+    fn close(connection: u64);
+    fn release_device(device: u64);
+    /// Whether Android keeps a pairing with this address.
+    fn bonded(address: str) -> bool;
+    fn bond_state(address: str, device: u64) -> i32;
+    fn create_bond(address: str, device: u64) -> bool;
+    /// False when Android refuses.
+    fn remove_bond(address: str) -> bool;
+    fn request_mtu(connection: u64, mtu: i32) -> bool;
+    fn fast(connection: u64);
+    fn discover(connection: u64) -> bool;
+    /// Whether the service of the badge has this characteristic.
+    fn has(connection: u64, uuid: str) -> bool;
+    /// Enables the notifications of the characteristic and writes its descriptor.
+    fn subscribe(connection: u64, uuid: str) -> bool;
+    fn write(connection: u64, uuid: str, bytes: Vec<u8>, response: bool) -> bool;
+    /// Holds the lock for this long from now.
+    fn hold(lock: Lock, ms: i64);
+    /// Releases the lock if it is held.
+    fn release(lock: Lock);
+    fn log(line: str);
+}
+
+/// Removes the pairing kept by Android. False when Android refuses.
+pub fn unpair(address: str) -> bool needs { Radio } {
+    if !Radio.allowed() { return false }
+    // Nothing to remove without a pairing. With Bluetooth off, the list is empty and says nothing.
+    if !Radio.enabled() { return false }
+    if !Radio.bonded(address) { return true }
+    Radio.remove_bond(address)
+}
