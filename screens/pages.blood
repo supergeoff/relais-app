@@ -3,13 +3,13 @@ namespace screens
 
 const PHONE: str = "Téléphone"
 
-fn body(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
+fn body(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor: ui.android.Editor) {
     let pad = ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 24.0 }
     v.col("body", ui.Box { gap: 24.0, pad }) { mut v =>
         match model.page {
-            .Home => home_page(mut v, k, model)
+            .Home => home_page(mut v, k, model, editor)
             .Badge => badge_page(mut v, k, model)
-            .Account => account_page(mut v, k, model)
+            .Account => account_page(mut v, k, model, editor)
             .Conversation => conversation_page(mut v, k, model)
             .Diagnostic => diagnostic_page(mut v, k, model)
             .Help => help_page(mut v, k, model)
@@ -17,7 +17,7 @@ fn body(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
     }
 }
 
-fn home_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
+fn home_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor: ui.android.Editor) {
     let step = model.home.step
     // While pairing, the problem is said on the line of the badge.
     if step == .Pair {
@@ -39,12 +39,12 @@ fn home_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
         .Pair => {
             let fix = match model.home.notice { .Some(n) => n.fix, .None => Option<core.Fix>.None }
             pairing(mut v, k, model, fix)
-            account(mut v, k, model, "COMPTE")
+            account(mut v, k, model, editor, "COMPTE")
             links(mut v, k, model, "lines", lines)
         }
         .SignIn | .WaitBrowser => {
             if !model.has_badge { welcome(mut v, k) }
-            account(mut v, k, model, "COMPTE")
+            account(mut v, k, model, editor, "COMPTE")
             if !lines.is_empty() { links(mut v, k, model, "lines", lines) }
         }
     }
@@ -87,7 +87,7 @@ fn welcome(mut v: ui.View<core.Action>, k: Kit) {
 }
 
 /// The account: signed in, waiting for the browser, or to sign in.
-fn account(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, heading: str) {
+fn account(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor: ui.android.Editor, heading: str) {
     let t = k.theme
     section(mut v, k, "account", heading) { mut v =>
         match model.account {
@@ -119,10 +119,10 @@ fn account(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, heading
             }
             .None | .Expired => block(mut v, "block") { mut v =>
                 para(mut v, k, "label", "Adresse d'Open WebUI", 14.0, 600u16, t.foreground, 1.3)
-                address_field(mut v, k, model)
+                address_field(mut v, k, editor)
                 let idle = if model.server is .None { "Se connecter" } else { "Se reconnecter" }
                 if model.connecting {
-                    dimmed_button(mut v, k, "connect", "Connexion…")
+                    button(mut v, k, "connect", "Connexion…", .Primary, .SignIn, .Fill, true)
                     button(mut v, k, "cancel", "Annuler", .Secondary, .CancelSignIn, .Fill)
                 } else {
                     button(mut v, k, "connect", idle, .Primary, .SignIn, .Fill)
@@ -139,25 +139,18 @@ fn sign_in_error(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
     }
 }
 
-/// The key Go of the keyboard, which is Enter, signs in.
-fn address_field(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
+/// The field of the address, edited by the native editor of Android. `Editor.declare` would paint the
+/// example of an empty field in the color of the text.
+fn address_field(mut v: ui.View<core.Action>, k: Kit, editor: ui.android.Editor) {
     let t = k.theme
-    v.stack("address", ui.Box { min_h: 48.0 }) { mut v =>
-        let style = v.style(ui.Style {
-            bg: .Some(screens.color(t.secondary)), radius: 10.0, border_w: 1.0,
-            border: .Some(screens.color(t.border)), color: .Some(screens.color(t.foreground)),
-            font: font(k, 15.0, 400u16, 1.3, 0.0), pad: ui.Insets.xy(14.0, 10.0),
-        })
-        let spec = ui.FieldSpec { h: .Fixed { pt: 48.0 }, style }
-        v.field("field", "Adresse d'Open WebUI", model.address, spec, { move text => .Typed { address: text } })
-        v.on_key(.Enter, ui.Mods {}, .SignIn)
-        if model.address.is_empty() {
-            v.col("hint", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-                para(mut v, k, "text", "https://chat.exemple.fr", 15.0, 400u16, t.muted_foreground, 1.3)
-                v.decorative()
-            }
-        }
-    }
+    let ink = if editor.value.is_empty() { t.muted_foreground } else { t.foreground }
+    let style = v.style(ui.Style {
+        bg: .Some(screens.color(t.secondary)), radius: 10.0, border_w: 1.0, border: .Some(screens.color(t.border)),
+        pad: ui.Insets.xy(14.0, 10.0), color: .Some(screens.color(ink)),
+    })
+    let spec = ui.FieldSpec { h: .Fixed(editor.height), font: .Some(ui.Font.sized(editor.size, editor.face)), style }
+    v.platform_field_with_hint("address", "Adresse d'Open WebUI", editor.placeholder, editor.value,
+        editor.selection, editor.revision, false, spec)
 }
 
 /// `above` is the button of the message over the line, which may already be the one of the line.
@@ -207,15 +200,15 @@ fn badge_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
     }
 }
 
-fn account_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
+fn account_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor: ui.android.Editor) {
     if !(model.account is .In { name: _, server: _ }) {
         if model.account is .Expired && model.home.notice is .Some(n) { notice(mut v, k, "notice", n) }
-        account(mut v, k, model, "")
+        account(mut v, k, model, editor, "")
         return
     }
     let version = match model.version { .Some(version) => version.clone(), .None => "Inconnue" }
     let detail: Option<str> = match model.version_detail { .Some(d) => .Some(d.clone()), .None => .None }
-    account(mut v, k, model, "")
+    account(mut v, k, model, editor, "")
     section(mut v, k, "server", "") { mut v =>
         line(mut v, k, "version", "Version du serveur", detail,
             .Value { text: version.clone(), weight: 500u16, ink: k.theme.muted_foreground })
@@ -229,7 +222,7 @@ fn choices(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, detail: st
     v.col(key, ui.Box { gap: 10.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
         para(mut v, k, "title", title, 15.0, 500u16, t.foreground, 1.3)
         para(mut v, k, "detail", detail, 13.0, 500u16, t.muted_foreground, 1.45)
-        segmented(mut v, k, "options", options, selected, action)
+        segmented(mut v, k, "options", title, options, selected, action)
     }
 }
 
@@ -292,7 +285,7 @@ fn diagnostic_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel)
 }
 
 /// What the phone understood or answered, with the time it took.
-fn said(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, text: str) {
+fn exchange(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, text: str) {
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         para(mut v, k, "title", title, 13.0, 500u16, k.theme.muted_foreground, 1.3)
         para(mut v, k, "text", text, 15.0, 400u16, k.theme.foreground, 1.5)
@@ -308,13 +301,12 @@ fn close_and_again(mut v: ui.View<core.Action>, k: Kit) {
 
 /// The line of the trial of a call and what is under it.
 fn trial(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
-    // What the screen reader announces: nothing while the microphone is open, it would hear it.
-    let live = core.spoken_state(model.trial) is .Some(_)
     match model.trial {
         .Idle => line(mut v, k, "trial", "Appel vocal", .Some("Avec le micro du téléphone"),
             .Button { label: "Essayer", look: .Secondary, action: .StartTrial })
         .Talking { level: _ } => {
             line(mut v, k, "trial", "Appel vocal", .Some("Le micro du téléphone est ouvert"), .Nothing)
+            divider(mut v, k, 0u64)
             block(mut v, "talking") { mut v =>
                 levels(mut v, k, model.levels)
                 v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
@@ -323,26 +315,29 @@ fn trial(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
                 }
             }
         }
-        .Thinking => waiting(mut v, k, "Réponse en cours…", live)
-        .Waiting => waiting(mut v, k, "À valider dans Open WebUI", live)
-        .Done { said: phrase, said_ms, answer, answer_ms } => {
+        .Thinking => waiting(mut v, k, "Réponse en cours…")
+        .Waiting => waiting(mut v, k, "À valider dans Open WebUI")
+        .Done { said, said_ms, answer, answer_ms } => {
             line(mut v, k, "trial", "Appel vocal", .None,
-                .Pill { shown: core.Pill { word: "Réussi", tone: .Success }, mark: if live { .Announced } else { .Plain } })
+                .Pill { shown: core.Pill { word: "Réussi", tone: .Success } })
+            divider(mut v, k, 0u64)
             block(mut v, "done") { mut v =>
-                said(mut v, k, "said", "Phrase comprise, en ${core.seconds(said_ms)}", phrase)
-                said(mut v, k, "answer", "Réponse, en ${core.seconds(answer_ms)}", answer)
+                exchange(mut v, k, "said", "Phrase comprise, en ${core.seconds(said_ms)}", said)
+                exchange(mut v, k, "answer", "Réponse, en ${core.seconds(answer_ms)}", answer)
                 close_and_again(mut v, k)
             }
         }
         .Failed { text } => {
-            line(mut v, k, "trial", "Appel vocal", .Some(text.clone()), .Nothing, .None, live)
+            line(mut v, k, "trial", "Appel vocal", .Some(text.clone()), .Nothing)
+            divider(mut v, k, 0u64)
             block(mut v, "failed") { mut v => close_and_again(mut v, k) }
         }
     }
 }
 
-fn waiting(mut v: ui.View<core.Action>, k: Kit, state: str, live: bool) {
-    line(mut v, k, "trial", "Appel vocal", .Some(state.clone()), .Nothing, .None, live)
+fn waiting(mut v: ui.View<core.Action>, k: Kit, state: str) {
+    line(mut v, k, "trial", "Appel vocal", .Some(state.clone()), .Nothing)
+    divider(mut v, k, 0u64)
     block(mut v, "waiting") { mut v =>
         button(mut v, k, "cancel", "Annuler", .Secondary, .CloseTrial, .Fill)
     }
@@ -370,7 +365,7 @@ fn levels(mut v: ui.View<core.Action>, k: Kit, heard: Vec<i64>) {
 /// A setting of the phone that the app checks itself.
 fn checked(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, right: bool, fix: core.Fix) {
     let end: End = if right {
-        .Pill { shown: core.Pill { word: "Vérifié", tone: .Success }, mark: .Plain }
+        .Pill { shown: core.Pill { word: "Vérifié", tone: .Success } }
     } else {
         .Button { label: fix.label(), look: .Primary, action: .Fix { fix } }
     }
@@ -408,7 +403,7 @@ fn help_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
 fn sheet_over(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, sheet: core.Sheet, around: screens.Around) {
     let t = k.theme
     let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
-    let most = std.num.max<f32>(v.vp().h - around.insets.top - around.insets.bottom - 48.0, 48.0)
+    let most = std.num.max<f32>(v.vp().h - around.insets.top - around.insets.bottom, 48.0)
     v.col("veil", ui.Box { h: .Fill, justify: .End, style: veil }) { mut v =>
         v.rect("outside", ui.Box { h: .Fill })
         v.on_click(.Sheet { sheet: .None })
@@ -418,8 +413,9 @@ fn sheet_over(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, shee
             bg: .Some(screens.color(t.card)),
             radii: .Some(ui.CornerRadii { tl: 24.0, tr: 24.0, br: 0.0, bl: 0.0 }),
         })
-        v.col("sheet", ui.Box { pad: ui.Insets { bottom: around.insets.bottom }, style: panel }) { mut v =>
-            v.scroll("list${around.visit}", ui.Box { max_h: most }) { mut v => options(mut v, k, model, sheet) }
+        let pad = ui.Insets { left: around.insets.left, right: around.insets.right, bottom: around.insets.bottom }
+        v.col("sheet", ui.Box { pad, style: panel }) { mut v =>
+            v.scroll("list${around.sheet_visit}", ui.Box { max_h: most }) { mut v => options(mut v, k, model, sheet) }
         }
     }
 }

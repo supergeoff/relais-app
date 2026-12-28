@@ -25,7 +25,6 @@ pub struct Theme {
     pub destructive_pressed: u32
     pub destructive_border: u32
     pub switch_bg_off: u32
-    pub focus: u32
     /// The bars of the system take dark icons.
     pub light_bars: bool
 }
@@ -42,7 +41,7 @@ pub fn theme(dark: bool) -> screens.Theme {
             secondary_pressed: 0xFF2F2F2Fu32, success: 0xFF4CC38Au32, success_surface: 0x294CC38Au32,
             warning_surface: 0x29F5B83Du32, warning_border: 0x47F5B83Du32, destructive: 0xFFFF7B72u32,
             destructive_surface: 0x29FF7B72u32, destructive_pressed: 0x40FF7B72u32, destructive_border: 0x47FF7B72u32,
-            switch_bg_off: 0xFF8A8A8Au32, focus: 0xFF6C9BFFu32, light_bars: false,
+            switch_bg_off: 0xFF8A8A8Au32, light_bars: false,
         }
     }
     screens.Theme {
@@ -52,7 +51,7 @@ pub fn theme(dark: bool) -> screens.Theme {
         secondary_pressed: 0xFFE2E2E2u32, success: 0xFF05713Au32, success_surface: 0xFFDCF3E5u32,
         warning_surface: 0xFFFFF1CCu32, warning_border: 0x477C4A00u32, destructive: 0xFFB3130Bu32,
         destructive_surface: 0xFFFDE4E1u32, destructive_pressed: 0xFFFBD2CDu32, destructive_border: 0x47B3130Bu32,
-        switch_bg_off: 0xFF8A8A8Au32, focus: 0xFF1F5FE0u32, light_bars: true,
+        switch_bg_off: 0xFF8A8A8Au32, light_bars: true,
     }
 }
 

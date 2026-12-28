@@ -33,7 +33,7 @@ fn argb(text: str) -> u32 {
 }
 
 /// The colors named by the tokens. The two others, `warning_border` and `destructive_border`, are of this app.
-fn named(t: screens.Theme) -> [(str, u32); 20] {
+fn named(t: screens.Theme) -> [(str, u32); 19] {
     [
         ("background", t.background), ("foreground", t.foreground), ("card", t.card), ("muted", t.muted),
         ("muted-foreground", t.muted_foreground), ("border", t.border), ("accent", t.accent),
@@ -43,7 +43,6 @@ fn named(t: screens.Theme) -> [(str, u32); 20] {
         ("success-surface", t.success_surface), ("warning-surface", t.warning_surface),
         ("destructive", t.destructive), ("destructive-surface", t.destructive_surface),
         ("button-danger-bg-hover", t.destructive_pressed), ("switch-bg-off", t.switch_bg_off),
-        ("focus", t.focus),
     ]
 }
 

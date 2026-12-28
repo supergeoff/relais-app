@@ -1,24 +1,31 @@
 /// The pages of the application: they read the model and ask for actions, nothing else.
 namespace screens
 
-/// What the app knows of its window. `insets` is what the bars of the system, the cutout and the keyboard
-/// take. `visit` must change each time another page is opened or a sheet opens: the list then starts at its
-/// top, which `ui` would otherwise remember.
-@derive(Copy)
-pub struct Around { pub dark: bool, pub insets: ui.Insets, pub visit: u64 }
+/// What the screen knows of its window. `insets` is what the bars of the system, the cutout and the keyboard
+/// take, `curve` the sp curve of the phone (empty: 1 sp is 1 dp). Each visit counter changes when the page or the
+/// sheet is another one: its list then starts at its top, which `ui` would otherwise remember.
+pub struct Around {
+    pub dark: bool
+    pub insets: ui.Insets
+    pub page_visit: u64
+    pub sheet_visit: u64
+    pub curve: Vec<u8>
+}
 
 /// Draws the whole screen: the header, the page and the sheet over it, in the colors of `screens.theme`.
-pub fn draw(model: core.ScreenModel, around: screens.Around, mut v: ui.View<core.Action>) {
+pub fn draw(model: core.ScreenModel, around: screens.Around, editor: ui.android.Editor, mut v: ui.View<core.Action>) {
     // Escape is what Android sends for Back. The sheet, which blocks the page, has its own.
     if model.sheet is .None && model.page != .Home {
         v.key(.Escape, ui.Mods {}, .Open { page: .Home })
     }
-    let k = Kit { theme: screens.theme(around.dark), font_scale: model.font_scale }
+    let k = Kit { theme: screens.theme(around.dark), curve: around.curve.clone() }
     let back = v.style(ui.Style { bg: .Some(screens.color(k.theme.background)) })
     v.stack("screen", ui.Box { h: .Fill, style: back }) { mut v =>
         v.col("main", ui.Box { h: .Fill, pad: around.insets }) { mut v =>
             header(mut v, k, model)
-            v.scroll("${page_key(model.page)}${around.visit}", ui.Box { h: .Fill }) { mut v => body(mut v, k, model) }
+            v.scroll("${page_key(model.page)}${around.page_visit}", ui.Box { h: .Fill }) { mut v =>
+                body(mut v, k, model, editor)
+            }
         }
         if model.sheet is .Some(sheet) { sheet_over(mut v, k, model, sheet, around) }
     }
@@ -49,14 +56,18 @@ fn header(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
                 v.text("text", "RELAIS", style)
                 v.describe_heading()
             }
-            pill(mut v, k, "status", model.home.pill, .Dot)
+            pill(mut v, k, "status", model.home.pill, true)
         }
         return
     }
     let pad = ui.Insets { left: 4.0, top: 4.0, right: 12.0, bottom: 4.0 }
     v.row("header", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
         v.stack("back", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
-            if touched(mut v, "press") { fill(mut v, "ripple", .Fill, .Fill, t.accent, 24.0) }
+            let ripple = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), pressed_bg: .Some(screens.color(t.accent)), inherit_hover: true,
+                radius: 24.0,
+            })
+            v.rect("ripple", ui.Box { h: .Fill, style: ripple })
             v.col("icon", ui.Box { h: .Fill, pad: ui.Insets.all(13.0) }) { mut v =>
                 back_icon(mut v, "arrow", screens.color(t.foreground))
             }
