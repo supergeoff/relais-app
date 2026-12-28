@@ -92,11 +92,10 @@ priv fn ran(words: Vec<str>, broken: str) -> (u8, Vec<str>) needs { std.sys.Fs, 
     (status, all)
 }
 
+/// Another test may make the same folder at the same time.
 priv fn made(dir: str) -> bool needs { std.sys.Fs } {
-    try {
-        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir(dir)? }
-        true
-    } catch { std.sys.IoError { .. } => false }
+    let _: Option<()> = try { std.sys.Fs.create_dir(dir)? }
+    try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn place(all: Vec<str>, what: str) -> i64 {
