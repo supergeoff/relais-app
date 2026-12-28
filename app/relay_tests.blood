@@ -1124,7 +1124,7 @@ test "A-078 a phone whose account was just left by a sign-in dates nothing" {
 }
 
 /// `soon`: how many seconds are left, for the call to be renewed.
-priv fn renewed_when(soon: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn renewed_when(soon: i64) needs { std.sys.Clock, std.sys.Random } {
     let device = machine_device()
     provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
         app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
