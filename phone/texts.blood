@@ -9,15 +9,281 @@ pub const NEW_CONVERSATION: str = "Nouvelle conversation"
 
 pub struct Shortened { pub text: str, pub cut: bool }
 
-/// The text without its Markdown.
-pub fn plain(markdown: str) -> str { "" } // STUB
-/// At most `max` UTF-16 units, cut between two characters as they are seen, at a space when there is one.
-pub fn shorten(text: str, max: i64) -> Shortened { Shortened { text: "", cut: false } } // STUB
-/// `14:05` today, `hier`, or a date. The dates are in milliseconds, the offsets in seconds.
-pub fn when_label(updated_ms: i64, updated_offset_s: i64, now_ms: i64, now_offset_s: i64) -> str { "" } // STUB
+/// From here up, a scalar of a line stands for one of its inline codes: no mark is found in it.
+priv const CODE: u32 = 0x110000
+
+/// The separators, `\p{Z}`.
+priv fn is_separator(c: u32) -> bool {
+    c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// The white space of Kotlin, non-breaking spaces included.
+priv fn is_blank_char(c: u32) -> bool { (c >= 9 && c <= 13) || (c >= 28 && c <= 31) || is_separator(c) }
+
+/// `\s` of the expressions of Android: `[\t\n\f\r\p{Z}]`.
+priv fn is_regex_space(c: u32) -> bool { c == 9 || c == 10 || c == 12 || c == 13 || is_separator(c) }
+
+/// What `.` does not match.
+priv fn is_line_end(c: u32) -> bool { (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029 }
+
+/// The text without its outer white space, as Kotlin's `trim`.
+pub fn trim_blank(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !is_blank_char(c.c) {
+            if start == text.len() { start = at }
+            end = at + c.len
+        }
+        at += c.len
+    }
+    if start == text.len() { "" } else { text[start..end].clone() }
+}
+
+priv fn trim_end(text: str) -> str {
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if !is_blank_char(c.c) { end = at }
+    }
+    text[0..end].clone()
+}
+
+/// The lines, ended by `\r\n`, `\n` or `\r`.
+priv fn lines_of(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for part in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") { lines.push(part.clone()) }
+    lines
+}
+
+/// Without the Markdown that a small screen shows badly. The content of code blocks is left as it is.
+pub fn plain(markdown: str) -> str {
+    let fenced = false
+    let lines: Vec<str> = []
+    for line in lines_of(markdown) {
+        if trim_blank(line).starts_with("```") {
+            fenced = !fenced
+        } else if fenced {
+            lines.push(line.clone())
+        } else {
+            lines.push(inline(line))
+        }
+    }
+    trim_blank(std.text.join(lines, "\n"))
+}
+
+priv fn inline(line: str) -> str {
+    let codes: Vec<str> = []
+    let marked = set_codes_aside(line, mut codes)
+    let text = strip_pairs(strip_pairs(strip_links(strip_heading(move marked)), '*', false), '_', true)
+    let out = ""
+    for c in text {
+        if c >= CODE {
+            out.push(codes[(c - CODE).to_u64()])
+        } else {
+            std.text.push_char(mut out, std.text.Char(c))
+        }
+    }
+    out
+}
+
+/// The scalars of the line, each `` `code` `` replaced by [CODE] plus its number.
+priv fn set_codes_aside(line: str, mut codes: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < line.len() {
+        let c = std.text.decode_char(line, at)
+        at += c.len
+        if c.c == '`' {
+            let close = try line.find_from("`", at)
+            if close is .Ok(end) {
+                out.push(CODE + codes.len().to_u32())
+                codes.push(line[at..end].clone())
+                at = end + 1
+                continue
+            }
+        }
+        out.push(c.c + 0)
+    }
+    out
+}
+
+/// Drops `^\s{0,3}#{1,6}\s+`.
+priv fn strip_heading(move line: Vec<u32>) -> Vec<u32> {
+    let at: u64 = 0
+    while at < 3 && at < line.len() && is_regex_space(line[at]) { at += 1 }
+    let marks = at
+    while at < line.len() && line[at] == '#' { at += 1 }
+    let count = at - marks
+    if count == 0 || count > 6 || at == line.len() || !is_regex_space(line[at]) { return move line }
+    while at < line.len() && is_regex_space(line[at]) { at += 1 }
+    line.slice(at, line.len())
+}
+
+/// Where the link or image that starts at `at` ends, and the bounds of its text.
+priv fn link_at(line: Vec<u32>, at: u64) -> Option<(u64, u64, u64)> {
+    let open = if line[at] == '!' { at + 1 } else { at }
+    if open >= line.len() || line[open] != '[' { return .None }
+    let close = open + 1
+    while close < line.len() && line[close] != ']' { close += 1 }
+    if close + 1 >= line.len() || line[close + 1] != '(' { return .None }
+    let i = close + 2
+    // The address may hold one level of parentheses.
+    let inside = false
+    while i < line.len() {
+        if line[i] == '(' {
+            if inside { return .None }
+            inside = true
+        } else if line[i] == ')' {
+            if !inside { return .Some((i + 1, open + 1, close)) }
+            inside = false
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Each link or image becomes its text.
+priv fn strip_links(line: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < line.len() {
+        if link_at(line, at) is .Some((end, from, to)) {
+            for i in from..to { out.push(line[i]) }
+            at = end
+        } else {
+            out.push(line[at])
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn is_word_at(line: Vec<u32>, at: u64) -> bool { line[at] < CODE && is_word(std.text.Char(line[at])) }
+
+/// Where the pair of `mark` that closes the one opened at `at` starts. `outside` refuses the marks within a word.
+priv fn closing(line: Vec<u32>, at: u64, mark: u32, outside: bool) -> Option<u64> {
+    if at + 2 >= line.len() || line[at] != mark || line[at + 1] != mark || is_regex_space(line[at + 2]) { return .None }
+    if outside && at > 0 && is_word_at(line, at - 1) { return .None }
+    let close = at + 3
+    while close + 1 < line.len() && !is_line_end(line[close - 1]) {
+        if line[close] == mark && line[close + 1] == mark && !is_regex_space(line[close - 1])
+            && !(outside && close + 2 < line.len() && is_word_at(line, close + 2)) {
+            return .Some(close)
+        }
+        close += 1
+    }
+    .None
+}
+
+/// Takes out the pairs of `**` or `__` around a text.
+priv fn strip_pairs(line: Vec<u32>, mark: u32, outside: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < line.len() {
+        if closing(line, at, mark, outside) is .Some(close) {
+            for i in at + 2..close { out.push(line[i]) }
+            at = close + 2
+        } else {
+            out.push(line[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// At most `max` characters (code points), cut between two characters as they are seen, at white space when
+/// there is some.
+pub fn shorten(text: str, max: i64) -> Shortened {
+    let end: u64 = 0
+    let count: i64 = 0
+    while end < text.len() && count < max {
+        end += std.text.decode_char(text, end).len
+        count += 1
+    }
+    if end == text.len() { return Shortened { text: text.clone(), cut: false } }
+    // Never inside what reads as one character, such as a letter and its accent.
+    let boundary: u64 = 0
+    while boundary < end {
+        let next = std.text.next_grapheme(text, boundary)
+        if next > end { break }
+        boundary = next
+    }
+    // The character after the limit tells whether the last word is whole.
+    let space = boundary
+    let at: u64 = 0
+    while at <= boundary && at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if at > 0 && is_blank_char(c.c) { space = at }
+        at += c.len
+    }
+    Shortened { text: trim_end(text[0..space].clone()), cut: true }
+}
+
+/// The days from 1970-01-01 to the local date.
+priv fn day_of(ms: i64, offset_s: i64) -> i64 {
+    let local = ms + offset_s * 1000
+    let days = local / 86400000
+    if local % 86400000 < 0 { days - 1 } else { days }
+}
+
+/// When a conversation was last used, as the badge writes it. The dates are in milliseconds, the offsets in
+/// seconds.
+pub fn when_label(updated_ms: i64, updated_offset_s: i64, now_ms: i64, now_offset_s: i64) -> str {
+    let days = day_of(now_ms, now_offset_s) - day_of(updated_ms, updated_offset_s)
+    if days <= 0 {
+        "Aujourd'hui"
+    } else if days == 1 {
+        "Hier"
+    } else if days < 7 {
+        "Il y a $days jours"
+    } else if days < 14 {
+        "La semaine dernière"
+    } else {
+        "Il y a ${days / 7} semaines"
+    }
+}
+
 /// The title as the badge shows it.
-pub fn titled(raw: Option<str>) -> str { "" } // STUB
+pub fn titled(raw: Option<str>) -> str {
+    let title = raw ?? ""
+    let shown = if trim_blank(title).is_empty() || title == webui.NEW_TITLE { NEW_CONVERSATION } else { title }
+    shorten(shown, TITLE_LIMIT).text
+}
 
 /// The most recent Open WebUI that the application was tried with.
 pub const SUPPORTED_VERSION: str = "0.14.3"
-pub fn is_newer(version: str) -> bool { false } // STUB
+
+/// The numbers of a version; what follows the digits of a part is ignored, as is a part too large for 32 bits.
+priv fn parts(version: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in version.split(".") {
+        let number: i64 = 0
+        for c in part.chars() {
+            if c < '0' || c > '9' { break }
+            number = number * 10 + (c - '0').to_i64()
+            if number > 2147483647 {
+                number = 0
+                break
+            }
+        }
+        out.push(number)
+    }
+    out
+}
+
+pub fn is_newer(version: str) -> bool {
+    let given = parts(version)
+    let supported = parts(SUPPORTED_VERSION)
+    for i in 0..std.num.max(given.len(), supported.len()) {
+        let ours = if i < supported.len() { supported[i] } else { 0 }
+        let theirs = if i < given.len() { given[i] } else { 0 }
+        if theirs != ours { return theirs > ours }
+    }
+    false
+}
