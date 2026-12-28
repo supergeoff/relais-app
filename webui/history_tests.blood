@@ -162,9 +162,9 @@ test "R-161 the voice context is bounded in messages and in UTF-16 units" {
     assert long[0].content == repeated("2", 32_000)
     assert long[1].content == repeated("3", 32_000)
 
-    // A pair of UTF-16 units that is cut leaves as `?`.
+    // A pair of UTF-16 units is never cut.
     let cut = voice_context([said("a${repeated("😀", 16_000)}")])
-    assert cut[0].content == "a${repeated("😀", 15_999)}?"
+    assert cut[0].content == "a${repeated("😀", 15_999)}"
 }
 
 fn pending_of(messages: str, current: str, owner: str) -> Option<WaitingRequest> {
@@ -223,7 +223,7 @@ test "R-166 R-168 R-171 reads a question and its own allow_other wins" {
         assert false
         return
     }
-    assert other.ask == .Questions { list: [Question { id: "q", header: "", text: "?", options: [], other: false }] }
+    assert other.ask == .Questions { list: [Question { id: "q", header: "", text: "?", options: [], other: true }] }
 }
 
 test "R-168 only the call that waits is read" {
@@ -273,7 +273,7 @@ test "R-169 R-171 arguments written as Python does, or with a raw line break, ar
         assert false
         return
     }
-    assert request.ask == .Questions { list: [Question { id: "q", header: "", text: "Deux\nlignes", options: [], other: false }] }
+    assert request.ask == .Questions { list: [Question { id: "q", header: "", text: "Deux\nlignes", options: [], other: true }] }
     let permission = pending(asking("c", "pending", "{\"to\":\"a\nb\",\"ok\":True,\"cc\":None,\"n\":05}", "send_mail"))
     assert arguments_of(permission) == "send_mail(to=a\nb, ok=True, cc=None, n=05)"
 }

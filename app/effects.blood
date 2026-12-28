@@ -409,7 +409,7 @@ fn Engine.link_did(mut e: Engine, move out: Vec<droid.ble.Out>) needs { Machine,
         match move item {
             .Status { status } => e.serve(.Link { instance, status })
             .Test { result } => e.serve(.Test { result })
-            .Ended => e.serve(.Ended { instance })
+            .Ended { failed } => e.serve(.Ended { instance, failed })
             .Problem { text } => e.serve(.Problem { text })
             .ClearProblem { text } => e.serve(.ClearProblem { text })
             .Attach => e.hear({ s => s.badge(true) })

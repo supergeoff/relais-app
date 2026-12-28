@@ -41,8 +41,9 @@ test "R-150 R-151 R-152 a new chat gets a title and tags" {
 test "R-150 R-153 the JSON of the system model, with any quote, else the question's first 100 characters" {
     provide { Server.Fake, Memory.Live("en-US") } {
         assert titled_as("{‘title’: ’Mer`}") == "\"Mer\""
+        assert titled_as("{\"title\":\"L'été\"}") == "\"L'été\""
         let question: str = "\"${taken(long_question(), 100)}\""
-        for unreadable in ["{\"title\":\"L'été\"}", "} {", "{\"title\":\"  \"}", "", "no brace", "{\"title\":3}"] {
+        for unreadable in ["} {", "{\"title\":\"  \"}", "", "no brace", "{\"title\":3}"] {
             assert titled_as(unreadable) == question
         }
     }
@@ -54,7 +55,7 @@ test "R-150 without automatic title, or with one that fails, the question stands
         title("c", "m", "${repeated("a", 98)}éb😀 fin")
         assert sent(POST_C, "chat.title") == "\"${repeated("a", 98)}éb\""
         title("c", "m", "${repeated("a", 99)}😀")
-        assert sent(POST_C, "chat.title") == "\"${repeated("a", 99)}?\""
+        assert sent(POST_C, "chat.title") == "\"${repeated("a", 99)}\""
         assert Server.count(TITLE) == 0
         assert Server.count(TAGS) == 0
 

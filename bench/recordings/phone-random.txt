@@ -5058,6 +5058,7 @@ http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w14","messages":{
 > pass
 > send
 badge {"type":"call_closed","turn":9}
+badge {"type":"speaking","turn":9,"on":false}
 badge {"type":"conversations","items":[{"id":"b3","title":"Seeded","when":"Aujourd'hui"},{"id":"b2","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":false,"text":"Réponse 22"},{"mine":true,"text":"Question 24"},{"mine":false,"text":"Réponse 26"},{"mine":false,"text":"Réponse 34"},{"mine":true,"text":"Question 38"},{"mine":false,"text":"Réponse 39"}]}
 bridge4 closed
@@ -5068,7 +5069,6 @@ http GET /api/v1/chats/chat4
 @ 87260
 http GET /api/v1/chats/chat4
 > send
-badge {"type":"speaking","turn":9,"on":false}
 cue OPEN
 bridge5 opened
 cmd5 {"type":"bridge.context","messages":[{"role":"user","content":"Question 2"},{"role":"user","content":"Question 5"},{"role":"user","content":"Question 8"},{"role":"assistant","content":"[Chat model; message_id=w6; state=working]\n"},{"role":"user","content":"Question 15"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w8; state=completed]\nRéponse 20"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w9; state=completed]\nRéponse 22"},{"role":"user","content":"Question 24"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w11; state=completed]\nRéponse 26"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w12; state=completed]\nRéponse 34"},{"role":"user","content":"Question 38"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w14; state=completed]\nRéponse 39"}]}
@@ -29027,6 +29027,7 @@ http POST /api/v1/chats/chat5 {"chat":{"history":{"currentId":"w5","messages":{"
 > pass
 > send
 badge {"type":"call_closed","turn":3}
+badge {"type":"speaking","turn":3,"on":false}
 badge {"type":"conversations","items":[{"id":"b3","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat5","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Question 3"},{"mine":true,"text":"Question 10"},{"mine":false,"text":"Réponse 11"},{"mine":false,"text":"Réponse 13"},{"mine":false,"text":"Réponse 16"}]}
 bridge1 closed
@@ -29042,7 +29043,6 @@ badge {"type":"phone","name":"Pixel","can_replay":false}
 badge {"type":"current","id":"chat5","title":"Sky"}
 badge {"type":"conversations","items":[{"id":"b3","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat5","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Question 3"},{"mine":true,"text":"Question 10"},{"mine":false,"text":"Réponse 11"},{"mine":false,"text":"Réponse 13"},{"mine":false,"text":"Réponse 16"}]}
-badge {"type":"speaking","turn":3,"on":true}
 badge {"type":"pairing_code","code":null}
 badge {"type":"waiting","items":[{"id":"a1","kind":"question","title":"Seeded","text":"Quel jour ?"}],"count":1}
 badge {"type":"conversations","items":[{"id":"b3","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat5","title":"Sky","when":"Il y a 162 semaines"}]}
@@ -29057,7 +29057,6 @@ http GET /api/v1/chats/chat5
 badge {"type":"alert","id":"a1","title":"Seeded","sound":false,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 > pass
 > send
-badge {"type":"speaking","turn":3,"on":false}
 cue OPEN
 bridge2 opened
 cmd2 {"type":"bridge.context","messages":[{"role":"user","content":"Question 3"},{"role":"user","content":"Question 10"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w3; state=completed]\nRéponse 11"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w4; state=completed]\nRéponse 13"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w5; state=completed]\nRéponse 16"}]}

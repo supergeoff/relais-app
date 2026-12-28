@@ -245,7 +245,8 @@ priv fn sound(mut t: Trial, id: u64, pcm: Vec<u8>, now_ms: i64, mut out: Vec<Tri
     out.push(.Audio { link, turn: TURN, pcm16k: pcm.clone() })
     if stopping { return }
     if now_ms - started_at >= LONGEST_PHRASE_MS {
-        close(mut t, mut out)
+        drop_run(mut t, mut out)
+        fail_trial(mut t, "Une phrase d'essai dure une minute au plus.", mut out)
     } else {
         t.state = .Talking { level: level(pcm) }
     }

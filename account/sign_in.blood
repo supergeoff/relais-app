@@ -74,16 +74,12 @@ fn secret() -> str needs { Secrets } {
     std.enc.base64_str(Secrets.bytes(32).view_of(), .UrlNoPad)
 }
 
-/// What `java.util.UUID.fromString` accepts.
+/// 32 hexadecimal digits, in groups of 8, 4, 4, 4 and 12.
 fn is_uuid(text: str) -> bool {
-    let parts = text.split("-")
-    if text.len() > 36 || parts.len() != 5 { return false }
-    for part in parts {
-        let digits = if part.starts_with("+") { part[1..].clone() } else { part.clone() }
-        if digits.len() == 0 || digits.len() > 16 { return false }
-        for i in 0..digits.len() {
-            if hex_value(digits.byte(i)) == 16 { return false }
-        }
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash && text.byte(i) != '-' || !dash && hex_value(text.byte(i)) == 16 { return false }
     }
     true
 }

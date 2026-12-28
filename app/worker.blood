@@ -348,7 +348,7 @@ priv fn run_follow(generation: u64, run: u64, move control: std.sync.Channel<()>
     race {
         follow_in_turn(generation, run, control, wiring),
         {
-            while !control.is_closed() { net.Pause.sleep(10) }
+            while !control.is_closed() { net.Pause.sleep(WAIT_MS) }
         },
     }
     std.sync.Channel.release(move control)
@@ -377,7 +377,9 @@ priv struct Socket { id: u64, conn: http.WsConn }
 @derive(Copy)
 priv struct Alarm { due_ms: i64, id: u64 }
 
-priv const READ_MS: u64 = 10
+/// The longest wait of the signals before their orders are looked at. They are followed all day long: a short one
+/// would keep waking the processor.
+priv const WAIT_MS: i64 = 250
 priv const WRITE_MS: u64 = 10000
 
 priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>, tell: std.sync.Sink<RelayEvent>)
@@ -431,7 +433,11 @@ priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>,
             }
         }
         if control.try_recv() is .Ok(_) { events.push_back(.Check) }
-        if events.len() == 0 { read_socket(mut sockets, mut events) }
+        if events.len() == 0 {
+            let wait = WAIT_MS
+            for alarm in alarms { wait = std.num.min(wait, std.num.max(1, alarm.due_ms - now)) }
+            read_socket(mut sockets, wait, mut events)
+        }
     }
 }
 
@@ -454,15 +460,15 @@ priv fn send_frame(mut sockets: Vec<Socket>, id: u64, text: str)
     }
 }
 
-priv fn read_socket(mut sockets: Vec<Socket>, mut events: std.VecDeque<webui.live.Event>)
+priv fn read_socket(mut sockets: Vec<Socket>, wait_ms: i64, mut events: std.VecDeque<webui.live.Event>)
     needs { net.Pause, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if sockets.is_empty() {
-        net.Pause.sleep(10)
+        net.Pause.sleep(wait_ms)
         return
     }
     let lost: Option<u64> = .None
     for open in mut sockets {
-        match move try open.conn.next_event(deadline(READ_MS)) {
+        match move try open.conn.next_event(deadline(wait_ms.to_u64())) {
             .Ok(read) => match read {
                 .Some(.Message(.Text(text))) => events.push_back(.Frame { link: open.id, text: text.clone() })
                 .Some(.Closed(_)) | .None => lost = .Some(open.id)

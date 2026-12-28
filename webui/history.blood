@@ -460,8 +460,9 @@ fn questions(arguments: std.json.Value) -> Option<Ask> {
             id: text_at(item, "id")?,
             header: text_at(item, "header") ?? "",
             text: text_at(item, "question")?,
+            // Without any choice, only a sentence can answer.
+            other: options.is_empty() || (flag_at(item, "allow_other") ?? other),
             options,
-            other: flag_at(item, "allow_other") ?? other,
         })
     }
     if list.len() == 0 { return .None }

@@ -109,17 +109,14 @@ priv fn trimmed(s: str) -> str {
     s[from..end].clone()
 }
 
-/// The first `units` UTF-16 units of `s`, as Kotlin's `take`. Half of a pair that is cut leaves as `?`,
-/// as the JVM writes it in UTF-8.
+/// The first `units` UTF-16 units of `s`, as Kotlin's `take`. A pair is never cut in two.
 priv fn taken(s: str, units: u64) -> str {
     let at: u64 = 0
     let used: u64 = 0
     for c in s.chars() {
         let count: u64 = if c >= 0x10000 { 2 } else { 1 }
         if used + count > units {
-            let out: str = s[0..at].clone()
-            if used < units { out.push("?") }
-            return out
+            return s[0..at].clone()
         }
         used += count
         at += width(c)

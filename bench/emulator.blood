@@ -111,7 +111,7 @@ priv fn report(wanted: Wanted, lines: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
             std.sys.Stdio.eprintln("emulator ${wanted.step} : $gap")
             return 1
         }
-        std.sys.Stdio.eprintln("emulator ${wanted.step} : identique à la 2.3 (${lines.len()} lignes)")
+        std.sys.Stdio.eprintln("emulator ${wanted.step} : identique à l'enregistrement (${lines.len()} lignes)")
         0
     } catch {
         std.sys.IoError { path: at, kind } => fail Broken { what: "$at: $kind" }

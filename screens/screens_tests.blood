@@ -426,7 +426,7 @@ test "A-253 A-254 the badge page of an unpaired or lost badge shows the pairing 
 test "A-244 A-258 A-259 A-260 A-263 the conversation page lists its settings with the chosen ones checked" {
     assert says(screens.Page { model: sample(.Conversation) }) == [
         "b:Retour", "h:Conversation", "b:Modèle Celui de mon compte", "t:Bip",
-        "t:Petits sons quand tu parles, envoies ou annules", "r:Bip, Aucun*", "r:Bip, Badge", "r:Bip, Téléphone", "t:Réponse",
+        "t:Petits sons de tes gestes et des alertes", "r:Bip, Aucun*", "r:Bip, Badge", "r:Bip, Téléphone", "t:Réponse",
         "t:Où la réponse est lue à voix haute", "r:Réponse, Silence*", "r:Réponse, Badge", "r:Réponse, Téléphone", "t:Fermer l'appel après",
         "t:Sans activité de ta part", "r:Fermer l'appel après, 10 s", "r:Fermer l'appel après, 20 s*",
         "r:Fermer l'appel après, 40 s", "r:Fermer l'appel après, 60 s",

@@ -110,8 +110,12 @@ pub struct Cancelling {
     pub targets: Vec<str>
     /// When to give up, in `net.Now.ticks_ms`: 15 s after [cancel] began.
     pub deadline_ms: i64
+    /// The answers that this request marked as stopped.
+    priv added: Vec<str>
 }
 
+/// A longer absence than this many pages of chats is not caught up whole.
+priv const PAGES: i64 = 20
 pub const NEW_TITLE: str = "New Chat"
 
 const POLL_MS: i64 = 700
@@ -345,16 +349,44 @@ fn first_usable(entries: Map<str, std.json.Value>, preferences: Vec<str>, mut di
 /// The last chats, with the pinned ones and those in a folder.
 pub fn recent(limit: i64) -> Vec<ChatSummary> needs { Web } fails { net.Problem } {
     let out: Vec<ChatSummary> = []
-    for item in objects(read("/api/v1/chats/?page=1&limit=$limit&include_pinned=true&include_folders=true")?) {
-        let .Some(id) = account.string(item, "id") else { continue }
-        out.push(ChatSummary {
-            id,
-            title: account.string(item, "title") ?? "",
-            updated_at: account.long(item, "updated_at") ?? 0,
-            last_read_at: account.long(item, "last_read_at") ?? 0,
-        })
+    for item in page_of(1, limit)? {
+        if summary_of(item) is .Some(summary) { out.push(summary.clone()) }
     }
     out
+}
+
+/// As [recent], with the pages that follow as long as they only hold chats changed after `since`.
+pub fn recent_since(limit: i64, since: i64) -> Vec<ChatSummary> needs { Web } fails { net.Problem } {
+    let out: Vec<ChatSummary> = []
+    let known: Set<str> = Set.new()
+    for page in 1..PAGES + 1 {
+        let listed = page_of(page, limit)?
+        let fresh = false
+        let reached = false
+        for item in listed {
+            let .Some(summary) = summary_of(item) else { continue }
+            // A pinned chat is not at the place of its date.
+            if summary.updated_at <= since && flag(field(item, "pinned")) != .Some(true) { reached = true }
+            if !known.insert(summary.id.clone()) { continue }
+            fresh = true
+            out.push(summary.clone())
+        }
+        if reached || !fresh || listed.len().to_i64() < limit { break }
+    }
+    out
+}
+
+fn page_of(page: i64, limit: i64) -> Vec<std.json.Value> needs { Web } fails { net.Problem } {
+    objects(read("/api/v1/chats/?page=$page&limit=$limit&include_pinned=true&include_folders=true")?)
+}
+
+fn summary_of(item: std.json.Value) -> Option<ChatSummary> {
+    .Some(ChatSummary {
+        id: account.string(item, "id")?,
+        title: account.string(item, "title") ?? "",
+        updated_at: account.long(item, "updated_at") ?? 0,
+        last_read_at: account.long(item, "last_read_at") ?? 0,
+    })
 }
 
 /// The chat as the server returns it, for [branch] and [answer_state].
@@ -767,7 +799,7 @@ pub fn Follow.new(move chat_id: str, move message_id: str) -> Follow { Follow { 
 /// reported and the follow-up goes on.
 pub fn Follow.poll(move f: Follow) -> Polled needs { Web } fails { net.Problem } {
     let next = move f
-    let start = next.started ?? net.Time.now().wall_ms
+    let start = next.started ?? net.Time.now().ticks_ms
     next.started = .Some(start)
     let progress: Option<Progress> = .None
     let over = false
@@ -796,14 +828,14 @@ pub fn Follow.poll(move f: Follow) -> Polled needs { Web } fails { net.Problem }
     } catch {
         problem => {
             if !is_passing(problem) { fail problem }
-            let since = next.failing_since ?? net.Time.now().wall_ms
+            let since = next.failing_since ?? net.Time.now().ticks_ms
             next.failing_since = .Some(since)
-            if net.Time.now().wall_ms - since >= PATIENCE_MS { fail problem }
+            if net.Time.now().ticks_ms - since >= PATIENCE_MS { fail problem }
         },
     }
     let again_ms: Option<i64> = .None
     if !over {
-        again_ms = .Some(if net.Time.now().wall_ms - start < PATIENCE_MS { POLL_MS } else { SLOW_POLL_MS })
+        again_ms = .Some(if net.Time.now().ticks_ms - start < PATIENCE_MS { POLL_MS } else { SLOW_POLL_MS })
     }
     Polled { follow: move next, progress, again_ms }
 }
@@ -820,7 +852,7 @@ pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Prob
             added = Memory.stop(targets)
             let _ = write("${chat_path(chat_id)}/runs/cancel", empty_object())?
             if net.Time.now().ticks_ms < deadline_ms {
-                stop = .Some(Cancelling { chat_id: chat_id.clone(), targets, deadline_ms })
+                stop = .Some(Cancelling { chat_id: chat_id.clone(), targets, deadline_ms, added: added.clone() })
             } else {
                 Memory.unstop(added)
             }
@@ -834,6 +866,9 @@ pub fn cancel(chat_id: str) -> Option<Cancelling> needs { Web } fails { net.Prob
         },
     }
 }
+
+/// The stop was not confirmed: an answer that ends after all is taken as it is.
+pub fn Cancelling.give_up(c: Cancelling) needs { Memory } { Memory.unstop(c.added) }
 
 /// Whether the server shows them finished. Until `deadline_ms`, it is asked again after 500 ms. A lost reading
 /// is a plain false, as are answers that arrive at `deadline_ms` or later; a refusal of the server fails, and the caller takes it as a "no" too.
@@ -901,16 +936,23 @@ fn generate(task: str, request: std.json.Value) -> std.json.Value needs { Web } 
     if choices.len() > 0 {
         answer = field(field(choices[0], "message"), "content").as_str() ?? ""
     }
-    answer = answer.replace("'", "\"").replace("‘", "\"").replace("’", "\"").replace("`", "\"")
+    // Quotes are only changed when needed: an apostrophe of a title is not one.
+    let written = object_in(answer)
+    if written is .Null { written = object_in(answer.replace("'", "\"").replace("‘", "\"").replace("’", "\"").replace("`", "\"")) }
+    if written is .Null { empty_object() } else { written }
+}
+
+/// The JSON object found in this text, or `Null`.
+fn object_in(answer: str) -> std.json.Value {
     try {
         let from = answer.find("{")?
         let to = from
         for i in from..answer.len() {
             if answer.byte(i) == '}' { to = i }
         }
-        if to == from { return empty_object() }
-        object_of(net.read_json(answer[from..to + 1].clone()) ?? .Null)
+        if to == from { return .Null }
+        net.read_json(answer[from..to + 1].clone()) ?? .Null
     } catch {
-        std.NotFound {} => empty_object(),
+        std.NotFound {} => .Null,
     }
 }

@@ -31,14 +31,13 @@ pub enum Out {
     /// [Event.Posted] with this `id` is wanted, behind what already waits in the queue of the host.
     Post { id: u64 }
     /// An association ended, or a link that will not come back.
-    Ended
+    Ended { failed: bool }
     /// Why the last thing asked of the badge failed, as said to the user.
     Problem { text: Option<str> }
     /// Removes the problem only if it is this text.
     ClearProblem { text: str }
 }
 
-priv const TEST_MS: i64 = 30000
 priv const SMALLEST_MTU: u64 = 23
 /// A voice frame and the 3 bytes of its write.
 priv const VOICE_MTU: u64 = 9 + link.BLOCK_BYTES + 3
@@ -283,8 +282,8 @@ pub fn Session.start_test(mut s: Session, now_ms: i64, mut out: Vec<Out>) needs 
 }
 
 /// To call once the test had the time to end.
-pub fn Session.tick(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
-    if s.result == .Running && now_ms - s.tested_at >= TEST_MS {
+pub fn Session.expire_test(mut s: Session, mut out: Vec<Out>) {
+    if s.result == .Running {
         s.test_writes = 0
         set_test(mut s, .Failed { text: NOT_FOUND }, mut out)
     }
@@ -310,7 +309,7 @@ priv fn set_test(mut s: Session, move result: core.LinkTest, mut out: Vec<Out>) 
 }
 
 priv fn tested(mut s: Session, now_ms: i64, mut out: Vec<Out>) {
-    if s.result == .Running { set_test(mut s, .Done { delay_ms: now_ms - s.tested_at }, mut out) }
+    if s.result == .Running { set_test(mut s, .Done { delay_ms: std.num.max(0, now_ms - s.tested_at) }, mut out) }
 }
 
 priv fn hello(mut s: Session, version: i64, session: str, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {

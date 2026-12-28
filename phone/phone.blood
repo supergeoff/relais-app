@@ -482,10 +482,11 @@ fn Phone.handle(mut p: Phone, move message: Msg, now: net.Now, mut out: Vec<Effe
         .Tick => p.tick(now, mut out)
         .Tell { message: told } => {
             if told is .Waiting { count, .. } { p.waiting = count }
-            p.send(move told, mut out)
+            // The trial shows no alert: the badge gets it with its next link.
+            if !(p.trial && told is .Alert { .. }) { p.send(move told, mut out) }
         }
         .Alerted => {
-            if p.linked { p.alert_held = true }
+            if p.linked && !p.trial { p.alert_held = true }
             p.sound_alert(mut out)
         }
         .Taken { turn, take } => p.taken(turn, move take, now, mut out)
@@ -881,7 +882,8 @@ fn Phone.answered_in(mut p: Phone, move chat_id: str, now: net.Now) {
 
 fn Phone.happened(mut p: Phone, uid: u64, move event: call.talk.TurnEvent, now: net.Now, mut out: Vec<Effect>) needs { Around } {
     let i = p.at(uid)
-    if p.store[i].dropped { return }
+    // The end of a voice counts even once its turn is thrown away.
+    if p.store[i].dropped && !(event is .Spoken { on: false }) { return }
     p.store[i].news_at = now.ticks_ms
     let number = p.store[i].number
     let here = p.store[i].choice == p.choice
@@ -1189,11 +1191,12 @@ fn Phone.tick(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around }
         p.expired = true
         if p.mic is .Some(uid) {
             p.mic = .None
-            if p.store[p.at(uid)].held is .None { let _ = p.throw_take(now, mut out) }
+            // The call goes on while an earlier take awaits its result: it is then closed once idle.
+            if p.store[p.at(uid)].held is .None && p.throw_take(now, mut out) { p.call_open = false }
         } else {
             p.close_link(now, mut out)
+            p.call_open = false
         }
-        p.call_open = false
     }
     if p.pairing_until is .Some(until) && now.ticks_ms >= until {
         p.pairing_until = .None

@@ -225,7 +225,7 @@ ok
 1920:73883d8cf8d14386
 640:fa5a3e1c79624079
 640:e8856e5c9a271c51
-1920:20a6a67fc2dc8b95
+1280:95f1a9adb6669995
 32640:24a2d3a57b7ca5ce
 640:07b296d0fef0667f
 640:6bf98d84c8b87b31
@@ -663,8 +663,8 @@ true
 "2"
 == pending
 "m" "q" questions "a" "H" "Q?" true "L"/"D","M"/""
-"m" "q" questions "a" "" "Q?" false 
-"m" "q" questions "a" "" "Q?" true  | "b" "" "R?" false 
+"m" "q" questions "a" "" "Q?" true 
+"m" "q" questions "a" "" "Q?" true  | "b" "" "R?" true 
 null
 null
 null

@@ -331,12 +331,13 @@ test "R-215 a block of an odd size is ignored" {
 test "R-216 voice kept before ready is bounded and a partial take is not used" {
     let r = rig()
     r.gated = true
-    r.talk(31000)
+    r.talk(451000)
     r.gated = false
     r.run()
     let kept: u64 = 0
     for block in r.voice { kept += block.len() }
-    assert kept == 30 * 48000
+    // All that the phone may keep while the conversation changes.
+    assert kept == 450 * 48000
     r.hear("a", "the beginning")
     let ticket = r.end()
     r.pass(800)

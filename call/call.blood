@@ -1,7 +1,7 @@
 /// One voice call at a time with the server, opened by the first take and again after it closed.
 /// It is a state machine: the methods act at once, and what goes out is added to `out`. The original queued
 /// each action on one coroutine; here the caller owns the state, so the order is that of the calls.
-/// The delays use `now.wall_ms`, as the original did.
+/// The delays use `now.ticks_ms`: a change of the clock must not close the call.
 namespace call
 
 /// What one take, from `start` to `send`, gave.
@@ -77,7 +77,7 @@ priv const PONG: i64 = 45000
 priv const OPENING: i64 = 25000
 priv const ATTEMPTS: u64 = 3
 priv const VOICE_BLOCK: u64 = 1920
-priv const MAX_HELD: u64 = 30 * 48000
+priv const MAX_HELD: u64 = 450 * 48000
 /// A `mute` older than this was not the first half of an interruption.
 priv const MUTE_THEN_START: i64 = 1000
 priv const MAX_ANSWER: u64 = 100000
@@ -282,8 +282,8 @@ fn Call.on_timer(mut c: Call, id: u64, now: net.Now, mut out: Vec<Effect>) {
 fn Call.on_ready(mut c: Call, move ready: Ready, now: net.Now, mut out: Vec<Effect>) {
     c.conn.ready = true
     c.conn.opening_timer = 0
-    c.conn.last_ping = now.wall_ms
-    c.conn.last_pong = now.wall_ms
+    c.conn.last_ping = now.ticks_ms
+    c.conn.last_pong = now.ticks_ms
     c.conn.tick_timer = c.number()
     out.push(.After { ms: TICK, id: c.conn.tick_timer })
     let Ready { model, voice } = move ready
@@ -357,7 +357,7 @@ fn Call.release(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
     held.reverse()
     while (try held.pop()).ok() is .Some(block) { c.send(.Append { pcm24k: block.clone() }, mut out) }
     c.takes[head].held_bytes = 0
-    if c.takes[head].ended && c.takes[head].since is .None { c.takes[head].since = .Some(now.wall_ms) }
+    if c.takes[head].ended && c.takes[head].since is .None { c.takes[head].since = .Some(now.ticks_ms) }
 }
 
 /// Gives the result of a take to who waits for it, once.
@@ -415,16 +415,13 @@ pub fn Call.respond(mut c: Call, last_item_id: str, now: net.Now, mut out: Vec<E
 /// Whether the call under way heard this item: a response can only be asked for then.
 pub fn Call.knows(c: Call, item_id: str) -> bool { c.connected && c.conn.heard.contains(item_id.clone()) }
 
-/// The first `units` UTF-16 code units of a text, as Kotlin cuts it: half a character is sent as `?`.
+/// The first `units` UTF-16 code units of a text, without half a character.
 fn take_units(text: str, units: u64) -> str {
     let out: str = ""
     let used: u64 = 0
     for c in text.chars() {
         let size: u64 = if c >= 0x10000 { 2 } else { 1 }
-        if used + size > units {
-            if used < units { out.push("?") }
-            break
-        }
+        if used + size > units { break }
         out.push_char(c)
         used += size
     }
@@ -468,7 +465,7 @@ pub fn Call.mute(mut c: Call, response_id: Option<str>, played_samples: i64, now
     // A second mute of the same response heard nothing more.
     if c.conn.muted is .Some(muted) && response_id is .Some(id) && muted.response_id == id { heard = muted.samples }
     c.conn.muted = match response_id {
-        .Some(id) => .Some(Muted { response_id: id.clone(), samples: heard, at: now.wall_ms })
+        .Some(id) => .Some(Muted { response_id: id.clone(), samples: heard, at: now.ticks_ms })
         .None => .None
     }
 }
@@ -486,7 +483,7 @@ pub fn Call.interrupt(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
     }
     for response in mut c.conn.responses { response.idle = true }
     let muted: Option<Muted> = std.mem.replace(mut c.conn.muted, .None)
-    if muted is .Some(heard) && now.wall_ms - heard.at <= MUTE_THEN_START {
+    if muted is .Some(heard) && now.ticks_ms - heard.at <= MUTE_THEN_START {
         // An announcement of the state is never truncated.
         if c.response_at(heard.response_id) is .Some(i) && !c.conn.responses[i].status {
             let left = std.num.max(heard.samples, 0)
@@ -594,7 +591,7 @@ fn all_done(segments: Vec<Segment>) -> bool {
 
 fn Call.tick(mut c: Call, now: net.Now, mut out: Vec<Effect>) {
     if !c.connected || !c.conn.ready { return }
-    let at = now.wall_ms
+    let at = now.ticks_ms
     if at - c.conn.last_pong > PONG {
         c.drop_call(.Some(lost(.Network)), mut out)
         return
@@ -816,7 +813,7 @@ fn Call.handle(mut c: Call, event: std.json.Value, now: net.Now, mut out: Vec<Ef
             tell(mut out, .Warning)
         }
     } else if kind == "bridge.pong" {
-        c.conn.last_pong = now.wall_ms
+        c.conn.last_pong = now.ticks_ms
     } else if kind == "input_audio_buffer.speech_started" {
         let id = required(event, "item_id")?
         c.speech_started(id, now)
@@ -875,7 +872,7 @@ fn Call.speech_started(mut c: Call, id: str, now: net.Now) {
     let _ = c.conn.hearing.insert(id.clone())
     // A take held behind a late segment has sent nothing that could be heard.
     if c.head() is .Some(head) && !c.late_open() {
-        c.takes[head].last_start = now.wall_ms
+        c.takes[head].last_start = now.ticks_ms
         for segment in mut c.takes[head].segments {
             if segment.item_id == id {
                 segment = Segment { item_id: id.clone() }
@@ -887,11 +884,11 @@ fn Call.speech_started(mut c: Call, id: str, now: net.Now) {
     }
     for late in mut c.conn.late {
         if late.item_id == id {
-            late = Late { item_id: id.clone(), since: now.wall_ms }
+            late = Late { item_id: id.clone(), since: now.ticks_ms }
             return
         }
     }
-    c.conn.late.push(Late { item_id: id.clone(), since: now.wall_ms })
+    c.conn.late.push(Late { item_id: id.clone(), since: now.ticks_ms })
 }
 
 fn Call.created(mut c: Call, event: std.json.Value, mut out: Vec<Effect>) fails { std.NotFound } {
