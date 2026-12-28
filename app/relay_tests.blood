@@ -1123,9 +1123,10 @@ test "A-078 a phone whose account was just left by a sign-in dates nothing" {
     std.sync.Shared.release_mutex(move device)
 }
 
-test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the end told at its opening" {
+/// `soon`: how many seconds are left, for the call to be renewed.
+priv fn renewed_when(soon: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let device = machine_device()
-    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+    provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
         app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
         signed_account(SERVER, 4102444800)
         let out: Vec<RelayEffect> = []
@@ -1134,7 +1135,8 @@ test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the 
         let (generation, link) = exchange(mut r, at, 1, mut out)
         step(mut r, .SpeakerIdle, mut out)
         let now_s = net.Time.now().wall_ms / 1000
-        for (left, renewed) in [(3600i64, false), (100i64, true)] {
+        let far = 31556889864403199 - now_s
+        for (left, renewed) in [(3600i64, false), (far, false), (1798027200000000000, false), (-1798027200000000000, false), (soon, true)] {
             step(mut r, .Opening { generation, access_ends_s: .Some(now_s + left) }, mut out)
             out.clear()
             r.receive(at, .Awake { on: true }, net.Time.now(), mut out)
@@ -1147,6 +1149,14 @@ test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the 
         Relay.drop(move r)
     }
     std.sync.Shared.release_mutex(move device)
+}
+
+test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the end told at its opening" {
+    provide { std.sys.Host } {
+        renewed_when(100)
+        // Near the first date there is: its milliseconds do not fit.
+        renewed_when(-31557014167219200 + 1000000)
+    }
 }
 
 test "A-068 A-079 the refusal of an earlier attempt is ignored" {

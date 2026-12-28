@@ -1548,3 +1548,10 @@ test "R-356 a tool name and a label of 80 code points pass whole, of 81 are cut"
         assert all[2].ask is .Question { choices, .. } && choices[0].label == trees(80) && choices[1].label == trees(80) && choices[2].label == trees(40)
     }
 }
+
+test "R-348 the longest possible time does not overflow" {
+    provide { Server.Fake } {
+        let chat = try { std.json.decode<std.json.Value>("{\"chat\":{\"history\":{\"currentId\":\"m\",\"messages\":{\"m\":{\"id\":\"m\",\"role\":\"user\",\"timestamp\":-9223372036854775807}}}}}")? } catch { _ => std.json.Value.Null }
+        assert !took_long(chat, 9223372036854775807)
+    }
+}

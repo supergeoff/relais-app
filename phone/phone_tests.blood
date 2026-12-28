@@ -1382,3 +1382,30 @@ test "R-330 an answer read 15 000 ms after its exchange is alerted" {
 test "R-330 an answer read 15 001 ms after its exchange is alerted" {
     provide { Device.Fake } { assert alerted_after(15001) }
 }
+
+test "R-299 a conversation left still asks the response that waited" {
+    provide { Device.Fake } {
+        let r = linked()
+        a_response_waits(mut r)
+        receive(mut r, .NewConversation)
+        assert asked_to_respond(r) == 1
+    }
+}
+
+test "R-320 a date too far in the past keeps the old list" {
+    provide { Device.Fake } {
+        let r = linked()
+        lists_read(mut r, [summary("old", 100000)])
+        receive(mut r, .Awake { on: true })
+        lists_read(mut r, [summary("far", -1798027200000000000)])
+        assert r.phone.list[0].id == "old"
+    }
+}
+
+test "R-320 a date far in the past is still listed" {
+    provide { Device.Fake } {
+        let r = linked()
+        lists_read(mut r, [summary("far", -10000000000000000)])
+        assert r.phone.list.len() == 1
+    }
+}

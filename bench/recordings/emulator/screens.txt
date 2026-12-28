@@ -443,15 +443,15 @@ Oublier ce badge
 [ ] Retour
 Badge
 Garder la liaison
-Pas encore réveillé
-(x) Garder la liaison
+Le badge ne peut pas joindre le téléphone
+( ) Garder la liaison
 Batterie
 Au dernier réveil
 Inconnue
 Oublier ce badge
 [ ] Oublier
 == préférences ==
-boolean linkOn = true
+boolean linkOn = false
 int idleSeconds = 40
 long alertsSeen = <temps>
 string account = Ann

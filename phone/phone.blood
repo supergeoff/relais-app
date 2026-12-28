@@ -1251,7 +1251,7 @@ fn Phone.rest(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around }
 
 fn ends_soon(now: net.Now) -> bool needs { Around } {
     let .Some(ends) = Host.access_ends_ms() else { return false }
-    ends - now.wall_ms < RENEWAL_MARGIN_MS
+    ends.saturating_sub(now.wall_ms) < RENEWAL_MARGIN_MS
 }
 
 /// Never over the microphone or an answer; dropped once nothing waits or the badge is gone.
