@@ -252,3 +252,14 @@ test "R-039 R-040 R-041 R-042 R-044 R-049 R-050 R-051 R-055 the shared alert mes
         }
     }
 }
+
+test "R-034 a number with a plus sign or zeros in front is read, as kotlinx does" {
+    assert decode("{\"type\":\"hello\",\"version\":+3,\"session\":\"+03\"}") == .Some(.Hello { version: 3, session: "+03" })
+    assert decode("{\"type\":\"start\",\"turn\": 007}") == .Some(.Start { turn: 7 })
+    assert decode("{\"type\":\"start\",\"turn\":0}") == .Some(.Start { turn: 0 })
+    assert decode("{\"type\":\"start\",\"turn\":+}") is .None
+}
+
+test "R-036 a raw line break in a string is read, as kotlinx does" {
+    assert decode("{\"type\":\"select\",\"id\":\"a\nb\"}") == .Some(.Select { id: "a\nb" })
+}
