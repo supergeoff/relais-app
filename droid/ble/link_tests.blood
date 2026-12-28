@@ -158,7 +158,7 @@ priv fn tell(mut r: Run, move out: Vec<Out>) {
             .Receive { .. } => r.said.push("receive")
             .Voice { turn, .. } => r.said.push("voice $turn")
             .After { ms, id } => r.timers.push((id, ms))
-            .Ended => r.said.push("ended")
+            .Ended { failed } => r.said.push(if failed { "failed" } else { "ended" })
             .Problem { text } => r.said.push("problem ${text ?? ""}")
             .Post { id } => r.posts.push(id)
             .ClearProblem { text } => r.cleared.push(text.clone())
@@ -509,7 +509,7 @@ test "A-142 the search lasts 30 seconds" {
         assert r.l.associating()
         fire(mut r, 30000)
         assert Rig.calls().contains("stop_scan 1")
-        assert told(mut r) == ["problem Badge introuvable.", "status LinkStatus.NoBadge", "ended"]
+        assert told(mut r) == ["problem Badge introuvable.", "status LinkStatus.NoBadge", "failed"]
     }
 }
 
@@ -633,7 +633,7 @@ test "A-151 a failed association shows its reason, keeps it without the point, a
         associate_link(mut r)
         let _ = told(mut r)
         fire(mut r, 30000)
-        assert told(mut r) == ["problem Badge introuvable.", "status LinkStatus.Waiting", "status LinkStatus.Waiting", "ended"]
+        assert told(mut r) == ["problem Badge introuvable.", "status LinkStatus.Waiting", "status LinkStatus.Waiting", "failed"]
         assert core.Settings.read().last_error == .Some(core.Said { at_ms: 1000, text: "Badge introuvable" })
         fire(mut r, 5000)
         assert Rig.calls().contains("connect $OTHER 0 auto")
@@ -971,7 +971,7 @@ test "A-142 A-149 without a scanner nothing is said to be searched" {
         let r = new_run()
         Rig.set("scanner", false)
         associate_link(mut r)
-        assert told(mut r) == ["problem Active le Bluetooth.", "status LinkStatus.NoBadge", "ended"]
+        assert told(mut r) == ["problem Active le Bluetooth.", "status LinkStatus.NoBadge", "failed"]
     }
 }
 
@@ -983,5 +983,31 @@ test "A-142 a search that cannot be stopped is let go" {
         stop_link(mut r)
         let calls = Rig.calls()
         assert calls.contains("drop_scan 1") && !calls.contains("stop_scan 1")
+    }
+}
+
+test "A-145 a pairing gone since the search is not waited for" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        Rig.set("paired", false)
+        scanned(mut r)
+        let calls = Rig.calls()
+        assert calls.contains("connect $BADGE 77 now") && !calls.contains("remove_bond $BADGE")
+    }
+}
+
+test "A-155 an answer that is not of the operation under way does not end it" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        saved()
+        open_link(mut r)
+        step(mut r, state_of(r, 1, 0, 2))
+        step(mut r, .Services { connection: 1, status: 0 })
+        step(mut r, .Written { connection: 1, status: 0 })
+        assert !Rig.calls().contains("discover")
+        step(mut r, .Mtu { connection: 1, mtu: 247, status: 0 })
+        assert Rig.calls().contains("discover")
+        step(mut r, .Mtu { connection: 1, mtu: 247, status: 0 })
+        assert Rig.calls().is_empty()
     }
 }

@@ -83,7 +83,7 @@ http POST /api/v1/auths/sessions/requests {"name":"Pixel é","redirect_uri":"htt
 ! server_error 200
 == begin_short_id
 http POST /api/v1/auths/sessions/requests {"name":"Pixel é","redirect_uri":"http://127.0.0.1:<port>/callback","state":"AgkQFx4lLDM6QUhPVl1ka3J5gIeOlZyjqrG4v8bN1Ns","code_challenge":"VyPBtyVuugUHgdQvfU_ZYgHEt112c7GoL_vLptwuHCM"}
-= <server>/auth/sessions/1-1-1-1-1
+! server_error 200
 closed
 == address_0
 ! sign_in BAD_ADDRESS

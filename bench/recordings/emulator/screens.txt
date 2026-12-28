@@ -75,7 +75,7 @@ Ann
 Conversation
 [ ] Modèle / Celui de mon compte
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 (x) Bip, Badge
 ( ) Bip, Téléphone
@@ -100,7 +100,7 @@ Modèle des nouvelles conversations
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 (x) Bip, Badge
 ( ) Bip, Téléphone
@@ -123,7 +123,7 @@ Appareil de sortie
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 (x) Bip, Badge
 ( ) Bip, Téléphone
@@ -143,7 +143,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 (x) Bip, Badge
 ( ) Bip, Téléphone
@@ -163,7 +163,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 (x) Bip, Aucun
 ( ) Bip, Badge
 ( ) Bip, Téléphone
@@ -183,7 +183,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 (x) Bip, Badge
 ( ) Bip, Téléphone
@@ -203,7 +203,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone
@@ -224,7 +224,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone
@@ -245,7 +245,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone
@@ -266,7 +266,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone
@@ -287,7 +287,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone
@@ -308,7 +308,7 @@ Sans activité de ta part
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone
@@ -380,7 +380,7 @@ Vérifiée avec RELAIS
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 ( ) Bip, Badge
 (x) Bip, Téléphone

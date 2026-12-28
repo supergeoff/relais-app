@@ -1962,7 +1962,7 @@ test "R-263 a work whose server is gone fails for want of network" {
     }
 }
 
-test "R-263 a work that the model stopped is cancelled" {
+test "R-263 a work that could not be stopped gives its answer" {
     provide { Fake.Memory, webui.Memory.Live("en-US") } {
         let r = rig()
         let (a, w) = r.working("one", "call-1")
@@ -1971,9 +1971,9 @@ test "R-263 a work that the model stopped is cancelled" {
         let _ = r.working("two", "call-2")
         Fake.finish(w, "Late.")
         r.pass(3000)
-        assert r.failures(a) == [.ModelFailed]
-        assert r.answers_of(a).is_empty()
-        assert r.results() == ["call-2 failed", "call-1 cancelled"]
+        assert r.failures(a).is_empty()
+        assert r.answers_of(a) == ["Late."]
+        assert r.results() == ["call-2 failed", "call-1 completed"]
     }
 }
 

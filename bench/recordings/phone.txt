@@ -1157,6 +1157,7 @@ badge {"type":"speaking","turn":1,"on":true}
 play 48000:810efd6d3c240925
 > send
 badge {"type":"call_closed","turn":1}
+badge {"type":"speaking","turn":1,"on":false}
 badge {"type":"conversations","items":[{"id":"chat1","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Pourquoi ?"},{"mine":false,"text":"dit"}]}
 cue CANCELLED

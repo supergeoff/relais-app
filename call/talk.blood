@@ -503,6 +503,20 @@ fn last_message(chat_id: str, message_id: str) -> Option<std.json.Value> needs {
 /// True once the server shows the answers of the chat stopped.
 fn stopped(chat_id: str) -> bool needs { webui.Web } fails { net.Problem } {
     let .Some(stop) = webui.cancel(chat_id)? else { return false }
+    match try confirmed(stop) {
+        .Ok(true) => true
+        .Ok(_) => {
+            stop.give_up()
+            false
+        }
+        .Err(problem) => {
+            stop.give_up()
+            fail problem
+        }
+    }
+}
+
+fn confirmed(stop: webui.Cancelling) -> bool needs { webui.Web } fails { net.Problem } {
     loop {
         match try stop.settled() {
             .Ok(settled) => if settled { return true }

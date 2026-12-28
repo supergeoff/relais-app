@@ -208,7 +208,7 @@ test "A-098 A-100 the service stops with the last start once nothing justifies i
         let out = serve(mut s, .Refresh, inputs())
         assert out[out.len() - 1] == .Stop { instance: 1, start_id: 5 }
         // Stopped, it is not looked at again.
-        assert serve(mut s, .Ended { instance: 1 }, inputs()).is_empty()
+        assert serve(mut s, .Ended { instance: 1, failed: false }, inputs()).is_empty()
     }
 }
 
@@ -250,7 +250,7 @@ test "A-102 a service that ends says nothing of its successor" {
         let _ = serve(mut s, .Link { instance: 2, status: .Connecting }, inputs())
         assert serve(mut s, .Link { instance: 1, status: .Off }, inputs()).is_empty()
         assert s.status == .Connecting
-        assert serve(mut s, .Ended { instance: 1 }, inputs()).is_empty()
+        assert serve(mut s, .Ended { instance: 1, failed: false }, inputs()).is_empty()
         // Its end neither stops the watch nor the new link.
         assert serve(mut s, .Destroyed { instance: 1 }, inputs()) == [link_order(1, .Destroy)]
         assert serve(mut s, .Destroyed { instance: 2 }, inputs()) == [.Watch { on: false }, link_order(2, .Destroy)]
@@ -494,7 +494,7 @@ test "A-100 the end of a link stops the service with its last start" {
         let s = foreground()
         let _ = start(mut s, 1, .Plain, 9, inputs())
         core.set(.LinkOn { on: false })
-        assert serve(mut s, .Ended { instance: 1 }, inputs()) == [.Watch { on: false }, .Stop { instance: 1, start_id: 9 }]
+        assert serve(mut s, .Ended { instance: 1, failed: false }, inputs()) == [.Watch { on: false }, .Stop { instance: 1, start_id: 9 }]
     }
 }
 
@@ -542,5 +542,33 @@ test "A-112 without the permission and without a wanted badge nothing is said" {
         denied.allowed = false
         let _ = serve(mut s, .Refresh, denied)
         assert s.problem.is_none() && s.status == .NoBadge
+    }
+}
+
+test "A-113 a failed association gives its switch back, one that ends well keeps it on" {
+    for failed in [true, false] {
+        provide { PagePrefs } {
+            associated()
+            core.set(.LinkOn { on: false })
+            let s = Service.new()
+            let _ = serve(mut s, .Associate, inputs())
+            let _ = start(mut s, 1, .Associate, 1, inputs())
+            assert core.Settings.read().link_on
+            let _ = serve(mut s, .Ended { instance: 1, failed }, inputs())
+            assert core.Settings.read().link_on == !failed
+        }
+    }
+}
+
+test "A-113 the switch comes back even when the state told first already ended the service" {
+    provide { PagePrefs } {
+        core.set(.LinkOn { on: false })
+        let s = Service.new()
+        let _ = serve(mut s, .Associate, inputs())
+        let _ = start(mut s, 1, .Associate, 1, inputs())
+        let _ = serve(mut s, .Link { instance: 1, status: .NoBadge }, inputs())
+        assert s.running.is_none()
+        let _ = serve(mut s, .Ended { instance: 1, failed: true }, inputs())
+        assert !core.Settings.read().link_on
     }
 }

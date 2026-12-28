@@ -149,7 +149,8 @@ pub fn VoiceDecoder.decode(mut d: VoiceDecoder, frame: VoiceFrame) -> Vec<u8> {
     // Half the range and more is a frame from behind, not a loss.
     let lost = if same_take && gap < 0x8000 { std.num.min(gap, MAX_LOST) } else { 0 }
     d.turn = .Some(frame.turn)
-    d.next = frame.seq.wrapping_add(1) & 0xFFFF
+    // A late frame must not make those already heard expected again.
+    if !same_take || gap < 0x8000 { d.next = frame.seq.wrapping_add(1) & 0xFFFF }
     let pcm: Vec<u8> = Vec.filled(lost.to_u64() * BLOCK_SAMPLES * 2, 0u8)
     let codec = Adpcm { predictor: frame.predictor, index: frame.index }
     for sample in codec.decode(frame.data) {

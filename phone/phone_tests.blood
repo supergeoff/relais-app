@@ -1409,3 +1409,29 @@ test "R-320 a date far in the past is still listed" {
         assert r.phone.list.len() == 1
     }
 }
+
+test "R-288 the call that survives a lost link closes once idle" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        ready(mut r)
+        from_server(mut r, "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"i1\"}")
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Lost { link: 1 })
+        pass(mut r, 10600)
+        assert r.phone.mic is .None
+        assert r.hung.is_empty()
+        transcribed(mut r, "i1", "Why?")
+        serve(mut r)
+        voice(mut r, 1, "Because.")
+        voice_done(mut r, 1)
+        Device.hear_all()
+        give(mut r, .SpeakerIdle)
+        serve(mut r)
+        for i in 0..4 {
+            from_server(mut r, "{\"type\":\"bridge.pong\"}")
+            pass(mut r, 9000)
+        }
+        assert r.hung == r.opened
+    }
+}

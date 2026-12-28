@@ -280,7 +280,7 @@ pub fn run(job: Job) -> Done needs { webui.Web } {
 }
 
 priv fn catch_up_job(since: i64) -> Done needs { webui.Web } {
-    let recent = (try webui.recent(phone.LISTED)).ok()
+    let recent = (try webui.recent_since(phone.LISTED, since)).ok()
     let chats: Vec<Fetched> = []
     let complete = true
     if recent is .Some(list) {

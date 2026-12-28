@@ -170,10 +170,10 @@ test "A-216 talking ends after a minute and sends nothing" {
     let _ = chunk(mut r)
     assert r.trial.state is .Talking
     r.now = 60000
-    assert chunk(mut r) == ["audio 1 1280", "close mic", "receive ${link.ToPhone.Mute { turn: 1 }}", "receive ${link.ToPhone.Discard { turn: 1 }}", "leave"]
-    assert r.trial.state == .Idle
+    assert chunk(mut r) == ["audio 1 1280", "close mic", "receive ${link.ToPhone.Mute { turn: 1 }}", "receive ${link.ToPhone.Discard { turn: 1 }}", "leave", "failed Une phrase d'essai dure une minute au plus."]
+    assert r.trial.state == .Failed { text: "Une phrase d'essai dure une minute au plus." }
     assert closed(mut r).is_empty()
-    assert r.failures.is_empty()
+    assert r.failures == ["Une phrase d'essai dure une minute au plus."]
 }
 
 test "A-211 A-215 A-223 a microphone that does not open is said" {

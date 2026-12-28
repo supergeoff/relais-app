@@ -937,7 +937,7 @@
 0 http GET /api/v1/users/user/settings
 0 http POST /api/v1/system_model/title/completions {"model":"m","messages":[{"role":"user","content":"Une question Une question Une question Une question Une question Une question Une question Une question Une question Une question Une question Une question "}],"chat_id":"c"}
 0 http GET /api/v1/chats/c
-0 http POST /api/v1/chats/c {"chat":{"title":"Une question Une question Une question Une question Une question Une question Une question Une quest"}}
+0 http POST /api/v1/chats/c {"chat":{"title":"L'été"}}
 0 = kotlin.Unit
 == title_changed
 0 http GET /api/v1/users/user/settings

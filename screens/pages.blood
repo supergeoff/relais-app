@@ -235,7 +235,7 @@ fn conversation_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenMode
         line(mut v, k, "model", "Modèle", .Some(move name), .Chevron, .Some(.Sheet { sheet: .Some(.Model) }))
         divider(mut v, k, 1u64)
         let beep: u64 = match model.beep { .None => 0u64, .Badge => 1u64, .Phone => 2u64 }
-        choices(mut v, k, "beep", "Bip", "Petits sons quand tu parles, envoies ou annules",
+        choices(mut v, k, "beep", "Bip", "Petits sons de tes gestes et des alertes",
             ["Aucun", "Badge", PHONE], .Some(beep), { i => .Beep {
                 beep: if i == 0u64 { .None } else if i == 1u64 { .Badge } else { .Phone },
             } })

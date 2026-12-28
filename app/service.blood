@@ -99,7 +99,8 @@ pub enum ServiceEvent {
     TryLink { bluetooth_on: bool }
     /// What the link of an instance says.
     Link { instance: u64, status: core.LinkStatus }
-    Ended { instance: u64 }
+    /// `failed` when no badge was associated though one was asked for.
+    Ended { instance: u64, failed: bool }
     Problem { text: Option<str> }
     ClearProblem { text: str }
     Test { result: core.LinkTest }
@@ -216,7 +217,11 @@ pub fn Service.step(mut s: Service, move event: ServiceEvent, now: ServiceInputs
                 evaluate(mut s, instance, now.associating, now, mut out)
             }
         }
-        .Ended { instance } => evaluate(mut s, instance, now.associating, now, mut out)
+        .Ended { instance, failed } => {
+            // As when it is cancelled: the switch goes back to what it was.
+            if failed && (s.running.is_none() || s.running == .Some(instance)) { core.set(.LinkOn { on: s.link_was_on }) }
+            evaluate(mut s, instance, now.associating, now, mut out)
+        }
         .Problem { text } => s.problem = move text
         .ClearProblem { text } => clear_problem(mut s, text)
         .Test { result } => s.link_test = move result

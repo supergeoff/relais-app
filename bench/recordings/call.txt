@@ -869,6 +869,55 @@ cmd0 append 1920:c9d78072148dbd6e
 cmd0 append 1920:873b3d11c8c31bac
 cmd0 append 1920:3683fd4b9d042e4d
 cmd0 append 1920:8d4f92bf98c84cd9
+cmd0 append 1920:109e4b514c1063d5
+cmd0 append 1920:dafef0e6acba8423
+cmd0 append 1920:472fe7870592ca45
+cmd0 append 1920:0e1a40f43002c032
+cmd0 append 1920:ad3a4da59529bf90
+cmd0 append 1920:b9db929aea0d3026
+cmd0 append 1920:28616e6352fc55d3
+cmd0 append 1920:ffd40c09593eedd8
+cmd0 append 1920:2f42321ac7eaea52
+cmd0 append 1920:7ebbf999bbd2870c
+cmd0 append 1920:44c7f1a9e52a9825
+cmd0 append 1920:7763032c3ac1fa63
+cmd0 append 1920:8d23cfb42eb40811
+cmd0 append 1920:3ef35ccee3124977
+cmd0 append 1920:818b3e85defe8587
+cmd0 append 1920:98f299954afb60ad
+cmd0 append 1920:33a22a770e5ea016
+cmd0 append 1920:58ce527767610d6c
+cmd0 append 1920:e1ba29388b678394
+cmd0 append 1920:a06b8c125d8532b3
+cmd0 append 1920:6ab95eb798cb047b
+cmd0 append 1920:f8a5078e015bd6ed
+cmd0 append 1920:a1bd04eecee0e347
+cmd0 append 1920:a4fecadca923db83
+cmd0 append 1920:ca5b4fc596fb64e2
+cmd0 append 1920:eaad74424c01fa44
+cmd0 append 1920:597ff01f8d33c4c3
+cmd0 append 1920:24984592041501f6
+cmd0 append 1920:a9a94f8584dccb49
+cmd0 append 1920:c481a7026f14b819
+cmd0 append 1920:087b591d588a1851
+cmd0 append 1920:e553928da8c3c2a1
+cmd0 append 1920:0f7ca2b77c7d9bf7
+cmd0 append 1920:55b762188a35f8d3
+cmd0 append 1920:76f0e92df5601650
+cmd0 append 1920:58e34c95f046d018
+cmd0 append 1920:a08894e173e47bfb
+cmd0 append 1920:0402f3d8b845e512
+cmd0 append 1920:6228675a7393adb0
+cmd0 append 1920:b778cc449d36db79
+cmd0 append 1920:813b935a77fcaaa5
+cmd0 append 1920:549b43e3708f95f8
+cmd0 append 1920:7a2ed5cfbf545fdd
+cmd0 append 1920:1404c94459c7e6af
+cmd0 append 1920:881e5e6c2a6f2a02
+cmd0 append 1920:b6bff8bc04e15113
+cmd0 append 1920:534ce0a19d9b0d90
+cmd0 append 1920:6e82dba352e060c2
+cmd0 append 1920:6e332fe0d5bfc616
 0 opened "voice-model" "voice"
 > hear
 0 received "input_audio_buffer.speech_started"
@@ -888,7 +937,7 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 > pass
-800 take=unavailable
+800 take=understood "début" "a"
 == segments
 > take
 0 open
@@ -1518,8 +1567,6 @@ cmd0 append 9600:1679c52cd5075125
 800 take=understood "Bonjour" "a"
 > jump
 > pass
-bridge0 closed
-1600 closed bridge null null NETWORK
 == jump_back
 > take
 0 open
@@ -1551,6 +1598,12 @@ cmd0 append 9600:1679c52cd5075125
 800 take=understood "Bonjour" "a"
 > jump
 > pass
+cmd0 {"type":"bridge.ping"}
+cmd0 {"type":"bridge.ping"}
+cmd0 {"type":"bridge.ping"}
+10000 received "bridge.pong"
+20000 received "bridge.pong"
+30000 received "bridge.pong"
 == context
 > context
 > take

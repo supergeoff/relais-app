@@ -175,7 +175,7 @@ pub fn Link.cancel_association(mut l: Link, now_ms: i64, mut out: Vec<Out>) need
     close_gatt(mut l, now_ms, mut out)
     out.push(.Problem { text: .None })
     open(mut l, now_ms, mut out)
-    out.push(.Ended)
+    out.push(.Ended { failed: false })
 }
 
 /// Ends the link, then removes the pairing.
@@ -206,11 +206,16 @@ priv fn handle(mut l: Link, move event: Event, now_ms: i64, mut out: Vec<Out>) n
         .Mtu { connection, mtu, status } => {
             if is_current(l, connection) {
                 if status == 0 { l.session.mtu(mtu.to_u64()) }
-                finished(mut l, status, now_ms, mut out)
+                // The badge may ask for it by itself, during another operation.
+                if l.current is .Some(.Mtu) { finished(mut l, status, now_ms, mut out) }
             }
         }
-        .Services { connection, status } | .Written { connection, status } => {
-            if is_current(l, connection) { finished(mut l, status, now_ms, mut out) }
+        .Services { connection, status } => {
+            if is_current(l, connection) && l.current is .Some(.Discover) { finished(mut l, status, now_ms, mut out) }
+        }
+        .Written { connection, status } => {
+            let other = l.current is .Some(.Mtu) || l.current is .Some(.Discover)
+            if is_current(l, connection) && !other { finished(mut l, status, now_ms, mut out) }
         }
         .Changed { connection, uuid, value } => {
             if is_current(l, connection) { received(mut l, uuid, value, now_ms, mut out) }
@@ -334,7 +339,7 @@ priv fn timer(mut l: Link, id: u64, now_ms: i64, mut out: Vec<Out>) needs { Radi
     } else if l.test_timer == due {
         l.test_timer = .None
         let said: Vec<Out> = []
-        l.session.tick(now_ms, mut said)
+        l.session.expire_test(mut said)
         relay(mut l, move said, mut out)
     } else if l.op_timer == due {
         l.op_timer = .None
@@ -393,7 +398,7 @@ priv fn stop(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Pr
     close_gatt(mut l, now_ms, mut out)
     Radio.release(.Retry)
     idle(mut out)
-    if was_associating { out.push(.Ended) }
+    if was_associating { out.push(.Ended { failed: false }) }
 }
 
 priv fn end_test(mut l: Link, reason: str, mut out: Vec<Out>) needs { Radio } {
@@ -434,6 +439,11 @@ priv fn found(mut l: Link, scan: u64, address: str, device: u64, now_ms: i64, mu
     // Android keeps its pairing when the badge loses its own, and encryption then fails for ever: the old one is
     // removed before pairing.
     if Radio.bond_state(address, device) != BOND_BONDED {
+        connect(mut l, address, false, now_ms, mut out)
+        return
+    }
+    if !Radio.bonded(address) {
+        // Gone meanwhile: nothing would announce it any more.
         connect(mut l, address, false, now_ms, mut out)
         return
     }
@@ -504,7 +514,7 @@ priv fn association_failed(mut l: Link, reason: str, now_ms: i64, mut out: Vec<O
     idle(mut out)
     // The badge associated before, if any.
     if core.wants_link(core.Settings.read()) { restart_later(mut l, now_ms, mut out) }
-    out.push(.Ended)
+    out.push(.Ended { failed: true })
 }
 
 priv fn report(reason: str, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs } {
@@ -513,6 +523,7 @@ priv fn report(reason: str, now_ms: i64, mut out: Vec<Out>) needs { core.Prefs }
 }
 
 priv fn needs_repair(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    let associating = l.associating
     core.set(.NeedsRepair { needed: true })
     if l.associating { report(core.REPAIR_TEXT[0..core.REPAIR_TEXT.len() - 1].clone(), now_ms, mut out) }
     end_test(mut l, core.REPAIR_TEXT, mut out)
@@ -522,7 +533,7 @@ priv fn needs_repair(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio,
     l.bond_timer = .None
     close_gatt(mut l, now_ms, mut out)
     idle(mut out)
-    out.push(.Ended)
+    out.push(.Ended { failed: associating })
 }
 
 /// Insufficient authentication or encryption, missing key, MIC failure.
@@ -732,7 +743,7 @@ priv fn keep_badge(mut l: Link, mut out: Vec<Out>) needs { core.Prefs } {
     core.set(.NeedsRepair { needed: false })
     l.associating = false
     out.push(.Problem { text: .None })
-    out.push(.Ended)
+    out.push(.Ended { failed: false })
 }
 
 priv fn fail_queue(mut l: Link, code: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {

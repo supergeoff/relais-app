@@ -22,7 +22,7 @@ Vérifiée avec RELAIS
 Conversation
 [ ] Modèle / modele-banc
 Bip
-Petits sons quand tu parles, envoies ou annules
+Petits sons de tes gestes et des alertes
 ( ) Bip, Aucun
 (x) Bip, Badge
 ( ) Bip, Téléphone

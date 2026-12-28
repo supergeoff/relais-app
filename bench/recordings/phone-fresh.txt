@@ -3465,14 +3465,14 @@ notify "f2" null
 > if_open
 cmd2 {"type":"bridge.result","call_id":"f-r3","status":"cancelled","answer":"This input has already been delegated."}
 > pass
-@ 42260
-badge {"type":"call_closed","turn":4}
-bridge2 closed
 > send
 stop
 > send
 badge {"type":"current","id":null,"title":"Nouvelle conversation"}
 badge {"type":"messages","items":[]}
+badge {"type":"call_closed","turn":4}
+cmd2 {"type":"response.cancel","response_id":"r3"}
+bridge2 closed
 stop
 > send
 > send
@@ -3503,6 +3503,8 @@ http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 delays 0
 @ 42720
 http GET /api/v1/chats/chat4
+@ 43620
+http GET /api/v1/chats/chat4
 > send
 cue OPEN
 > pass
@@ -3514,6 +3516,8 @@ cue SENT
 > block
 > live
 > pass
+@ 44520
+http GET /api/v1/chats/chat4
 @ 44620
 badge {"type":"alert_result","id":"a1","outcome":"failed"}
 cmd3 append 1920:19a43e8f66e9f739
@@ -3531,7 +3535,7 @@ cmd3 append 9600:1679c52cd5075125
 cmd3 append 9600:1679c52cd5075125
 http GET /api/v1/chats/b2
 delays 1
-@ 44920
+@ 45420
 http GET /api/v1/chats/chat4
 @ 45620
 badge {"type":"alert","id":"a3","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":2,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
@@ -3542,6 +3546,8 @@ delays 0
 badge {"type":"call_closed","turn":6}
 badge {"type":"alert_result","id":"a3","outcome":"not_understood"}
 bridge3 closed
+@ 46320
+http GET /api/v1/chats/chat4
 > send
 badge {"type":"alert","id":"a3","title":"Seeded","sound":false,"ask":{"kind":"question","index":1,"count":2,"text":"Où ?","choices":[{"label":"Ici","detail":"d Ici"},{"label":"Là-bas","detail":"d Là-bas"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a3","kind":"question","title":"Seeded","text":"Où ?"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":2}
@@ -3554,17 +3560,21 @@ badge {"type":"waiting","items":[{"id":"a3","kind":"question","title":"Seeded","
 > pass
 @ 46580
 cue ALERT
-@ 47080
+@ 47280
 http GET /api/v1/chats/chat4
 > if_open
 > if_open
 > if_open
 > pass
-@ 49380
+@ 48180
+http GET /api/v1/chats/chat4
+@ 49080
 http GET /api/v1/chats/chat4
 > block
 > live
 > pass
+@ 49980
+http GET /api/v1/chats/chat4
 @ 50180
 badge {"type":"alert_gone","id":"a3"}
 badge {"type":"waiting","items":[{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":1}
@@ -3574,6 +3584,8 @@ http GET /api/v1/chats/b2
 > send
 badge {"type":"alert_result","id":"a4","outcome":"already_handled"}
 > pass
+@ 50880
+http GET /api/v1/chats/chat4
 > send
 stop
 > fail_open
@@ -3593,31 +3605,38 @@ bridge4 closed
 @ 51480
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/c2
-@ 51580
-http GET /api/v1/chats/chat4
 @ 51680
 badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Hier"},{"id":"f2","title":"Seeded","when":"Hier"},{"id":"f1","title":"Seeded","when":"Hier"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"}]}
 http GET /api/v1/chats/c2
+@ 51780
+http GET /api/v1/chats/chat4
+@ 52680
+http GET /api/v1/chats/chat4
 @ 53280
 bridge5 opened
 bridge5 closed
+@ 53680
+http GET /api/v1/chats/chat4
 > audio
 > if_open
 > send
 cue SENT
 > pass
-@ 53780
-http GET /api/v1/chats/chat4
 > played
 > answered
 > live
 delays 1
 > pass
-@ 55980
+@ 54580
+http GET /api/v1/chats/chat4
+@ 55480
+http GET /api/v1/chats/chat4
+@ 56380
 http GET /api/v1/chats/chat4
 @ 57280
 bridge6 opened
+http GET /api/v1/chats/chat4
 @ 57380
 badge {"type":"call_closed","turn":7}
 bridge6 closed
@@ -3625,9 +3644,15 @@ bridge6 closed
 badge {"type":"failed","turn":7,"failure":"no_network"}
 @ 58180
 http GET /api/v1/chats/chat4
-@ 60380
+@ 59080
 http GET /api/v1/chats/chat4
-@ 62580
+@ 59980
+http GET /api/v1/chats/chat4
+@ 60880
+http GET /api/v1/chats/chat4
+@ 61880
+http GET /api/v1/chats/chat4
+@ 62780
 http GET /api/v1/chats/chat4
 @ 64180
 delays 0
@@ -3637,7 +3662,7 @@ http GET /api/v1/chats/c1
 seen 1798027254
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 delays 1
-@ 64780
+@ 64980
 http GET /api/v1/chats/chat4
 > fail
 > pass
@@ -3647,7 +3672,7 @@ badge {"type":"waiting","items":[{"id":"a4","kind":"message","title":"Seeded","t
 cue ALERT
 notify "c1" Message "Seeded" "fin 5"
 delays 0
-@ 66980
+@ 67180
 http GET /api/v1/chats/chat4
 > unfail
 > fail
@@ -3670,7 +3695,7 @@ cue OPEN
 > audio
 > if_open
 > pass
-@ 69240
+@ 69340
 http GET /api/v1/chats/chat4
 > send
 cue SENT
@@ -3679,10 +3704,10 @@ cue SENT
 bridge8 opened
 @ 70540
 bridge8 closed
-@ 71440
-http GET /api/v1/chats/chat4
 > pass
-@ 73640
+@ 71640
+http GET /api/v1/chats/chat4
+@ 73840
 http GET /api/v1/chats/chat4
 > spoken
 > pass
@@ -3693,27 +3718,27 @@ bridge9 closed
 @ 74740
 badge {"type":"failed","turn":8,"failure":"no_network"}
 badge {"type":"failed","turn":9,"failure":"no_network"}
-@ 75840
+@ 76040
 http GET /api/v1/chats/chat4
-@ 78040
+@ 78240
 http GET /api/v1/chats/chat4
-@ 80340
+@ 80440
 http GET /api/v1/chats/chat4
-@ 82540
+@ 82640
 http GET /api/v1/chats/chat4
-@ 84740
+@ 84840
 http GET /api/v1/chats/chat4
-@ 86940
+@ 87040
 http GET /api/v1/chats/chat4
-@ 89140
+@ 89240
 http GET /api/v1/chats/chat4
-@ 91340
+@ 91540
 http GET /api/v1/chats/chat4
-@ 93540
+@ 93740
 http GET /api/v1/chats/chat4
-@ 95740
+@ 95940
 http GET /api/v1/chats/chat4
-@ 97940
+@ 98140
 http GET /api/v1/chats/chat4
 == a9
 > seed
@@ -9860,8 +9885,10 @@ http GET /api/v1/chats/f1
 > sleep
 > send
 > pass
+@ 39420
+badge {"type":"call_closed","turn":6}
+bridge3 closed
 @ 39620
-cmd3 {"type":"bridge.ping"}
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 @ 39820
 badge {"type":"conversations","items":[{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
@@ -9869,31 +9896,36 @@ badge {"type":"messages","items":[{"mine":true,"text":"Q"},{"mine":false,"text":
 http GET /api/v1/chats/f1
 > send
 cue OPEN
+bridge4 opened
 > pass
 > audio
-cmd3 append 1920:0029c419d59941cd
-cmd3 append 1920:71ef096ef5abc5a7
-cmd3 append 1920:a517476203bbe93b
-cmd3 append 1920:35d5f35cb3281fc3
 > if_open
 > send
 cue SENT
-cmd3 append 1918:78b273c740d6f56b
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
 > send
 cue OPEN
 > audio
 > if_open
 > pass
+@ 40440
+cmd4 {"type":"bridge.context","messages":[{"role":"user","content":"Q"},{"role":"assistant","content":"[Chat model; message_id=m-f1; state=completed]\nun"}]}
+cmd4 append 1920:0029c419d59941cd
+cmd4 append 1920:71ef096ef5abc5a7
+cmd4 append 1920:a517476203bbe93b
+cmd4 append 1920:35d5f35cb3281fc3
+cmd4 append 1918:78b273c740d6f56b
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+@ 40640
+http GET /api/v1/chats/f1
 > send
 badge {"type":"current","id":"b1","title":"Nouvelle conversation"}
 badge {"type":"messages","items":[]}
@@ -9910,23 +9942,23 @@ http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 @ 41240
 badge {"type":"alert_result","id":"a2","outcome":"already_handled"}
-cmd3 append 1920:8935646aeb3d9bf2
-cmd3 append 1920:7de6763eea4f1893
-cmd3 append 1920:c2a21e31a08fbf3f
-cmd3 append 1920:d8a1c964e51e9ec8
-cmd3 append 1918:cdc4f873eaeb680e
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-bridge3 closed
-bridge4 opened
+cmd4 append 1920:8935646aeb3d9bf2
+cmd4 append 1920:7de6763eea4f1893
+cmd4 append 1920:c2a21e31a08fbf3f
+cmd4 append 1920:d8a1c964e51e9ec8
+cmd4 append 1918:cdc4f873eaeb680e
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+bridge4 closed
+bridge5 opened
 @ 41340
 badge {"type":"conversations","items":[{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"}]}
@@ -9939,8 +9971,8 @@ http GET /api/v1/chats/c1
 @ 41840
 http GET /api/v1/chats/c1
 > audio
-cmd4 append 1920:03683ebeaf74c880
-cmd4 append 1920:be62406373fe64a1
+cmd5 append 1920:03683ebeaf74c880
+cmd5 append 1920:be62406373fe64a1
 > if_open
 > pass
 > if_open
@@ -9952,56 +9984,56 @@ cmd4 append 1920:be62406373fe64a1
 cue OPEN
 > pass
 > audio
-cmd4 append 1920:dd7b0723edeb218c
-cmd4 append 1920:c53d632c0ff6dbb3
-cmd4 append 1920:a0923f30a66d9d04
-cmd4 append 1920:98a531d3502c0777
+cmd5 append 1920:dd7b0723edeb218c
+cmd5 append 1920:c53d632c0ff6dbb3
+cmd5 append 1920:a0923f30a66d9d04
+cmd5 append 1920:98a531d3502c0777
 > if_open
 > send
 cue SENT
-cmd4 append 1918:ea1e122c4f22d5d0
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
-cmd4 append 9600:1679c52cd5075125
+cmd5 append 1918:ea1e122c4f22d5d0
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
+cmd5 append 9600:1679c52cd5075125
 > send
 badge {"type":"call_closed","turn":10}
 cue CANCELLED
-bridge4 closed
+bridge5 closed
 > pass
 @ 43620
 http GET /api/v1/chats/c1
 > send
 cue OPEN
-bridge5 opened
+bridge6 opened
 > pass
 @ 46520
-cmd5 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"}]}
+cmd6 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"}]}
 @ 46720
 http GET /api/v1/chats/c1
 > audio
-cmd5 append 1920:1dd08050c10d3e16
-cmd5 append 1920:fca8c00ad789a067
+cmd6 append 1920:1dd08050c10d3e16
+cmd6 append 1920:fca8c00ad789a067
 > if_open
 > send
 cue SENT
-cmd5 append 958:b824a49ad6c55e52
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
-cmd5 append 9600:1679c52cd5075125
+cmd6 append 958:b824a49ad6c55e52
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
+cmd6 append 9600:1679c52cd5075125
 > answered
 > live
 delays 1
@@ -10013,13 +10045,13 @@ http GET /api/v1/chats/c1
 @ 48020
 http GET /api/v1/chats/c1
 @ 48220
-http POST /api/v1/chats/c1 {"chat":{"history":{"currentId":"w2","messages":{"w2":{"id":"w2","parentId":"old","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798027247,"meta":{"voice":{"call_id":"c5","input_item_id":"i9","model":"voice-model"}}}}}}}
+http POST /api/v1/chats/c1 {"chat":{"history":{"currentId":"w2","messages":{"w2":{"id":"w2","parentId":"old","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798027247,"meta":{"voice":{"call_id":"c6","input_item_id":"i9","model":"voice-model"}}}}}}}
 @ 48420
-cmd5 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"user","content":"ÉTÉ"}]}
-cmd5 {"type":"bridge.respond","item_id":"i9"}
+cmd6 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"user","content":"ÉTÉ"}]}
+cmd6 {"type":"bridge.respond","item_id":"i9"}
 http GET /api/v1/chats/c1
 @ 56520
-cmd5 {"type":"bridge.ping"}
+cmd6 {"type":"bridge.ping"}
 @ 56720
 delays 0
 @ 57020
@@ -10033,9 +10065,9 @@ notify "f1" null
 > spoken
 > pass
 @ 66520
-cmd5 {"type":"bridge.ping"}
+cmd6 {"type":"bridge.ping"}
 @ 76520
-cmd5 {"type":"bridge.ping"}
+cmd6 {"type":"bridge.ping"}
 == a26
 > seed
 > seed
@@ -10742,7 +10774,6 @@ delays 1
 delays 2
 > pass
 @ 14150
-badge {"type":"alert","id":"a2","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a2","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":2}
 notify "b1" Question "Seeded" "Quel jour ?"
 delays 1
@@ -10761,7 +10792,6 @@ cmd0 {"type":"bridge.result","call_id":"f-r2","status":"failed","answer":"This r
 > if_open
 > pass
 @ 24610
-badge {"type":"alert","id":"a3","title":"Seeded","sound":true,"ask":{"kind":"message","chat":"f2","text":"fin 1"}}
 badge {"type":"waiting","items":[{"id":"a2","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a3","kind":"message","title":"Seeded","text":"fin 1"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":3}
 notify "f2" Message "Seeded" "fin 1"
 http GET /api/v1/chats/chat4
@@ -10780,7 +10810,6 @@ notify "b1" null
 http GET /api/v1/chats/b1
 delays 1
 @ 25710
-badge {"type":"alert","id":"a4","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":true}}
 badge {"type":"waiting","items":[{"id":"a4","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a3","kind":"message","title":"Seeded","text":"fin 1"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":3}
 notify "b1" Question "Seeded" "Quel jour ?"
 delays 0
@@ -10847,7 +10876,6 @@ badge {"type":"waiting","items":[{"id":"a5","kind":"question","title":"Seeded","
 > fail
 > pass
 @ 38710
-badge {"type":"alert","id":"a5","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":3,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a5","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a3","kind":"message","title":"Seeded","text":"fin 1"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":3}
 notify "b1" Question "Seeded" "Quel jour ?"
 delays 0
@@ -10914,99 +10942,90 @@ delays 1
 > send
 > pass
 @ 45410
+badge {"type":"call_closed","turn":8}
+badge {"type":"failed","turn":4,"failure":"no_network"}
 badge {"type":"conversations","items":[{"id":"f2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Là bas !"}]}
+bridge1 closed
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/c2
+http GET /api/v1/chats/c2
+http GET /api/v1/chats/c2
 > audio
-cmd1 append 1920:dd7b0723edeb218c
-cmd1 append 1920:c53d632c0ff6dbb3
-cmd1 append 1920:a0923f30a66d9d04
-cmd1 append 1920:98a531d3502c0777
 > if_open
 > send
-cmd1 append 1918:ea1e122c4f22d5d0
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
 > pass
-@ 46310
-badge {"type":"alert_result","id":"a4","outcome":"already_handled"}
-@ 47110
-cmd1 {"type":"bridge.ping"}
+@ 45610
+badge {"type":"alert_result","id":"a4","outcome":"no_network"}
 > played
 > send
+bridge2 opened
 > pass
+@ 48430
+cmd2 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Là bas !"}]}
 > audio
-cmd1 append 1920:1dd08050c10d3e16
-cmd1 append 1920:fca8c00ad789a067
-cmd1 append 1920:35db51fed24e323c
-cmd1 append 1920:bfa6a3be41ba3038
+cmd2 append 1920:1dd08050c10d3e16
+cmd2 append 1920:fca8c00ad789a067
+cmd2 append 1920:35db51fed24e323c
+cmd2 append 1920:bfa6a3be41ba3038
 > if_open
 > send
-cmd1 append 1918:003980abfc7b190b
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd2 append 1918:003980abfc7b190b
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
 > pass
+@ 48530
+http GET /api/v1/chats/c2
 @ 49330
 badge {"type":"understood","turn":9,"text":"Là bas !"}
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/c2
 @ 49430
-badge {"type":"conversations","items":[{"id":"f2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
-badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Là bas !"}]}
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Là bas !"},{"role":"user","content":"Là bas !"}]}
-cmd1 {"type":"bridge.respond","item_id":"i8"}
+cmd2 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Là bas !"},{"role":"user","content":"Là bas !"}]}
+cmd2 {"type":"bridge.respond","item_id":"i8"}
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w2","childrenIds":[],"role":"user","content":"Là bas !","done":true,"timestamp":1798027249,"meta":{"voice":{"call_id":"c2","input_item_id":"i8","model":"voice-model"}}}}}}}
+http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w2","childrenIds":[],"role":"user","content":"Là bas !","done":true,"timestamp":1798027249,"meta":{"voice":{"call_id":"c3","input_item_id":"i8","model":"voice-model"}}}}}}}
 > send
 > audio
-cmd1 append 1920:801bd4378ae62739
-cmd1 append 1920:91c9b55a82258a24
-cmd1 append 1920:1b66a3a629d6b4be
-cmd1 append 1920:680da3809fa8a4f2
+cmd2 append 1920:801bd4378ae62739
+cmd2 append 1920:91c9b55a82258a24
+cmd2 append 1920:1b66a3a629d6b4be
+cmd2 append 1920:680da3809fa8a4f2
 > if_open
 > send
-cmd1 append 1918:c9960cca79ae3436
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd2 append 1918:c9960cca79ae3436
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
 > pass
 @ 52330
 badge {"type":"understood","turn":10,"text":"ÉTÉ"}
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/c2
 @ 52430
 badge {"type":"conversations","items":[{"id":"f2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Là bas !"},{"mine":true,"text":"Là bas !"}]}
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w5","messages":{"w5":{"id":"w5","parentId":"w4","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798027252,"meta":{"voice":{"call_id":"c2","input_item_id":"i9","model":"voice-model"}}}}}}}
+http GET /api/v1/chats/c2
+http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w5","messages":{"w5":{"id":"w5","parentId":"w4","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798027252,"meta":{"voice":{"call_id":"c3","input_item_id":"i9","model":"voice-model"}}}}}}}
 > send
 > pass
 @ 55330
@@ -11020,51 +11039,49 @@ seen 1798027245
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 delays 1
 > audio
-cmd1 append 1920:f48cc62cc91a6a6f
-cmd1 append 1920:0089e55c73687d99
-cmd1 append 1920:8aca42d90e01d62c
-cmd1 append 1920:ea0b799c66b155cc
+cmd2 append 1920:f48cc62cc91a6a6f
+cmd2 append 1920:0089e55c73687d99
+cmd2 append 1920:8aca42d90e01d62c
+cmd2 append 1920:ea0b799c66b155cc
 > if_open
 > pass
 @ 56430
-badge {"type":"alert","id":"a6","title":"Seeded","sound":true,"ask":{"kind":"message","chat":"f2","text":"fin 3"}}
 badge {"type":"waiting","items":[{"id":"a5","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a6","kind":"message","title":"Seeded","text":"fin 3"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":3}
 notify "f2" Message "Seeded" "fin 3"
 delays 0
 > if_open
-cmd1 {"type":"response.cancel","response_id":"r4"}
+cmd2 {"type":"response.cancel","response_id":"r4"}
 > if_open
 > pass
-@ 57030
-cmd1 {"type":"bridge.ping"}
 > send
 > pass
 > audio
-cmd1 append 1920:93335a3cda20e2bf
-cmd1 append 1920:7127a336187eb29b
-cmd1 append 1920:e01a858940b285e3
-cmd1 append 1920:00665ca684e42421
+cmd2 append 1920:93335a3cda20e2bf
+cmd2 append 1920:7127a336187eb29b
+cmd2 append 1920:e01a858940b285e3
+cmd2 append 1920:00665ca684e42421
 > if_open
 > send
-cmd1 append 1918:1271e8e1860338c8
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd2 append 1918:1271e8e1860338c8
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
 > pass
 @ 58430
 badge {"type":"alert_result","id":"a7","outcome":"already_handled"}
+cmd2 {"type":"bridge.ping"}
 > if_open
 > if_open
 > if_open
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Là bas !"},{"role":"user","content":"Là bas !"},{"role":"user","content":"ÉTÉ"}]}
-cmd1 {"type":"bridge.respond","item_id":"i9"}
+cmd2 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Là bas !"},{"role":"user","content":"Là bas !"},{"role":"user","content":"ÉTÉ"}]}
+cmd2 {"type":"bridge.respond","item_id":"i9"}
 > pass
 @ 59130
 http GET /api/v1/chats/c2
@@ -11074,27 +11091,27 @@ http GET /api/v1/chats/c2
 > if_open
 > pass
 > send
-cmd1 {"type":"response.cancel","response_id":"r6"}
+cmd2 {"type":"response.cancel","response_id":"r6"}
 > pass
 > audio
-cmd1 append 1920:77cfa56fd93f4473
-cmd1 append 1920:4f17d560472d8445
-cmd1 append 1920:8701c09e0aa1aaf3
-cmd1 append 1920:70d54fbc6169f295
+cmd2 append 1920:77cfa56fd93f4473
+cmd2 append 1920:4f17d560472d8445
+cmd2 append 1920:8701c09e0aa1aaf3
+cmd2 append 1920:70d54fbc6169f295
 > if_open
 > pass
 > send
-cmd1 append 1918:3fff051517cf071b
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd2 append 1918:3fff051517cf071b
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
 > pass
 > pass
 @ 60810
@@ -11112,41 +11129,41 @@ play 4800:d0549f149dd63a25
 @ 61510
 http GET /api/v1/chats/c2
 > send
-cmd1 {"type":"response.cancel","response_id":"r8"}
+cmd2 {"type":"response.cancel","response_id":"r8"}
 stop
 > audio
-cmd1 append 1920:1daece5c8be91d2b
-cmd1 append 1920:7ed40b55ecf58bdf
+cmd2 append 1920:1daece5c8be91d2b
+cmd2 append 1920:7ed40b55ecf58bdf
 > if_open
 > send
 > audio
-cmd1 append 1920:739b79a1fd4e74ae
-cmd1 append 1920:f668bafa6e6bfd11
-cmd1 append 1920:6ec615451d05ef19
-cmd1 append 1920:6c181c376def6ca1
+cmd2 append 1920:739b79a1fd4e74ae
+cmd2 append 1920:f668bafa6e6bfd11
+cmd2 append 1920:6ec615451d05ef19
+cmd2 append 1920:6c181c376def6ca1
 > if_open
 > send
-cmd1 append 1918:60c08a04353e49bc
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd2 append 1918:60c08a04353e49bc
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
+cmd2 append 9600:1679c52cd5075125
 > pass
 @ 64810
 badge {"type":"understood","turn":15,"text":"ÉTÉ"}
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w6","messages":{"w6":{"id":"w6","parentId":"w5","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798027264,"meta":{"voice":{"call_id":"c2","input_item_id":"i14","model":"voice-model"}}}}}}}
+http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w6","messages":{"w6":{"id":"w6","parentId":"w5","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798027264,"meta":{"voice":{"call_id":"c3","input_item_id":"i14","model":"voice-model"}}}}}}}
 > pass
-@ 67110
-cmd1 {"type":"bridge.ping"}
+@ 68510
+cmd2 {"type":"bridge.ping"}
 > spoken
 > pass
 == a29
@@ -13009,7 +13026,6 @@ delays 1
 @ 23700
 badge {"type":"failed","turn":6,"failure":"voice_unavailable"}
 @ 24500
-badge {"type":"alert","id":"a3","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":2,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a3","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a2","kind":"message","title":"Seeded","text":"fin 3"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":3}
 notify "b2" Question "Seeded" "Quel jour ?"
 delays 0
@@ -13063,12 +13079,10 @@ notify "b2" null
 http GET /api/v1/chats/b2
 delays 1
 @ 31840
-badge {"type":"alert","id":"a4","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a4","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a2","kind":"message","title":"Seeded","text":"fin 3"},{"id":"a1","kind":"message","title":"Seeded","text":"un"}],"count":3}
 notify "b2" Question "Seeded" "Quel jour ?"
 delays 0
 > send
-badge {"type":"alert","id":"a4","title":"Seeded","sound":false,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 > send
 badge {"type":"alert_result","id":"a5","outcome":"already_handled"}
 > pass
@@ -14511,7 +14525,6 @@ notify "b1" null
 http GET /api/v1/chats/b1
 delays 1
 > send
-badge {"type":"alert","id":"a4","title":"Seeded","sound":false,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 > pass
 @ 44100
 http GET /api/v1/chats/chat5
@@ -14520,7 +14533,6 @@ http GET /api/v1/chats/chat5
 delays 2
 > pass
 @ 44500
-badge {"type":"alert","id":"a4","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a4","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a2","kind":"question","title":"Seeded","text":"Quel jour ?"}],"count":2}
 notify "b1" Question "Seeded" "Quel jour ?"
 delays 1
@@ -14556,7 +14568,6 @@ http GET /api/v1/chats/chat5
 > pass
 > pass
 @ 56400
-badge {"type":"alert","id":"a5","title":"Seeded","sound":true,"ask":{"kind":"message","chat":"f1","text":"fin 8"}}
 badge {"type":"waiting","items":[{"id":"a4","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a2","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a5","kind":"message","title":"Seeded","text":"fin 8"}],"count":3}
 notify "f1" Message "Seeded" "fin 8"
 delays 0
@@ -16006,7 +16017,6 @@ http GET /api/v1/chats/b1
 delays 1
 > pass
 @ 77990
-badge {"type":"alert","id":"a6","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a6","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a5","kind":"message","title":"Seeded","text":"fin 2"}],"count":2}
 notify "b1" Question "Seeded" "Quel jour ?"
 delays 0
@@ -21762,7 +21772,6 @@ badge {"type":"waiting","items":[{"id":"a3","kind":"message","title":"Seeded","t
 http GET /api/v1/chats/b2
 delays 1
 @ 80210
-badge {"type":"alert","id":"a4","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":2,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a4","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a3","kind":"message","title":"Seeded","text":"fin 0"}],"count":2}
 notify "b2" Question "Seeded" "Quel jour ?"
 delays 0
@@ -22636,8 +22645,10 @@ http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w1","messages":{"w1"
 > if_open
 > pass
 @ 50960
+badge {"type":"call_closed","turn":5}
 badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"b2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Question 3 Pourquoi ?"}]}
+bridge2 closed
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
@@ -22652,103 +22663,95 @@ http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
 http GET /api/v1/chats/c2
 http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w2","messages":{"w2":{"id":"w2","parentId":"w1","childrenIds":[],"role":"assistant","content":"**Réponse** 3","done":true,"timestamp":1798027250,"meta":{"voice":{"call_id":"c3","input_item_id":"i4","model":"voice-model","speech":[{"item_id":"speech-r3","transcript":"**Réponse** 3","response_id":"r3","model":"voice-model","interrupted":false}]}},"model":"voice-model","modelName":"voice-model","modelIdx":0}}}}}
+@ 51160
+badge {"type":"failed","turn":5,"failure":"no_network"}
+> send
+cue OPEN
+bridge3 opened
+> audio
+> if_open
+> send
+cue SENT
+> pass
+@ 52160
+cmd3 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Question 3 Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 3"}]}
+cmd3 append 1920:f9f95f0398cf268f
+cmd3 append 1920:035a2359d656c0c7
+cmd3 append 958:eb0907d2b85a0933
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+http GET /api/v1/chats/c2
+> pass
+@ 52960
+badge {"type":"understood","turn":6,"text":"Pourquoi ?"}
+http GET /api/v1/chats/c2
+http GET /api/v1/chats/c2
+@ 53060
+cmd3 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Question 3 Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 3"},{"role":"user","content":"Pourquoi ?"}]}
+cmd3 {"type":"bridge.respond","item_id":"i5"}
+http GET /api/v1/chats/c2
+http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w3","messages":{"w3":{"id":"w3","parentId":"w2","childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027252,"meta":{"voice":{"call_id":"c4","input_item_id":"i5","model":"voice-model"}}}}}}}
+> send
+cue OPEN
+> pass
+> audio
+cmd3 append 1920:fa78a6d2d98d2192
+cmd3 append 1920:7ab88220a50622de
+> if_open
+> send
+cue SENT
+cmd3 append 958:3ff4ec39883e5b3a
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
 > send
 cue OPEN
 > audio
 > if_open
 > send
 cue SENT
-> pass
-> pass
-@ 52660
-badge {"type":"understood","turn":5,"text":"Pourquoi ?"}
-cmd2 append 1920:f9f95f0398cf268f
-cmd2 append 1920:035a2359d656c0c7
-cmd2 append 958:eb0907d2b85a0933
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-stop
-http GET /api/v1/chats/c2
-@ 52760
-http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w3","messages":{"w3":{"id":"w3","parentId":"w2","childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027252,"meta":{"voice":{"call_id":"c3","input_item_id":"i5","model":"voice-model"}}}}}}}
-> send
-cue OPEN
-> pass
-> audio
 > if_open
-> send
-cue SENT
-> send
-cue OPEN
-> audio
-> if_open
-> send
-cue SENT
-> if_open
+cmd3 {"type":"response.cancel","response_id":"r4"}
 > if_open
 > if_open
 > pass
 > pass
 @ 53480
 http GET /api/v1/chats/c2
-@ 54180
-badge {"type":"understood","turn":6,"text":"Pourquoi ? Question 7"}
-cmd2 append 1920:fa78a6d2d98d2192
-cmd2 append 1920:7ab88220a50622de
-cmd2 append 958:3ff4ec39883e5b3a
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-stop
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/c2
 @ 54280
-badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"b2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"}]}
-badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Question 3 Pourquoi ?"},{"mine":false,"text":"Réponse 3"},{"mine":true,"text":"Pourquoi ?"}]}
-http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"user","content":"Pourquoi ? Question 7","done":true,"timestamp":1798027254,"meta":{"voice":{"call_id":"c3","input_item_id":"i7","model":"voice-model"}}}}}}}
-@ 55680
 badge {"type":"alert_result","id":"a2","outcome":"failed"}
-cmd2 append 1920:6ee29ffdb5c7c878
-cmd2 append 1920:28b8daa1487eca0c
-cmd2 append 958:16972d60aae8a3ac
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
+cmd3 append 1920:6ee29ffdb5c7c878
+cmd3 append 1920:28b8daa1487eca0c
+cmd3 append 958:16972d60aae8a3ac
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+cmd3 append 9600:1679c52cd5075125
+@ 55780
+badge {"type":"failed","turn":8,"failure":"not_understood"}
 > fail
 > pass
-@ 57180
-badge {"type":"failed","turn":8,"failure":"not_understood"}
-cmd2 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Question 3 Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 3"},{"role":"user","content":"Pourquoi ?"},{"role":"user","content":"Pourquoi ? Question 7"}]}
-cmd2 {"type":"bridge.respond","item_id":"i7"}
-@ 59080
-cmd2 {"type":"bridge.ping"}
 > unfail
 > send
 > send
@@ -22758,19 +22761,6 @@ cmd2 {"type":"bridge.ping"}
 > pass
 @ 59480
 http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-@ 59580
-badge {"type":"answer","turn":6,"text":"Réponse 5","cut":false}
-badge {"type":"call_closed","turn":8}
-badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"b2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"}]}
-badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Question 3 Pourquoi ?"},{"mine":false,"text":"Réponse 3"},{"mine":true,"text":"Pourquoi ?"},{"mine":true,"text":"Pourquoi ? Question 7"},{"mine":false,"text":"Réponse 5"}]}
-bridge2 closed
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w5","messages":{"w5":{"id":"w5","parentId":"w4","childrenIds":[],"role":"assistant","content":"**Réponse** 5","done":true,"timestamp":1798027259,"meta":{"voice":{"call_id":"c3","input_item_id":"i7","model":"voice-model","speech":[{"item_id":"speech-r5","transcript":"**Réponse** 5","response_id":"r5","model":"voice-model","interrupted":false}]}},"model":"voice-model","modelName":"voice-model","modelIdx":0}}}}}
 @ 59880
 delays 0
 > played
@@ -22783,46 +22773,31 @@ stop
 badge {"type":"phone","name":"Pixel","can_replay":false}
 > if_open
 > if_open
+cmd3 {"type":"bridge.result","call_id":"f-r6","status":"failed","answer":"This request matches no spoken input."}
 > pass
 > send
 cue OPEN
-bridge3 opened
 > pass
 @ 59980
 badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"b2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"}]}
-badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Question 3 Pourquoi ?"},{"mine":false,"text":"Réponse 3"},{"mine":true,"text":"Pourquoi ?"},{"mine":true,"text":"Pourquoi ? Question 7"},{"mine":false,"text":"Réponse 5"}]}
+badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Question 3 Pourquoi ?"},{"mine":false,"text":"Réponse 3"},{"mine":true,"text":"Pourquoi ?"}]}
 seen 1798027249
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/c1
 http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
 delays 1
-@ 60180
-cmd3 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Question 3 Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 3"},{"role":"user","content":"Pourquoi ?"},{"role":"user","content":"Pourquoi ? Question 7"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w5; state=completed]\n**Réponse** 5"}]}
-http GET /api/v1/chats/c2
 @ 60980
 badge {"type":"alert","id":"a4","title":"Seeded","sound":true,"ask":{"kind":"message","chat":"c1","text":"fin 1"}}
 badge {"type":"waiting","items":[{"id":"a3","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a4","kind":"message","title":"Seeded","text":"fin 1"},{"id":"a2","kind":"message","title":"Seeded","text":"fin 0"}],"count":3}
 notify "c1" Message "Seeded" "fin 1"
 delays 0
+@ 62080
+cmd3 {"type":"bridge.ping"}
 > audio
-cmd3 append 1920:246d45e9f161b949
-cmd3 append 1920:3c4c3da87c22737e
 > if_open
 > send
 cue SENT
-cmd3 append 958:5d4a4e0e02f4601d
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
 > pass
 > send
 cue OPEN
@@ -22832,38 +22807,13 @@ cue OPEN
 > send
 cue SENT
 > pass
-@ 63780
-badge {"type":"understood","turn":9,"text":"Là bas ! Là bas !"}
-cmd3 append 1920:8e599357175e1d21
-cmd3 append 1920:a09539ab188373dd
-cmd3 append 958:364b1eb9eb5b3417
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-cmd3 append 9600:1679c52cd5075125
-stop
-http GET /api/v1/chats/c2
-http GET /api/v1/chats/c2
-@ 63880
-http GET /api/v1/chats/c2
-http POST /api/v1/chats/c2 {"chat":{"history":{"currentId":"w6","messages":{"w6":{"id":"w6","parentId":"w5","childrenIds":[],"role":"user","content":"Là bas ! Là bas !","done":true,"timestamp":1798027263,"meta":{"voice":{"call_id":"c4","input_item_id":"i9","model":"voice-model"}}}}}}}
 > spoken
 > played
 > answered
 > live
 delays 1
 > pass
-@ 65280
-badge {"type":"failed","turn":10,"failure":"not_understood"}
-cmd3 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Question 3 Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 3"},{"role":"user","content":"Pourquoi ?"},{"role":"user","content":"Pourquoi ? Question 7"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w5; state=completed]\n**Réponse** 5"},{"role":"user","content":"Là bas ! Là bas !"}]}
-cmd3 {"type":"bridge.respond","item_id":"i9"}
-@ 70180
+@ 72080
 cmd3 {"type":"bridge.ping"}
 @ 74480
 delays 0
@@ -22901,14 +22851,56 @@ badge {"type":"alert","id":"a7","title":"Seeded","sound":true,"ask":{"kind":"que
 badge {"type":"waiting","items":[{"id":"a7","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a6","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a5","kind":"message","title":"Seeded","text":"fin 6"},{"id":"a4","kind":"message","title":"Seeded","text":"fin 1"}],"count":4}
 notify "b2" Question "Seeded" "Quel jour ?"
 delays 0
-@ 80180
-cmd3 {"type":"bridge.ping"}
 > spoken
 > pass
-@ 90180
+@ 82080
 cmd3 {"type":"bridge.ping"}
-@ 100180
-cmd3 {"type":"bridge.ping"}
+@ 90080
+badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Aujourd'hui"},{"id":"b1","title":"Seeded","when":"Aujourd'hui"},{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Aujourd'hui"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"}]}
+badge {"type":"messages","items":[{"mine":true,"text":"Earlier"},{"mine":true,"text":"Question 3 Pourquoi ?"},{"mine":false,"text":"Réponse 3"},{"mine":true,"text":"Pourquoi ?"}]}
+cmd3 {"type":"response.cancel","response_id":"r6"}
+bridge3 closed
+bridge4 opened
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+http GET /api/v1/chats/c2
+http GET /api/v1/chats/c2
+@ 90280
+cmd4 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"assistant","content":"[Chat model; message_id=other; state=working]\n"},{"role":"user","content":"Question 3 Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 3"},{"role":"user","content":"Pourquoi ?"}]}
+cmd4 append 1920:246d45e9f161b949
+cmd4 append 1920:3c4c3da87c22737e
+cmd4 append 958:5d4a4e0e02f4601d
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+http GET /api/v1/chats/c2
+@ 91780
+badge {"type":"failed","turn":9,"failure":"not_understood"}
+cmd4 append 1920:8e599357175e1d21
+cmd4 append 1920:a09539ab188373dd
+cmd4 append 958:364b1eb9eb5b3417
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+cmd4 append 9600:1679c52cd5075125
+@ 93280
+badge {"type":"failed","turn":10,"failure":"not_understood"}
+@ 93580
+cue ALERT
+@ 100280
+cmd4 {"type":"bridge.ping"}
 == b20
 > seed
 > seed
@@ -25272,7 +25264,6 @@ http POST /api/chat/completions {"stream":true,"model":"m","params":{"model_cont
 http GET /api/v1/chats/b1
 http GET /api/v1/chats/c1
 @ 60070
-badge {"type":"alert","id":"a3","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a3","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a2","kind":"message","title":"Seeded","text":"fin 3"}],"count":2}
 notify "b2" Question "Seeded" "Quel jour ?"
 delays 0
@@ -29857,6 +29848,15 @@ cue OPEN
 > pass
 > audio
 > if_open
+badge {"type":"call_closed","turn":5}
+badge {"type":"failed","turn":2,"failure":"no_network"}
+badge {"type":"conversations","items":[{"id":"f1","title":"Seeded","when":"Aujourd'hui"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
+badge {"type":"messages","items":[{"mine":true,"text":"ÉTÉ"}]}
+bridge0 closed
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+http GET /api/v1/chats/chat4
+http GET /api/v1/chats/chat4
 > send
 cue SENT
 > connect
@@ -29876,24 +29876,6 @@ http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/chat4
 > lost
 > pass
-@ 12100
-cmd0 append 1920:99956d1a65a16826
-cmd0 append 1920:9706ec89b14ab9f6
-cmd0 append 958:28b348a7dd264ec9
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-cmd0 append 9600:1679c52cd5075125
-@ 14000
-bridge0 closed
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/chat4
 @ 15100
 seen 1798027205
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
@@ -37073,7 +37055,6 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 @ 46150
-badge {"type":"alert","id":"a1","title":"Seeded","sound":true,"ask":{"kind":"message","chat":"f1","text":"fin 0"}}
 badge {"type":"waiting","items":[{"id":"a1","kind":"message","title":"Seeded","text":"fin 0"}],"count":1}
 notify "f1" Message "Seeded" "fin 0"
 delays 0
@@ -37192,7 +37173,6 @@ delays 1
 > live
 > pass
 @ 71970
-badge {"type":"alert","id":"a2","title":"Seeded","sound":true,"ask":{"kind":"question","index":0,"count":1,"text":"Quel jour ?","choices":[{"label":"Lundi","detail":"d Lundi"},{"label":"Mardi","detail":"d Mardi"},{"label":"Été","detail":"d Été"}],"other":false}}
 badge {"type":"waiting","items":[{"id":"a2","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a1","kind":"message","title":"Seeded","text":"fin 0"}],"count":2}
 notify "b2" Question "Seeded" "Quel jour ?"
 delays 0
@@ -37277,7 +37257,6 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 > pass
 @ 86670
-badge {"type":"alert","id":"a3","title":"Seeded","sound":true,"ask":{"kind":"message","chat":"c1","text":"fin 1"}}
 badge {"type":"waiting","items":[{"id":"a2","kind":"question","title":"Seeded","text":"Quel jour ?"},{"id":"a3","kind":"message","title":"Seeded","text":"fin 1"},{"id":"a1","kind":"message","title":"Seeded","text":"fin 0"}],"count":3}
 notify "c1" Message "Seeded" "fin 1"
 delays 0
@@ -40013,78 +39992,86 @@ stop
 cmd0 append 1920:3fab354e1197ccf6
 cmd0 append 1920:fc1b8ba74754b1c2
 > if_open
-badge {"type":"call_closed","turn":2}
-bridge0 closed
 > send
 cue SENT
+cmd0 append 958:8bf2dd8f1e214550
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
 > pass
 @ 7240
 badge {"type":"current","id":"chat4","title":"Sky"}
 http GET /api/v1/chats/chat4
-@ 7340
-badge {"type":"failed","turn":2,"failure":"no_network"}
 > if_open
 > if_open
 > pass
 > send
 > send
 cue OPEN
-bridge1 opened
+cmd0 {"type":"response.cancel","response_id":"r2"}
+stop
 > pass
-@ 7740
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Pourquoi ?"}]}
 @ 7840
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/chat4
+@ 8040
+badge {"type":"understood","turn":2,"text":"ÉTÉ"}
+stop
 @ 8440
 badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Hier"},{"id":"f1","title":"Seeded","when":"Hier"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
-badge {"type":"messages","items":[{"mine":true,"text":"Pourquoi ?"},{"mine":false,"text":"Réponse 1"}]}
-badge {"type":"failed","turn":1,"failure":"no_network"}
+badge {"type":"messages","items":[{"mine":true,"text":"Pourquoi ?"}]}
 http GET /api/v1/chats/chat4
-http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w2","messages":{"w2":{"id":"w2","parentId":"w1","childrenIds":[],"role":"assistant","content":"**Réponse** 1","done":true,"timestamp":1798052407,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model","speech":[{"item_id":"speech-r1","transcript":"**Réponse** 1","response_id":"r1","model":"voice-model","interrupted":true}]}},"model":"voice-model","modelName":"voice-model","modelIdx":0}}}}}
+@ 8640
+http GET /api/v1/chats/chat4
 > audio
-cmd1 append 1920:4962a943b0870c80
-cmd1 append 1920:974775ba8c7c5917
+cmd0 append 1920:4962a943b0870c80
+cmd0 append 1920:974775ba8c7c5917
 > if_open
 > send
 cue SENT
-cmd1 append 958:d94c24fc3e41cc42
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd0 append 958:d94c24fc3e41cc42
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
 > pass
-@ 9040
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
-http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+@ 9240
 http GET /api/v1/chats/chat4
 @ 9540
 badge {"type":"understood","turn":3,"text":"Pourquoi ?"}
-@ 9640
-badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Hier"},{"id":"f1","title":"Seeded","when":"Hier"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
-badge {"type":"messages","items":[{"mine":true,"text":"Pourquoi ?"},{"mine":false,"text":"Réponse 1"}]}
-http GET /api/v1/chats/chat4
-http GET /api/v1/chats/chat4
-http GET /api/v1/chats/chat4
+@ 9840
+http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w2","messages":{"w2":{"id":"w2","parentId":"w1","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798052409,"meta":{"voice":{"call_id":"c1","input_item_id":"i2","model":"voice-model"}}}}}}}
 > pass
-@ 10240
+@ 10440
 http GET /api/v1/chats/chat4
-@ 10840
+@ 10740
+cmd0 {"type":"bridge.ping"}
+@ 11040
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/chat4
-@ 11440
-http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w3","messages":{"w3":{"id":"w3","parentId":"w2","childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798052410,"meta":{"voice":{"call_id":"c2","input_item_id":"i3","model":"voice-model"}}}}}}}
-@ 12040
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 1"},{"role":"user","content":"Pourquoi ?"}]}
-cmd1 {"type":"bridge.respond","item_id":"i3"}
+@ 11640
+badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Hier"},{"id":"f1","title":"Seeded","when":"Hier"},{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
+badge {"type":"messages","items":[{"mine":true,"text":"Pourquoi ?"},{"mine":true,"text":"ÉTÉ"}]}
 http GET /api/v1/chats/chat4
-@ 17740
-cmd1 {"type":"bridge.ping"}
+http GET /api/v1/chats/chat4
+@ 12240
+http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w3","messages":{"w3":{"id":"w3","parentId":"w2","childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798052411,"meta":{"voice":{"call_id":"c1","input_item_id":"i3","model":"voice-model"}}}}}}}
+@ 12840
+http GET /api/v1/chats/chat4
+@ 20740
+cmd0 {"type":"bridge.ping"}
 > block
 > live
 > pass
@@ -40111,25 +40098,25 @@ http GET /api/v1/chats/b2
 cue OPEN
 > pass
 > audio
-cmd1 append 1920:109e4b514c1063d5
-cmd1 append 1920:dafef0e6acba8423
-cmd1 append 1920:472fe7870592ca45
-cmd1 append 1920:0e1a40f43002c032
+cmd0 append 1920:109e4b514c1063d5
+cmd0 append 1920:dafef0e6acba8423
+cmd0 append 1920:472fe7870592ca45
+cmd0 append 1920:0e1a40f43002c032
 > if_open
 > pass
 > send
 cue SENT
-cmd1 append 1918:486d8ae781c19396
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
-cmd1 append 9600:1679c52cd5075125
+cmd0 append 1918:486d8ae781c19396
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
+cmd0 append 9600:1679c52cd5075125
 > send
 badge {"type":"current","id":null,"title":"Nouvelle conversation"}
 badge {"type":"messages","items":[]}
@@ -40161,27 +40148,24 @@ cue OPEN
 > send
 cue SENT
 > pass
-@ 27740
-cmd1 {"type":"bridge.ping"}
 > discreet
 badge {"type":"phone","name":"Pixel","can_replay":false}
 > pass
 @ 27940
 http GET /api/v1/chats/chat4
 @ 28540
-http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798052427,"meta":{"voice":{"call_id":"c2","input_item_id":"i4","model":"voice-model"}}}}}}}
+http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798052427,"meta":{"voice":{"call_id":"c1","input_item_id":"i4","model":"voice-model"}}}}}}}
 > send
 cue OPEN
 > pass
-@ 29240
+@ 29140
 http GET /api/v1/chats/chat4
 > audio
 > pass
 > send
 > if_open
-cmd1 {"type":"response.cancel","response_id":"r3"}
 > if_open
-cmd1 {"type":"bridge.result","call_id":"f-r3","status":"failed","answer":"This request matches no spoken input."}
+cmd0 {"type":"bridge.result","call_id":"f-r3","status":"failed","answer":"This request matches no spoken input."}
 > pass
 > spoken
 > spoken
@@ -40195,6 +40179,8 @@ stop
 > pass
 @ 30460
 http GET /api/v1/chats/b2
+@ 30760
+cmd0 {"type":"bridge.ping"}
 @ 32760
 delays 1
 @ 33360
@@ -40236,13 +40222,11 @@ delays 1
 http GET /api/v1/chats/chat4
 > if_open
 > if_open
-cmd1 {"type":"bridge.result","call_id":"f-r6","status":"failed","answer":"This request matches no spoken input."}
+cmd0 {"type":"bridge.result","call_id":"f-r6","status":"failed","answer":"This request matches no spoken input."}
 > if_open
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Pourquoi ?"},{"role":"assistant","content":"[Historical voice transcript, not current task status; message_id=w2; state=completed]\n**Réponse** 1"},{"role":"user","content":"Pourquoi ?"},{"role":"user","content":"ÉTÉ"}]}
-cmd1 {"type":"bridge.respond","item_id":"i4"}
+cmd0 {"type":"bridge.context","messages":[{"role":"user","content":"Pourquoi ?"},{"role":"user","content":"ÉTÉ"},{"role":"user","content":"Pourquoi ?"},{"role":"user","content":"ÉTÉ"}]}
+cmd0 {"type":"bridge.respond","item_id":"i4"}
 > pass
-@ 37760
-cmd1 {"type":"bridge.ping"}
 > send
 cue CANCELLED
 > send
@@ -40254,11 +40238,13 @@ notify "c1" Message "Seeded" "fin 2"
 delays 0
 @ 38160
 http GET /api/v1/chats/chat4
-@ 47760
-cmd1 {"type":"bridge.ping"}
+@ 40760
+cmd0 {"type":"bridge.ping"}
 > send
 cue OPEN
 > pass
+@ 50760
+cmd0 {"type":"bridge.ping"}
 > audio
 > if_open
 > send
@@ -40273,66 +40259,73 @@ cue OPEN
 > pass
 > pass
 @ 56060
-bridge1 closed
-bridge2 opened
+bridge0 closed
+bridge1 opened
 @ 56160
-cmd2 append 1920:d6bc0f5ef46876e8
-cmd2 append 1920:d856733ca04ba5b0
-cmd2 append 1920:cd26e40a36c1a515
-cmd2 append 1920:f240203f146bfcdd
-cmd2 append 1918:86860d2a36b13be9
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
+cmd1 append 1920:d6bc0f5ef46876e8
+cmd1 append 1920:d856733ca04ba5b0
+cmd1 append 1920:cd26e40a36c1a515
+cmd1 append 1920:f240203f146bfcdd
+cmd1 append 1918:86860d2a36b13be9
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
 @ 56660
 badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Hier"},{"id":"c1","title":"Seeded","when":"Hier"},{"id":"f2","title":"Seeded","when":"Hier"},{"id":"f1","title":"Seeded","when":"Hier"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+http GET /api/v1/chats/chat4
+@ 57260
+http POST /api/v1/chats/chat4 {"chat":{"history":{"currentId":"w4","messages":{"w5":{"id":"w5","parentId":"w1","childrenIds":["w2"],"role":"assistant","content":"**Réponse** 1","done":true,"timestamp":1798052456,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model","speech":[{"item_id":"speech-r1","transcript":"**Réponse** 1","response_id":"r1","model":"voice-model","interrupted":true}]}},"model":"voice-model","modelName":"voice-model","modelIdx":0},"w2":{"id":"w2","parentId":"w5","childrenIds":[],"role":"user","content":"ÉTÉ","done":true,"timestamp":1798052409,"meta":{"voice":{"call_id":"c1","input_item_id":"i2","model":"voice-model"}}}}}}}
 @ 57660
 badge {"type":"failed","turn":5,"failure":"not_understood"}
-cmd2 append 1920:49839810ae7b793e
-cmd2 append 1920:216e3053d8685e5d
-cmd2 append 958:25ce194efe341f3e
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
+cmd1 append 1920:49839810ae7b793e
+cmd1 append 1920:216e3053d8685e5d
+cmd1 append 958:25ce194efe341f3e
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+@ 57860
+badge {"type":"conversations","items":[{"id":"b2","title":"Seeded","when":"Hier"},{"id":"c1","title":"Seeded","when":"Hier"},{"id":"f2","title":"Seeded","when":"Hier"},{"id":"f1","title":"Seeded","when":"Hier"},{"id":"c2","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat4","title":"Sky","when":"Il y a 162 semaines"}]}
+http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
+http GET /api/v1/chats/chat4
 @ 59160
 badge {"type":"failed","turn":6,"failure":"not_understood"}
-cmd2 append 1920:417bbb16a1dac0fe
-cmd2 append 1920:174967dd4c9914f3
-cmd2 append 1920:a483c1dd279e8e7f
-cmd2 append 1920:0e41162fd0eaf587
-cmd2 append 1918:ddc2992305423bbc
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
-cmd2 append 9600:1679c52cd5075125
+cmd1 append 1920:417bbb16a1dac0fe
+cmd1 append 1920:174967dd4c9914f3
+cmd1 append 1920:a483c1dd279e8e7f
+cmd1 append 1920:0e41162fd0eaf587
+cmd1 append 1918:ddc2992305423bbc
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
+cmd1 append 9600:1679c52cd5075125
 @ 60660
 badge {"type":"failed","turn":9,"failure":"not_understood"}
-cmd2 append 1920:253d7ec93c1a1cf8
-cmd2 append 1920:7c278a6550cc0b54
+cmd1 append 1920:253d7ec93c1a1cf8
+cmd1 append 1920:7c278a6550cc0b54
 > pass
 @ 66160
-cmd2 {"type":"bridge.ping"}
+cmd1 {"type":"bridge.ping"}
 > send
 badge {"type":"current","id":null,"title":"Nouvelle conversation"}
 badge {"type":"messages","items":[]}
@@ -40382,7 +40375,7 @@ http GET /api/v1/chats/b2
 http GET /api/v1/chats/c1
 > pass
 @ 76160
-cmd2 {"type":"bridge.ping"}
+cmd1 {"type":"bridge.ping"}
 > spoken
 > pass
 == b97
