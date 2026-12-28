@@ -132,8 +132,15 @@ pub fn assemble() needs { Machine } fails { Failed } {
     let _ = run("Alignement", build_tool("zipalign"), ["-P", "16", "-f", "4", "$OUT/apk/base.apk", UNSIGNED])?
 }
 
-/// Signs with the development key of this machine, as Gradle did.
+/// Signs with the development key of this machine, as Gradle did, or with the one of the machine named by
+/// `RELAIS_SIGN_ON`: only the APK travels.
 pub fn sign() needs { Machine } fails { Failed } {
+    let host = env("RELAIS_SIGN_ON", "")
+    if !host.is_empty() {
+        sign_on(host)?
+        shown_apk()?
+        return
+    }
     let key = env("RELAIS_KEYSTORE", home("/.android/debug.keystore"))
     let _ = run("Signature", build_tool("apksigner"), [
         "sign", "--ks", key, "--ks-pass", "pass:android", "--out", APK, UNSIGNED,

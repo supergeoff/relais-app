@@ -37,6 +37,19 @@ pub fn remote(args: Vec<str>) needs { Machine } fails { Failed } {
     }
 }
 
+/// Reserved for the signature.
+priv const SIGNING: str = ".cache/relais-blood"
+
+/// Sends the APK to the machine that keeps the key, and brings it back signed.
+fn sign_on(host: str) needs { Machine } fails { Failed } {
+    let step = "Signature sur $host"
+    let _ = run(step, "ssh", [host.clone(), "mkdir -p ~/$SIGNING"])?
+    let _ = run(step, "scp", ["-q", UNSIGNED, "$host:$SIGNING/unsigned.apk"])?
+    let signer = "~/Android/Sdk/build-tools/35.0.0/apksigner sign --ks ~/.android/debug.keystore --ks-pass pass:android"
+    let _ = run(step, "ssh", [host.clone(), "cd ~/$SIGNING && ~/.local/bin/mise exec java@temurin-17.0.21+9 -- $signer --out signed.apk unsigned.apk"])?
+    let _ = run(step, "scp", ["-q", "$host:$SIGNING/signed.apk", APK])?
+}
+
 test "O-003 a word goes whole through the distant shell" {
     assert quoted("a b") == "'a b'"
     assert quoted("l'eau") == "'l'\\''eau'"
