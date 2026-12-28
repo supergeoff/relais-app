@@ -3,7 +3,5 @@ Workspace {
     members: ["jni", "net", "link", "account", "webui", "call", "phone", "core", "droid", "app", "host", "robo", "bench", "screens", "tools"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

@@ -4,9 +4,10 @@ namespace call
 /// The server already knows this `User-Agent`, which OkHttp 5.3.2 sends.
 priv const USER_AGENT: str = "okhttp/5.3.2"
 priv const PATH: str = "/api/v1/audio/realtime"
-/// The original allowed 10 s to connect and 30 s for the reply, within 25 s for the whole opening. The `http`
-/// package has this one limit, from the dial to the 101.
-priv const CONNECT_MS: u64 = 25000
+/// Each address has 10 s to connect, and the whole opening 25 s. `http.WsConn.connect` has one limit for both:
+/// a server that does not answer would end the call instead of being tried again.
+priv const CONNECT_SECONDS: i64 = 10
+priv const OPENING_MS: u64 = 25000
 priv const WRITE_MS: u64 = 10000
 /// How long a read waits before the commands are looked at again.
 priv const READ_MS: u64 = 10
@@ -61,28 +62,94 @@ fn close_cause(closed: http.WsClosed) -> Cause {
 /// Opens one voice link and keeps it until it is lost or `commands` is closed. What the server says is given
 /// to `said`, in its order; `.Lost` is the last thing said. Closing `commands` once the call is ready closes
 /// the link with code 1000. Before `.Ready`, the opening does not look at `commands`: cancelling the task
-/// that runs this cuts the link and nothing more is said. The host does that for [Effect.Close].
+/// that runs this cuts the link and nothing more is said. For [Effect.Close], the host cancels only before
+/// `.Ready` and closes `commands` only after: a link cancelled later would be cut without its code 1000.
 pub fn run_link(auth: Auth, commands: std.sync.Channel<Command>, said: |Said| -> ())
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let .Some(url) = socket_url(auth.server) else {
         said(.Lost { cause: lost(.Network) })
         return
     }
-    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
-    let config = http.WsDialConfig {
-        allow_insecure: url.starts_with("ws:"),
-        allow_private_ips: true,
-        connect_timeout_ms: CONNECT_MS,
-        client: limits,
-    }
     provide { http.DnsLookup } {
         try {
-            let conn = http.WsConn.connect(url, [("User-Agent", USER_AGENT)], .None, config)?
-            carry(move conn, auth, commands, said)
+            carry(open(url)?, auth, commands, said)
         } catch {
-            error => if !commands.is_closed() && !(error is .Transport(.Cancelled)) {
+            error => if !commands.is_closed() && !std.tasks.scope_cancelled() {
                 said(.Lost { cause: opening_cause(error) })
             },
+        }
+    }
+}
+
+/// The open WebSocket of an address given by [socket_url].
+fn open(url: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError } {
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
+    let deadline = after_ms(OPENING_MS)
+    let parsed = try { http.ws_parse_url(url)? } catch { e => fail http.WsConnError.Protocol(e) }
+    let secure = parsed.scheme is .Https
+    let host = if parsed.port == http.default_port(parsed.scheme) { parsed.host.clone() } else { "${parsed.host}:${parsed.port}" }
+    let nonce: [u8; 16] = [0; 16]
+    let random = drawn(16)?
+    for i in 0..16 { nonce[i] = random[i] }
+    let client = try {
+        http.WsClient.connect(host, parsed.target, nonce, [("User-Agent", USER_AGENT)], .None, limits)?
+    } catch { e => fail http.WsConnError.Protocol(e) }
+    let fd = dial(parsed)?
+    let socket = if secure { secured(move fd, parsed.host, deadline)? } else {
+        try { http.Socket.from_fd(move fd)? } catch { e => fail unreachable(e) }
+    }
+    http.WsConn.from_socket(move socket, move client, deadline)?
+}
+
+fn unreachable(move e: std.sys.IoError) -> http.WsConnError { .Transport(.Network { err: e }) }
+
+fn drawn(count: u64) -> Vec<u8> needs { std.sys.Random } fails { http.WsConnError } {
+    try { std.sys.Random.bytes(count)? } catch { e => fail unreachable(std.sys.io_of(e.code, "random")) }
+}
+
+/// Connects to the first address of the server that answers.
+fn dial(url: http.Url) -> std.os.Fd needs { std.sys.Net, http.HostLookup } fails { http.WsConnError } {
+    let last = http.WsConnError.Transport(.NoAddress { host: url.host.clone() })
+    let found = try { http.HostLookup.resolve(url.host)? } catch { e => fail http.WsConnError.Transport(e) }
+    for address in found {
+        if std.tasks.scope_cancelled() { fail http.WsConnError.Transport(.Cancelled) }
+        let .Some(.V4 { addr }) = http.parse_ip(address) else { continue }
+        let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), url.port)
+        let tried = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 }))
+        match move tried {
+            .Ok(fd) => return fd
+            .Err(e) => { last = unreachable(e) }
+        }
+    }
+    fail last
+}
+
+fn secured(move fd: std.os.Fd, host: str, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.WsConnError } {
+    let ready: Result<(tls.ClientConfig, [u8; 32]), http.WsConnError> = try {
+        let name = try { tls.ServerName.parse(host)? } catch { _ => fail http.WsConnError.Protocol(.BadUrl { url: host.clone() }) }
+        let roots = try { tls.TrustStore.system()? } catch { e => fail http.WsConnError.Transport(.Tls { err: e }) }
+        let seed: [u8; 32] = [0; 32]
+        let random = drawn(32)?
+        for i in 0..32 { seed[i] = random[i] }
+        Result<(tls.ClientConfig, [u8; 32]), http.WsConnError>.Ok(
+            (tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }, seed),
+        )
+    } catch { e => Result<(tls.ClientConfig, [u8; 32]), http.WsConnError>.Err(e) }
+    match move ready {
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        }
+        .Ok(pair) => {
+            let (config, seed) = move pair
+            let hello = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+            try { http.Socket.handshake(move hello, deadline)? } catch {
+                // Whatever it is, the link reports a lost network.
+                _ => fail http.WsConnError.Transport(.Short)
+            }
         }
     }
 }
@@ -98,7 +165,8 @@ fn carry(move conn: http.WsConn, auth: Auth, commands: std.sync.Channel<Command>
     match outcome {
         .Ok(ready) => if ready { conn.close(.Status { code: 1000, reason: "" }, WRITE_MS) } else { conn.abort() }
         .Err(cause) => {
-            if !commands.is_closed() { said(.Lost { cause }) }
+            // Cancelling may stop a write, which then looks like a lost network.
+            if !commands.is_closed() && !std.tasks.scope_cancelled() { said(.Lost { cause }) }
             conn.close(.Status { code: 1000, reason: "" }, 1000)
         }
     }
