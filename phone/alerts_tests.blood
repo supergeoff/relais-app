@@ -1498,3 +1498,53 @@ test "R-320 the badge lists the ten newest chats" {
 layer Choice.Fake: call.talk.ModelChoice {
     fn model() -> str fails { net.Problem } { "m" }
 }
+
+/// Chat `c` ends on the message of this name, and the alerts look at it.
+fn ends_on(mut r: Rig, message: str) needs { All } {
+    let chat = answer_of("Done", NOW)
+    chat.id_of_message = message.clone()
+    Server.put("c", move chat)
+    finished_chat(mut r, "c")
+}
+
+test "R-344 the fiftieth oldest message announced is still known" {
+    provide { Server.Fake } {
+        let r = rig("a")
+        for i in 0..50 { ends_on(mut r, "m$i") }
+        let before = shown(r).len()
+        ends_on(mut r, "m0")
+        assert before == 50 && shown(r).len() == 50
+    }
+}
+
+test "R-344 the fifty-first oldest message announced is forgotten" {
+    provide { Server.Fake } {
+        let r = rig("a")
+        for i in 0..51 { ends_on(mut r, "m$i") }
+        ends_on(mut r, "m0")
+        assert shown(r).len() == 52
+    }
+}
+
+fn trees(count: u64) -> str {
+    let text = ""
+    for _ in 0..count { text.push("🎄") }
+    text
+}
+
+test "R-356 a tool name and a label of 80 code points pass whole, of 81 are cut" {
+    provide { Server.Fake } {
+        let spaced = "${trees(40)} ${trees(40)}"
+        waits("c1", call("c", trees(80), "{}"))
+        waits("c2", call("c", trees(81), "{}"))
+        waits("c3", ask_user([question("q", "Which?", false, [trees(80), trees(81), spaced])], false))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        blocked(mut r, "c3")
+        let all = shown(r)
+        assert all[0].ask == .Permission { tool: trees(80), text: "", cut: false }
+        assert all[1].ask is .Permission { tool, cut: true, .. } && tool == trees(80)
+        assert all[2].ask is .Question { choices, .. } && choices[0].label == trees(80) && choices[1].label == trees(80) && choices[2].label == trees(40)
+    }
+}

@@ -1346,3 +1346,39 @@ test "R-315 no renewal while an answer is not said to its end" {
         assert r.hung.is_empty()
     }
 }
+
+/// Whether the answer of the chat is alerted when it is read `after_ms` after the end of its exchange.
+fn alerted_after(after_ms: i64) -> bool needs { Fakes } {
+    let r = linked()
+    asked(mut r, 1)
+    turn_says(mut r, 0, .Answer { text: "Done." })
+    turn_reported(mut r, 0)
+    let ended = net.Time.now().ticks_ms
+    give(mut r, .Signal { signal: .Changed { chat_id: "c", message_id: .None, change: .Finished } })
+    pass(mut r, 10000)
+    Device.set_ticks(ended + after_ms - net.Time.now().ticks_ms)
+    assert answer(mut r, { job =>
+        if job is .Alerts { job: work } && work is .Read { .. } {
+            let chat = json("{\"title\":\"T\",\"chat\":{\"history\":{\"currentId\":\"m\",\"messages\":{\"m\":{\"id\":\"m\",\"role\":\"assistant\",\"done\":true,\"content\":\"Done.\"}}}}}")
+            let list: Vec<webui.ChatSummary> = [summary("c", 100)]
+            .Some(.Alerts { done: .Read { chat: .Some(chat), gone: false, list: .Some(move list) } })
+        } else {
+            .None
+        }
+    })
+    r.badge.clear()
+    pass(mut r, 1000)
+    !said(mut r, "alert").is_empty()
+}
+
+test "R-330 an answer read 14 999 ms after its exchange is still of it" {
+    provide { Device.Fake } { assert !alerted_after(14999) }
+}
+
+test "R-330 an answer read 15 000 ms after its exchange is alerted" {
+    provide { Device.Fake } { assert alerted_after(15000) }
+}
+
+test "R-330 an answer read 15 001 ms after its exchange is alerted" {
+    provide { Device.Fake } { assert alerted_after(15001) }
+}
