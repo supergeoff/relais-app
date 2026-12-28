@@ -81,8 +81,8 @@ pub fn run_link(auth: Auth, commands: std.sync.Channel<Command>, said: |Said| ->
     }
 }
 
-/// The open WebSocket of an address given by [socket_url].
-fn open(url: str) -> http.WsConn
+/// An open WebSocket, for the voice and for the signals. `http.WsConn.connect` knows no IPv6 address.
+pub fn open(url: str) -> http.WsConn
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.WsConnError } {
     let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
@@ -109,18 +109,21 @@ fn drawn(count: u64) -> Vec<u8> needs { std.sys.Random } fails { http.WsConnErro
     try { std.sys.Random.bytes(count)? } catch { e => fail unreachable(std.sys.io_of(e.code, "random")) }
 }
 
-/// Connects to the first address of the server that answers.
+/// Connects to the first address of the server that answers, those of IPv4 first.
 fn dial(url: http.Url) -> std.os.Fd needs { std.sys.Net, http.HostLookup } fails { http.WsConnError } {
     let last = http.WsConnError.Transport(.NoAddress { host: url.host.clone() })
     let found = try { http.HostLookup.resolve(url.host)? } catch { e => fail http.WsConnError.Transport(e) }
-    for address in found {
-        if std.tasks.scope_cancelled() { fail http.WsConnError.Transport(.Cancelled) }
-        let .Some(.V4 { addr }) = http.parse_ip(address) else { continue }
-        let to = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), url.port)
-        let tried = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 }))
-        match move tried {
-            .Ok(fd) => return fd
-            .Err(e) => { last = unreachable(e) }
+    for newer in [false, true] {
+        for address in found {
+            if std.tasks.scope_cancelled() { fail http.WsConnError.Transport(.Cancelled) }
+            let ip = try { std.sys.IpAddr.parse(address)? } catch { std.Malformed { .. } => continue }
+            if (ip is .V6 { .. }) != newer { continue }
+            let to = std.sys.SocketAddr.from_ip(ip, url.port)
+            let tried = try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: CONNECT_SECONDS, nsec: 0 }))
+            match move tried {
+                .Ok(fd) => return fd
+                .Err(e) => { last = unreachable(e) }
+            }
         }
     }
     fail last

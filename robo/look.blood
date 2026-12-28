@@ -5,6 +5,12 @@ namespace robo
 /// Every test has an application, whose engine starts on its own thread: Robolectric must not take Android away
 /// from it in the middle of its start.
 fn passed(name: str) needs { droid.Java } fails { droid.Thrown } {
+    settled()?
+    finished(name)?
+}
+
+/// Waits until the engine of the application did all that it has to do now. Its start clears the notifications.
+fn settled() needs { droid.Java } fails { droid.Thrown } {
     let engine = droid.Java.static_field("top/supergeoff/relais/App.engine:J")?.as_long().to_u64()
     let mark = app.mark(engine)
     let turns: u64 = 0
@@ -13,7 +19,6 @@ fn passed(name: str) needs { droid.Java } fails { droid.Thrown } {
         assert turns < 1000
         let _ = droid.Java.static_call("java/lang/Thread.sleep(J)V", [.Long { v: 10 }])?
     }
-    finished(name)?
 }
 
 /// The same for a test that ended by `hush`, which leaves its engine waiting.

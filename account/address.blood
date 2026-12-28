@@ -78,6 +78,7 @@ fn canonical_host(text: str) -> Option<str> {
     let decoded = percent_decode(text)
     try {
         if decoded.starts_with("[") {
+            if decoded.len() < 2 || !decoded.ends_with("]") { return .None }
             let ip = std.sys.Ipv6Addr.parse(decoded[1..decoded.len() - 1])?
             let bytes = ip.octets()
             // OkHttp turns an IPv4-mapped address into the IPv4 one.

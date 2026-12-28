@@ -285,3 +285,43 @@ test "R-206 a server that cannot be reached, or cleartext elsewhere, is a networ
         std.sync.Shared.release_mutex(move log)
     }
 }
+
+/// A phone whose network only carries IPv6: the loopback stands for each such address.
+layer OnlyNewer: std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        if !addr.is_v6() { fail std.sys.io_of(std.os.ENETUNREACH, addr.text()) }
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(addr.port()), timeout)?
+    }
+    ..
+}
+
+/// A server with both kinds of addresses.
+layer BothKinds: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["192.0.2.1", "2001:db8::1"] }
+}
+
+test "R-193 a server is reached by its IPv6 address when it has no other way" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reached: std.sync.Channel<()> = std.sync.Channel.new(1)
+        scope {
+            let server = fork { served(listener, .Mute, reached) }
+            provide { OnlyNewer, BothKinds } {
+                match move try open("ws://voice.test:$port/x") {
+                    .Ok(conn) => conn.abort()
+                    .Err(_) => assert false
+                }
+            }
+            match move std.tasks.Task.join(move server) {
+                .Ok(seen) => assert seen.starts_with("GET /x HTTP/1.1|")
+                .Err(_) => assert false
+            }
+        }
+        std.sync.Channel.release(move reached)
+    }
+}

@@ -33,6 +33,8 @@ struct Fake {
     calls: Vec<str> = []
     /// The calls then never become ready.
     mute_calls: bool = false
+    /// The `pingInterval` that the signals announce.
+    patience_ms: i64 = 25000
     stop: bool = false
 }
 
@@ -101,7 +103,8 @@ fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) n
         f.lives.len() - 1
     })
     let far = http.read_deadline(std.sys.Clock.now(), 60000)
-    send_text(mut sock, r#"0{"sid":"e","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#, far)
+    let patience: i64 = std.sync.Shared.with_mutex(fake, { mut f => f.patience_ms })
+    send_text(mut sock, "0{\"sid\":\"e\",\"upgrades\":[],\"pingInterval\":$patience,\"pingTimeout\":20000}", far)
     let rx = std.bytes.Bytes.new()
     loop {
         let (stop, blocked, large) = std.sync.Shared.with_mutex(fake, { mut f =>
@@ -871,6 +874,27 @@ test "A-084 R-192 live_runs_only_with_an_account_and_a_badge" {
             assert !l.relay.live && !l.relay.joined
             pass(mut l, scene, 200)
             assert connections(scene) == 1
+            stop_loop(move l, scene)
+            })
+        }
+        std.sync.Shared.release_mutex(move device)
+    }
+}
+
+test "R-192 a server that announces an endless silence is only waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+        net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
+        let device = machine_device()
+        provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
+            app.Held(device.share()) } {
+            play({ scene =>
+            peek(scene) { mut f => f.patience_ms = std.i64.MAX - 20000 }
+            signed_account(scene.address, 4102444800)
+            let l = start_loop(scene)
+            step_loop(mut l, scene, .Watch { on: true })
+            until(mut l, scene, { l => joined(scene, 0) && l.relay.joined })
+            pass(mut l, scene, 200)
+            assert connections(scene) == 1 && l.relay.live
             stop_loop(move l, scene)
             })
         }

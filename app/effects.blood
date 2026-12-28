@@ -1,7 +1,6 @@
 /// What the engine does for each effect of its machines.
 namespace app
 
-priv const SECOND_NS: u64 = 1_000_000_000
 /// How long the engine waits when nothing has its time.
 priv const IDLE_NS: u64 = 3_600_000_000_000
 priv const ASKED: [str; 4] = [
@@ -80,7 +79,7 @@ fn Engine.patience(e: Engine) -> u64 needs { std.sys.Clock } {
 }
 
 fn Engine.after(mut e: Engine, ms: i64, what: Awaited) needs { std.sys.Clock } {
-    e.dues.push(Due { at_ns: std.sys.Clock.now() + std.num.max(ms, 0).to_u64() * 1_000_000, what })
+    e.dues.push(Due { at_ns: std.sys.Clock.now().saturating_add(std.num.max(ms, 0).to_u64().saturating_mul(1_000_000)), what })
 }
 
 /// Handles all that has its time, the earliest first.

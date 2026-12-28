@@ -64,6 +64,7 @@ pub fn channel_of_the_alerts(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } { try {
+            settled()?
             let out: Vec<droid.NoticeOrder> = []
             let _ = droid.Notices.new(mut out)
             droid.show_notices(out)
@@ -82,6 +83,7 @@ pub fn each_alert_as_shown(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } { try {
+            settled()?
             let made: Vec<droid.NoticeOrder> = []
             let n = droid.Notices.new(mut made)
             droid.show_notices(made)
@@ -122,6 +124,7 @@ pub fn what_leaves_and_what_stays(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } { try {
+            settled()?
             let made: Vec<droid.NoticeOrder> = []
             let earlier = droid.Notices.new(mut made)
             droid.show_notices(made)
@@ -171,6 +174,7 @@ pub fn expired_session(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } { try {
+            settled()?
             let made: Vec<droid.NoticeOrder> = []
             let n = droid.Notices.new(mut made)
             droid.show_notices(made)

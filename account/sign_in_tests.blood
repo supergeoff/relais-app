@@ -255,7 +255,7 @@ test "R-086 R-087 an IPv4-mapped address and a signed port are read as OkHttp do
 }
 
 test "R-086 only HTTPS or the loopback address is accepted" {
-    for address in ["http://example.com", "http://localhost:3000", "ftp://x", "https://u:p@example.com", "https://example.com?a=1", "https://example.com?", "https://example.com/#", "nothing", "https://", "https://exa mple.com", "https://example.com:0", "https://example.com:99999", "https://a..b"] {
+    for address in ["http://example.com", "http://localhost:3000", "ftp://x", "https://u:p@example.com", "https://example.com?a=1", "https://example.com?", "https://example.com/#", "nothing", "https://", "https://exa mple.com", "https://example.com:0", "https://example.com:99999", "https://a..b", "https://%5B", "https://%5Bé", "https://[::1"] {
         assert server_address(address) == .None
     }
     provide { Disk.Fake, Server.Fake, Hands.Fake, FakeSecrets, Browser.Fake } {

@@ -379,8 +379,6 @@ priv struct Alarm { due_ms: i64, id: u64 }
 
 priv const READ_MS: u64 = 10
 priv const WRITE_MS: u64 = 10000
-/// A signal may be large, and the original set no limit.
-priv const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
 
 priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>, tell: std.sync.Sink<RelayEvent>)
     needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
@@ -413,7 +411,7 @@ priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>,
                         let token: Result<str, net.Problem> = try account.Session.token(120)
                         events.push_back(.Token { link: id, ask, token: move token })
                     }
-                    .After { ms, id } => alarms.push(Alarm { due_ms: net.Time.now().ticks_ms + ms, id })
+                    .After { ms, id } => alarms.push(Alarm { due_ms: net.Time.now().ticks_ms.saturating_add(ms), id })
                     .Heard { signal } => say(tell, .Heard { run, signal: signal.clone() })
                     .Tell { signal } => say(tell, .Signal { run, signal: signal.clone() })
                     .Expired => {
@@ -495,16 +493,8 @@ priv fn connect(id: u64) -> Socket
         // Cleartext never leaves this machine.
         fail net.Problem.Unreachable { unsent: true }
     }
-    let config = http.WsDialConfig {
-        allow_insecure: url.starts_with("ws:"),
-        allow_private_ips: true,
-        connect_timeout_ms: 10000,
-        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES },
-    }
     try {
-        provide { http.DnsLookup } {
-        Socket { id, conn: http.WsConn.connect(url, [("User-Agent", "okhttp/5.3.2")], .None, config)? }
-        }
+        provide { http.DnsLookup } { Socket { id, conn: call.open(url)? } }
     } catch {
         _ => fail net.Problem.Unreachable { unsent: false },
     }
