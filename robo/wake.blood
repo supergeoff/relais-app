@@ -1,10 +1,10 @@
 /// The wake locks, the alarm and what is listened to.
 namespace robo
 
-priv fn held(lock: droid.Obj) -> bool needs { droid.Java } fails { droid.Thrown } { droid.bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])? }
+fn held(lock: droid.Obj) -> bool needs { droid.Java } fails { droid.Thrown } { droid.bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])? }
 
 /// The clock of the phone goes on.
-priv fn later(ms: i64) needs { droid.Java } fails { droid.Thrown } { let _ = droid.Java.static_call("android/os/SystemClock.sleep(J)V", [.Long { v: ms }])? }
+fn later(ms: i64) needs { droid.Java } fails { droid.Thrown } { let _ = droid.Java.static_call("android/os/SystemClock.sleep(J)V", [.Long { v: ms }])? }
 
 /// A-129 A-137 a partial lock, not counted, with a limit. Robolectric shows the last lock made: that of the checks.
 @export("Java_top_supergeoff_relais_RoboWake_lockOfTheChecks")

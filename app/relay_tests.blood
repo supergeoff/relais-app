@@ -1122,3 +1122,67 @@ test "A-078 a phone whose account was just left by a sign-in dates nothing" {
     }
     std.sync.Shared.release_mutex(move device)
 }
+
+test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the end told at its opening" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        let (generation, link) = exchange(mut r, at, 1, mut out)
+        step(mut r, .SpeakerIdle, mut out)
+        let now_s = net.Time.now().wall_ms / 1000
+        for (left, renewed) in [(3600i64, false), (100i64, true)] {
+            step(mut r, .Opening { generation, access_ends_s: .Some(now_s + left) }, mut out)
+            out.clear()
+            r.receive(at, .Awake { on: true }, net.Time.now(), mut out)
+            let hung = false
+            for effect in out {
+                if effect is .Work { generation: of, work: .Hangup { at: over } } { hung = of == generation && over == link }
+            }
+            assert hung == renewed
+        }
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-068 A-079 the refusal of an earlier attempt is ignored" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        let out: Vec<RelayEffect> = []
+        let r = relay(mut out)
+        step(mut r, .SignIn { address: SERVER }, mut out)
+        step(mut r, .SignIn { address: SERVER }, mut out)
+        step(mut r, .SignInWaiting { attempt: 2, url: "new" }, mut out)
+        step(mut r, .SignInRefused { attempt: 1, failure: .TimedOut }, mut out)
+        assert r.account == .Waiting { url: "new" } && r.sign_in_error is .None
+        step(mut r, .SignInRefused { attempt: 2, failure: .TimedOut }, mut out)
+        assert r.sign_in_error is .Some(_) && !(r.account is .Waiting { .. })
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+}
+
+test "A-079 the end of the sound says nothing to the phone of the old account" {
+    let device = machine_device()
+    provide { std.sys.Host, app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()),
+        app.Ears(device.share()), net.Time.Live("UTC"), net.Ids.Live } {
+        signed_account(SERVER, 4102444800)
+        let guard = new_guard()
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Téléphone", false, net.Time.now(), mut out)
+        let at = r.take("s1", net.Time.now(), mut out)
+        let _ = exchange(mut r, at, 1, mut out)
+        signed_again(mut r, guard, mut out)
+        out.clear()
+        step(mut r, .SpeakerIdle, mut out)
+        assert out.is_empty()
+        Relay.drop(move r)
+        std.sync.Shared.release_mutex(move guard)
+    }
+    std.sync.Shared.release_mutex(move device)
+}

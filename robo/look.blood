@@ -2,7 +2,16 @@
 namespace robo
 
 /// The last line of every test: a failed `assert` ends the exported function before it, without a word to JUnit.
+/// Every test has an application, whose engine starts on its own thread: Robolectric must not take Android away
+/// from it in the middle of its start.
 fn passed(name: str) needs { droid.Java } fails { droid.Thrown } {
+    let engine = droid.Java.static_field("top/supergeoff/relais/App.engine:J")?.as_long().to_u64()
+    let turns: u64 = 0
+    while app.shown(engine).0 is .None {
+        turns += 1
+        assert turns < 1000
+        let _ = droid.Java.static_call("java/lang/Thread.sleep(J)V", [.Long { v: 10 }])?
+    }
     let out = droid.Java.static_field("java/lang/System.out:Ljava/io/PrintStream;")?.as_obj()
     droid.unit(out, "java/io/PrintStream.println(Ljava/lang/String;)V", [.Text { s: "\nfini $name" }])?
 }
