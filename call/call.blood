@@ -789,8 +789,15 @@ fn trimmed(text: str) -> str {
     out
 }
 
-/// The bytes of the sound of one delta. Missing padding is accepted, as by the original.
+/// The bytes of the sound of one delta, read as `Base64.getDecoder()` reads it: padding may be left out, but
+/// when written it completes the last group of four and ends the text.
 fn sound_of(delta: str) -> Vec<u8> fails { std.NotFound } {
+    // `.Lenient` stops at the first `=`, so what follows it is checked here.
+    let data = std.bytes.find_byte(std.bytes.of_str(delta), 0, delta.len(), '=')
+    if data < delta.len() {
+        let padding = delta.len() - data
+        if delta.len() % 4 != 0 || padding > 2 || delta.byte(delta.len() - 1) != '=' { fail std.NotFound {} }
+    }
     let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec_with(std.bytes.of_str(delta), .Standard, .Lenient)
     match move decoded {
         .Ok(bytes) => move bytes
@@ -971,11 +978,8 @@ fn Call.item(mut c: Call, event: std.json.Value, mut out: Vec<Effect>) fails { s
         c.send(.AnimationResult { call_id, status: "unavailable" }, mut out)
         return
     }
-    let arguments: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(required(item, "arguments")?)
-    let request: str = match move arguments {
-        .Ok(value) => required(value, "request")?
-        .Err(_) => fail std.NotFound {}
-    }
+    let .Some(arguments) = net.read_json(required(item, "arguments")?) else { fail std.NotFound {} }
+    let request = required(arguments, "request")?
     let item_id: Option<str> = .None
     if found is .Some(i) {
         c.conn.responses[i].delegated = true

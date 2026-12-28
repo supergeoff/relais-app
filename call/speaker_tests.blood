@@ -295,3 +295,104 @@ fn drop_queue_for_test(move q: std.sync.Shared<SpeakerQueue>) {
         std.sync.Channel.release(move wake)
     }
 }
+
+/// An output whose opening and closing last until the test lets them end.
+struct Gates {
+    /// What the output is doing: [IN_OPEN], [IN_WRITE] or [IN_CLOSE].
+    events: std.sync.Channel<u64>
+    /// Closed to let the openings end.
+    opening: std.sync.Channel<()>
+    /// Closed to let the closings end.
+    closing: std.sync.Channel<()>
+    /// Openings and closings that ended.
+    ended: std.sync.Mutex<u64>
+}
+
+priv const IN_OPEN: u64 = 1
+priv const IN_WRITE: u64 = 2
+priv const IN_CLOSE: u64 = 3
+
+/// So that a speaker which holds its lock over the output fails instead of hanging.
+priv const GATE_NS: u64 = 2000000000
+
+fn drop_gates(move gates: std.sync.Shared<Gates>) {
+    std.sync.Shared.release_with(move gates) { move g =>
+        let Gates { events, opening, closing, ended } = move g
+        std.sync.Channel.release(move events)
+        std.sync.Channel.release(move opening)
+        std.sync.Channel.release(move closing)
+        let _ = std.sync.Mutex.into_inner(move ended)
+    }
+}
+
+layer Outputs.Slow(move gates: std.sync.Shared<Gates>): Outputs {
+    defer drop_gates(move gates)
+    fn open() -> Option<u64> {
+        gates.with({ g =>
+            let _ = g.events.try_send(IN_OPEN)
+            let _ = g.opening.recv_timeout(GATE_NS)
+            g.ended.with({ mut n => n += 1 })
+        })
+        .Some(0)
+    }
+    fn free(line: u64) -> i64 fails { LineLost } { 4800 }
+    fn position(line: u64) -> i64 fails { LineLost } { 0 }
+    fn write(line: u64, pcm: [u8]) fails { LineLost } { gates.with({ g => let _ = g.events.try_send(IN_WRITE) }) }
+    fn close(line: u64) {
+        gates.with({ g =>
+            let _ = g.events.try_send(IN_CLOSE)
+            let _ = g.closing.recv_timeout(GATE_NS)
+            g.ended.with({ mut n => n += 1 })
+        })
+    }
+    fn present() -> bool { true }
+    fn nanos() -> i64 { 0 }
+}
+
+fn wait_for(gates: std.sync.Shared<Gates>, event: u64) {
+    gates.with({ g =>
+        loop {
+            match g.events.recv_timeout(GATE_NS) {
+                .Ok(found) => if found == event { break }
+                .Err(_) => assert false
+            }
+        }
+    })
+}
+
+fn ended(gates: std.sync.Shared<Gates>) -> u64 { gates.with({ g => g.ended.with({ n => n }) }) }
+
+test "R-283 R-284 an output that opens or closes slowly holds nobody" {
+    let gates: std.sync.Shared<Gates> = std.sync.Shared.new(Gates {
+        events: std.sync.Channel.new(0),
+        opening: std.sync.Channel.new(0),
+        closing: std.sync.Channel.new(0),
+        ended: std.sync.Mutex.new(0),
+    })
+    let queue: std.sync.Shared<SpeakerQueue> = std.sync.Shared.new(SpeakerQueue.new())
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Outputs.Slow(gates.share()) } {
+        scope {
+            let thread = fork { drive_speaker(queue, { => () }) }
+            provide { Speaker.Queued(queue.share()) } {
+                Speaker.play(Vec.filled(2400, 0u8))
+                wait_for(gates, IN_OPEN)
+                Speaker.play(Vec.filled(2400, 0u8))
+                assert Speaker.played_samples() == 0
+                assert ended(gates) == 0
+                gates.with({ g => g.opening.close() })
+                wait_for(gates, IN_WRITE)
+                Speaker.stop()
+                wait_for(gates, IN_CLOSE)
+                Speaker.play(Vec.filled(2400, 0u8))
+                assert Speaker.played_samples() == 0
+                Speaker.stop()
+                assert ended(gates) == 1
+                gates.with({ g => g.closing.close() })
+            }
+            queue.with({ q => q.close() })
+            let _ = std.tasks.Task.join(move thread)
+        }
+    }
+    drop_queue_for_test(move queue)
+    drop_gates(move gates)
+}

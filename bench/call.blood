@@ -98,7 +98,9 @@ fn CallHost.handle(mut h: CallHost, w: Wires, mut r: Rig, move out: Out) needs {
     match move out {
         .Timer { id } =>
             if id >= TAKEN_TIMER {
-                h.note(w, (h.taken.lookup(id - TAKEN_TIMER) ?? "").clone())
+                let found = h.taken.lookup(id - TAKEN_TIMER)
+                assert found is .Some
+                h.note(w, (found ?? "").clone())
             } else {
                 h.step(w, mut r, .Timer { id })
             }

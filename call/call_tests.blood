@@ -519,6 +519,79 @@ test "R-217 R-224 a take held behind an open segment gets no silence of its own"
     assert r.result_of(second) == .None
 }
 
+test "R-216 R-219 a short sentence during a slow opening is not lost and delays start when it is sent" {
+    let r = rig()
+    r.gated = true
+    r.talk(300)
+    let take = r.end()
+    r.pass(20000)
+    assert r.result_of(take) == .None
+    r.gated = false
+    r.run()
+    // The resampler holds the last sample.
+    assert r.voice_bytes(1) + 2 == 300 * 48
+    r.pass(1000)
+    assert r.result_of(take) == .None
+    r.hear("a", "yes")
+    r.pass(700)
+    assert r.result_of(take) == .Some(understood_as("yes", "a"))
+}
+
+test "R-224 a late segment that stays open ends the call even with a take waiting" {
+    let r = rig()
+    r.understood("a", "one")
+    r.started("late")
+    let _ = r.start()
+    r.say(200, 2)
+    let take = r.end()
+    r.pass(3200)
+    assert r.result_of(take) == .Some(.Unavailable)
+    assert r.voice_bytes(2) == 0
+}
+
+test "R-217 R-218 a take started during an open segment is held and the segment keeps its take" {
+    let r = rig()
+    let _ = r.start()
+    r.say(200, 1)
+    r.run()
+    r.started("a")
+    let first = r.end()
+    let _ = r.start()
+    r.say(200, 2)
+    r.pass(600)
+    assert r.voice_bytes(2) == 0
+    // The first take still needs its silence.
+    assert r.silences() == 13
+    r.stopped("a")
+    r.transcribed("a", "first")
+    r.pass(800)
+    assert r.result_of(first) == .Some(understood_as("first", "a"))
+    assert r.voice_bytes(2) > 0
+    r.hear("b", "second")
+    let second = r.end()
+    r.pass(800)
+    assert r.result_of(second) == .Some(understood_as("second", "b"))
+}
+
+test "R-232 sound is base64 as the JVM reads it: padding may be left out, not written wrong" {
+    // Missing padding, then whole padding.
+    for (text, bytes) in [("", 0u64), ("AB", 1u64), ("ABC", 2u64), ("AA==", 1u64), ("AAA=", 2u64)] {
+        let read: Result<Vec<u8>, std.NotFound> = try sound_of(text)
+        match read {
+            .Ok(found) => assert found.len() == bytes
+            .Err(_) => assert false
+        }
+    }
+    let damaged: Vec<str> = ["AB=C", "AB=", "AB==CD", "AAAA=", "AAAA====", "=", "A", "A===", "AB\nCD"]
+    for text in damaged {
+        assert (try sound_of(text)) is .Err { .. }
+    }
+    let r = rig()
+    r.talk(100)
+    r.server("{\"type\":\"response.output_audio.delta\",\"response_id\":\"r\",\"item_id\":\"s\",\"delta\":\"AB=\"}")
+    assert r.closes() == [protocol()]
+}
+
 test "R-225 R-226 a ping leaves every 10 s and a silent server ends the call after 45" {
     let r = rig()
     r.talk(200)

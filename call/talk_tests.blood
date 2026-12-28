@@ -1,0 +1,1639 @@
+/// The port of `DelegationTest`: the conversation over a false Open WebUI in memory and a false voice link, in
+/// virtual time. A job runs as soon as it is asked, unless one is held back.
+namespace call.talk
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// The server answers 500.
+    Refuse
+    /// The request never arrives, and nobody knows it.
+    LostBefore
+    /// The request is applied, its reply is lost.
+    LostAfter
+    /// The connection is refused: the request never leaves.
+    Unsent
+}
+
+priv struct Fault { key: str, mode: Mode, times: u64 }
+
+priv struct Chat {
+    id: str
+    title: str
+    current: str = ""
+    messages: Vec<(str, std.json.Value)> = []
+    runs: Vec<str> = []
+}
+
+priv struct World {
+    chats: Vec<Chat> = []
+    faults: Vec<Fault> = []
+    /// The questions submitted to the chat model.
+    asked: Vec<str> = []
+    cancels: u64 = 0
+    models: str = "[\"m\"]"
+    cancel_works: bool = true
+    /// "METHOD /path" of every request.
+    requests: Vec<str> = []
+    now: i64 = 1798027200000
+    ids: u64 = 0
+    queued: i64 = 0
+    played: i64 = 0
+    stops: u64 = 0
+}
+
+priv shareable service Fake {
+    fn seed(id: str, busy: bool);
+    fn fail_on(key: str, mode: Mode, times: u64);
+    fn heal();
+    fn set_models(models: str);
+    fn break_cancel();
+    fn finish(id: str, text: str);
+    fn tool(id: str, status: str);
+    fn resume(id: str);
+    fn stall(id: str);
+    fn contents(chat: str) -> Vec<str>;
+    fn last_id(chat: str) -> str;
+    fn message_of(id: str) -> str;
+    fn asked() -> Vec<str>;
+    fn cancels() -> u64;
+    fn requests(key: str) -> u64;
+    fn chat_count() -> u64;
+    fn hear_millis(millis: i64);
+    fn hear_all();
+    fn queued() -> i64;
+    fn stops() -> u64;
+    fn advance_to(ms: i64);
+    fn time() -> i64;
+}
+
+fn parse(text: str) -> std.json.Value {
+    let .Some(value) = net.read_json(text) else {
+        assert false
+        return .Null
+    }
+    value
+}
+
+fn quote(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+fn member(v: std.json.Value, name: str) -> std.json.Value { webui.field(v, name) }
+
+fn text_of(v: std.json.Value, name: str) -> str { member(v, name).as_str() ?? "" }
+
+/// The object with these members replaced or added.
+fn changed(v: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.buf.get(keys, i)
+            if patch.get_view(name) is .None {
+                std.buf.push(mut o.keys, name.clone())
+                std.buf.push(mut o.values, std.buf.get(values, i).clone())
+            }
+        }
+    }
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            std.buf.push(mut o.keys, std.buf.get(keys, i).clone())
+            std.buf.push(mut o.values, std.buf.get(values, i).clone())
+        }
+    }
+    (move o).finish()
+}
+
+fn chat_at(w: World, id: str) -> Option<u64> {
+    for i in 0..w.chats.len() {
+        if w.chats[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn holder(w: World, message_id: str) -> (u64, u64) {
+    for c in 0..w.chats.len() {
+        for m in 0..w.chats[c].messages.len() {
+            if w.chats[c].messages[m].0 == message_id { return (c, m) }
+        }
+    }
+    assert false
+    (0, 0)
+}
+
+fn change(mut w: World, id: str, patch: str) {
+    let at = holder(w, id)
+    let next = changed(w.chats[at.0].messages[at.1].1, parse(patch))
+    w.chats[at.0].messages[at.1] = (id.clone(), move next)
+}
+
+fn put_message(mut chat: Chat, id: str, message: std.json.Value) {
+    for i in 0..chat.messages.len() {
+        if chat.messages[i].0 == id {
+            chat.messages[i] = (id.clone(), message.clone())
+            return
+        }
+    }
+    chat.messages.push((id.clone(), message.clone()))
+}
+
+fn merge(mut chat: Chat, sent: std.json.Value) {
+    if member(sent, "title").as_str() is .Some(title) { chat.title = title }
+    let history = member(sent, "history")
+    if member(history, "messages") is .Object { keys, values } {
+        for i in 0..keys.len() { put_message(mut chat, std.buf.get(keys, i), std.buf.get(values, i)) }
+        chat.current = text_of(history, "currentId")
+    }
+}
+
+fn shown(chat: Chat, models: str) -> str {
+    let messages: Vec<str> = []
+    for m in chat.messages { messages.push("${quote(m.0)}:${m.1.encode()}") }
+    let runs: Vec<str> = []
+    for r in chat.runs { runs.push(quote(r)) }
+    "{\"id\":${quote(chat.id)},\"title\":${quote(chat.title)},\"run_ids\":[${std.text.join(runs, ",")}],\"chat\":{\"models\":$models,\"history\":{\"currentId\":${quote(chat.current)},\"messages\":{${std.text.join(messages, ",")}}}}}"
+}
+
+fn answered(mut w: World, method: str, path: str, body: std.json.Value) -> (u64, str) {
+    if path == "/api/models" { return (200, "{\"data\":[{\"id\":\"m\"}]}") }
+    if path == "/api/v1/users/user/settings" { return (200, "{\"ui\":{\"autoTags\":false}}") }
+    if path == "/api/config" { return (200, "{\"features\":{}}") }
+    if path == "/api/v1/auths/" { return (200, "{\"name\":\"Ann\",\"role\":\"user\"}") }
+    if path == "/api/v1/system_model/title/completions" {
+        return (200, r#"{"choices":[{"message":{"content":"{\"title\":\"Sky\"}"}}]}"#)
+    }
+    if path == "/api/v1/chats/" {
+        let list: Vec<str> = []
+        for chat in w.chats { list.push("{\"id\":${quote(chat.id)},\"title\":${quote(chat.title)},\"updated_at\":1700000000}") }
+        return (200, "[${std.text.join(list, ",")}]")
+    }
+    if path == "/api/v1/chats/new" {
+        let id = "chat${w.chats.len() + 1}"
+        let chat = Chat { id: id.clone(), title: "New Chat" }
+        merge(mut chat, member(body, "chat"))
+        w.chats.push(move chat)
+        return (200, "{\"id\":${quote(id)}}")
+    }
+    if path == "/api/chat/completions" {
+        let .Some(c) = chat_at(w, text_of(body, "chat_id")) else { return (401, "{}") }
+        let question = member(body, "user_message")
+        w.asked.push(text_of(question, "content"))
+        let id = text_of(body, "id")
+        let answer = parse("{\"id\":${quote(id)},\"parentId\":${quote(text_of(question, "id"))},\"role\":\"assistant\",\"content\":\"\",\"done\":false,\"model\":\"m\"}")
+        put_message(mut w.chats[c], id, answer)
+        w.chats[c].current = id.clone()
+        w.chats[c].runs.push("run-$id")
+        return (200, "{\"status\":true}")
+    }
+    let tail = path["/api/v1/chats/".len()..].clone()
+    let parts: Vec<str> = []
+    for part in tail.split("/") { parts.push(part.clone()) }
+    let .Some(c) = chat_at(w, parts[0]) else { return (401, "{}") }
+    if path.ends_with("/runs/cancel") {
+        w.cancels += 1
+        if w.cancel_works {
+            for i in 0..w.chats[c].messages.len() {
+                if member(w.chats[c].messages[i].1, "done").as_bool() == .Some(false) {
+                    let id = w.chats[c].messages[i].0.clone()
+                    change(mut w, id, r#"{"done":true,"output":[{"type":"message","status":"incomplete","content":[]}]}"#)
+                }
+            }
+            w.chats[c].runs.clear()
+        }
+        return (200, "{}")
+    }
+    if parts.len() == 3 {
+        let at = holder(w, parts[2])
+        let meta = member(w.chats[at.0].messages[at.1].1, "meta")
+        change(mut w, parts[2], "{\"meta\":${changed(meta, body).encode()}}")
+        return (200, "{}")
+    }
+    if method == "POST" {
+        merge(mut w.chats[c], member(body, "chat"))
+        return (200, "{}")
+    }
+    (200, shown(w.chats[c], w.models))
+}
+
+/// What the server does of a request, with the faults planned for it: nothing means the reply is lost.
+fn serve(mut w: World, request: net.Request) -> (Option<(u64, str)>, bool) {
+    let method = if request.method is .Get { "GET" } else { "POST" }
+    let full = request.url["https://host.example".len()..].clone()
+    let path = full.split("?")[0].clone()
+    let key = "$method $path"
+    w.requests.push(key.clone())
+    let fault: Option<Mode> = .None
+    for f in mut w.faults {
+        if f.key == key && f.times > 0 {
+            f.times -= 1
+            fault = .Some(f.mode)
+            break
+        }
+    }
+    let body: std.json.Value = match request.body {
+        .Some(text) => parse(text)
+        .None => .Null
+    }
+    match fault {
+        .None => (.Some(answered(mut w, method, path, body)), false)
+        .Some(mode) => match mode {
+            .Refuse => (.Some((500, "{}")), false)
+            .LostBefore => (.None, false)
+            .LostAfter => {
+                let _ = answered(mut w, method, path, body)
+                (.None, false)
+            }
+            .Unsent => (.None, true)
+        }
+    }
+}
+
+layer Fake.Memory: net.Http, net.Time, net.Pause, net.Ids, account.Session, call.Speaker, ModelChoice, Fake {
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World {})
+
+    fn once(request: net.Request) -> net.Reply fails { net.Problem } {
+        let done = std.sync.Shared.with_mutex(world, { mut w => serve(mut w, request) })
+        let .Some(reply) = done.0 else { fail net.Problem.Unreachable { unsent: done.1 } }
+        net.Reply { status: reply.0, text: reply.1.clone() }
+    }
+    fn now() -> net.Now {
+        let at = std.sync.Shared.with_mutex(world, { mut w => w.now })
+        net.Now { wall_ms: at, ticks_ms: at }
+    }
+    fn offset_s(wall_ms: i64) -> i64 { 0 }
+    fn zone() -> str { "UTC" }
+    fn sleep(ms: i64) { std.sync.Shared.with_mutex(world, { mut w => w.now += ms }) }
+    fn uuid() -> str {
+        let n = std.sync.Shared.with_mutex(world, { mut w =>
+            w.ids += 1
+            w.ids
+        })
+        "u$n"
+    }
+    fn token(min_valid_s: i64) -> str fails { net.Problem } { "access" }
+    fn server() -> str fails { net.Problem } { "https://host.example" }
+    fn ends_at() -> Option<i64> { .Some(42) }
+    fn account_name() -> str fails { net.Problem } { "Ann" }
+    fn server_version() -> str fails { net.Problem } { "1" }
+    fn sign_out() -> bool { true }
+
+    fn play(pcm24k: Vec<u8>) {
+        std.sync.Shared.with_mutex(world, { mut w => w.queued += (pcm24k.len() / 2).to_i64() })
+    }
+    fn stop() {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            w.stops += 1
+            w.queued = w.played
+        })
+    }
+    fn played_samples() -> i64 { std.sync.Shared.with_mutex(world, { mut w => w.played }) }
+    fn available() -> bool { true }
+
+    fn model() -> str fails { net.Problem } { "m" }
+
+    fn seed(id: str, busy: bool) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let chat = Chat { id: id.clone(), title: "Seeded", current: "old" }
+            put_message(mut chat, "old", parse(r#"{"id":"old","parentId":null,"role":"user","content":"Earlier"}"#))
+            if busy {
+                put_message(mut chat, "other", parse(r#"{"id":"other","parentId":"old","role":"assistant","content":"","done":false}"#))
+                chat.current = "other"
+                chat.runs.push("elsewhere")
+            }
+            w.chats.push(move chat)
+        })
+    }
+    fn fail_on(key: str, mode: Mode, times: u64) {
+        std.sync.Shared.with_mutex(world, { mut w => w.faults.push(Fault { key: key.clone(), mode, times }) })
+    }
+    fn heal() { std.sync.Shared.with_mutex(world, { mut w => w.faults.clear() }) }
+    fn set_models(models: str) { std.sync.Shared.with_mutex(world, { mut w => w.models = models.clone() }) }
+    fn break_cancel() { std.sync.Shared.with_mutex(world, { mut w => w.cancel_works = false }) }
+    fn finish(id: str, text: str) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            change(mut w, id, "{\"done\":true,\"content\":${quote(text)},\"output\":[]}")
+            w.chats[holder(w, id).0].runs.clear()
+        })
+    }
+    fn tool(id: str, status: str) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            change(mut w, id, "{\"output\":[{\"type\":\"function_call\",\"call_id\":\"t\",\"name\":\"x\",\"status\":\"$status\"}]}")
+            if status == "pending" { w.chats[holder(w, id).0].runs.clear() }
+        })
+    }
+    fn resume(id: str) {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            change(mut w, id, r#"{"output":[{"type":"function_call","call_id":"t","name":"x","status":"completed"}]}"#)
+            w.chats[holder(w, id).0].runs.push("resumed")
+        })
+    }
+    fn stall(id: str) { std.sync.Shared.with_mutex(world, { mut w => w.chats[holder(w, id).0].runs.clear() }) }
+    fn contents(chat: str) -> Vec<str> {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let out: Vec<str> = []
+            if chat_at(w, chat) is .Some(c) {
+                for m in w.chats[c].messages { out.push(text_of(m.1, "content")) }
+            }
+            out
+        })
+    }
+    fn last_id(chat: str) -> str {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let .Some(c) = chat_at(w, chat) else { return "" }
+            w.chats[c].messages[w.chats[c].messages.len() - 1].0.clone()
+        })
+    }
+    fn message_of(id: str) -> str {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let at = holder(w, id)
+            w.chats[at.0].messages[at.1].1.encode()
+        })
+    }
+    fn asked() -> Vec<str> { std.sync.Shared.with_mutex(world, { mut w => w.asked.clone() }) }
+    fn cancels() -> u64 { std.sync.Shared.with_mutex(world, { mut w => w.cancels }) }
+    fn requests(key: str) -> u64 {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            let n: u64 = 0
+            for seen in w.requests {
+                if seen == key { n += 1 }
+            }
+            n
+        })
+    }
+    fn chat_count() -> u64 { std.sync.Shared.with_mutex(world, { mut w => w.chats.len() }) }
+    fn hear_millis(millis: i64) {
+        std.sync.Shared.with_mutex(world, { mut w => w.played = std.num.min(w.queued, w.played + millis * 24) })
+    }
+    fn hear_all() { std.sync.Shared.with_mutex(world, { mut w => w.played = w.queued }) }
+    fn queued() -> i64 { std.sync.Shared.with_mutex(world, { mut w => w.queued }) }
+    fn stops() -> u64 { std.sync.Shared.with_mutex(world, { mut w => w.stops }) }
+    fn advance_to(ms: i64) { std.sync.Shared.with_mutex(world, { mut w => w.now = std.num.max(w.now, ms) }) }
+    fn time() -> i64 { std.sync.Shared.with_mutex(world, { mut w => w.now }) }
+}
+
+priv bundle Env = { webui.Web, ModelChoice, call.Speaker, Fake }
+
+@derive(Copy)
+priv struct Timer { at: i64, id: u64 }
+
+priv struct Waiting { id: u64, job: Job }
+
+priv struct Rig {
+    talk: Talk
+    now: i64
+    due: Vec<u64> = []
+    link: u64 = 0
+    /// Each command sent to the voice server.
+    sent: Vec<str> = []
+    closed_links: Vec<u64> = []
+    jobs: Vec<Waiting> = []
+    held: Vec<Waiting> = []
+    hold_next: bool = false
+    /// Keeps the titling of a new chat back.
+    hold_title: bool = false
+    forgotten: Vec<u64> = []
+    timers: Vec<Timer> = []
+    events: Vec<(u64, TurnEvent)> = []
+    over: Vec<u64> = []
+    approvals: Vec<str> = []
+    closed: u64 = 0
+    taken: Vec<call.Take> = []
+    items: u64 = 0
+}
+
+priv struct Asked { number: u64, item: str }
+
+fn rig_on(chat_id: Option<str>) -> Rig needs { Env } {
+    let out: Vec<Effect> = []
+    let r = Rig { talk: Talk.new(chat_id, mut out), now: Fake.time() }
+    r.apply(out)
+    r.run()
+    r
+}
+
+fn rig() -> Rig needs { Env } { rig_on(.None) }
+
+fn Rig.at(r: Rig) -> net.Now { net.Now { wall_ms: r.now, ticks_ms: r.now } }
+
+fn Rig.apply(mut r: Rig, effects: Vec<Effect>) needs { Env } {
+    for effect in effects {
+        match effect {
+            .Open { link, .. } => r.due.push(link)
+            .Send { command, .. } => r.sent.push(command.to_json())
+            .Close { link } => r.closed_links.push(link)
+            .Taken { take, .. } => r.taken.push(take.clone())
+            .Job { id, job } => {
+                let waiting = Waiting { id, job: job.clone() }
+                let title = r.hold_title && waiting.job is .Title { .. }
+                if title || r.hold_next {
+                    r.hold_next = false
+                    r.held.push(move waiting)
+                } else {
+                    r.jobs.push(move waiting)
+                }
+            }
+            .Forget { id } => {
+                r.forgotten.push(id)
+                r.jobs.retain({ j => j.id != id })
+                r.held.retain({ j => j.id != id })
+            }
+            .After { ms, id } => r.timers.push(Timer { at: r.now + ms, id })
+            .Turn { turn, event } => r.events.push((turn, event.clone()))
+            .TurnOver { turn } => r.over.push(turn)
+            .Heard { .. } => {}
+            .Approval { chat_id } => r.approvals.push(chat_id.clone())
+            .Closed => r.closed += 1
+        }
+    }
+}
+
+fn Rig.event(mut r: Rig, move event: Event) needs { Env } {
+    let out: Vec<Effect> = []
+    r.talk.step(move event, r.at(), mut out)
+    r.apply(out)
+}
+
+/// Answers the openings and runs the jobs until nothing is left.
+fn Rig.run(mut r: Rig) needs { Env } {
+    loop {
+        if !r.due.is_empty() {
+            let .Ok(link) = try r.due.remove(0) else { break }
+            r.link = link
+            r.event(.Call { event: .Ready { link, ready: call.Ready { model: "voice-model", voice: "voice" } } })
+        } else if !r.jobs.is_empty() {
+            let .Ok(waiting) = try r.jobs.remove(0) else { break }
+            let done = run(waiting.job)
+            r.event(.Job { id: waiting.id, done })
+        } else {
+            break
+        }
+    }
+}
+
+fn Rig.release(mut r: Rig) needs { Env } {
+    assert r.held.len() == 1
+    let .Ok(waiting) = try r.held.remove(0) else { return }
+    r.jobs.push(move waiting)
+    r.run()
+}
+
+fn Rig.pass(mut r: Rig, millis: i64) needs { Env } {
+    let until = r.now + millis
+    r.run()
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..r.timers.len() {
+            if r.timers[i].at <= until && (next is .None || r.timers[i].at < r.timers[next ?? 0].at) { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        let .Ok(timer) = try r.timers.remove(i) else { break }
+        r.now = timer.at
+        Fake.advance_to(r.now)
+        r.event(.Timer { id: timer.id })
+        r.run()
+    }
+    r.now = until
+    Fake.advance_to(until)
+}
+
+fn Rig.server(mut r: Rig, json: str) needs { Env } {
+    r.event(.Call { event: .Message { link: r.link, event: parse(json) } })
+}
+
+fn Rig.created(mut r: Rig, id: str, key: str, value: str) needs { Env } {
+    r.server("{\"type\":\"response.created\",\"response\":{\"id\":\"$id\",\"metadata\":{\"$key\":\"$value\"}}}")
+}
+
+fn Rig.sound(mut r: Rig, id: str, millis: u64) needs { Env } {
+    let pcm = std.enc.base64_str(Vec.filled(millis * 48, 0u8).view_of(), .Standard)
+    r.server("{\"type\":\"response.output_audio.delta\",\"response_id\":\"$id\",\"item_id\":\"speech-$id\",\"content_index\":0,\"delta\":\"$pcm\"}")
+}
+
+fn Rig.speak(mut r: Rig, id: str, text: str, millis: u64) needs { Env } {
+    r.sound(id, millis)
+    r.server("{\"type\":\"response.output_audio_transcript.done\",\"response_id\":\"$id\",\"item_id\":\"speech-$id\",\"transcript\":${quote(text)}}")
+}
+
+/// A transcript that has no final text yet.
+fn Rig.draft(mut r: Rig, id: str, text: str) needs { Env } {
+    r.server("{\"type\":\"response.output_audio_transcript.delta\",\"response_id\":\"$id\",\"item_id\":\"speech-$id\",\"delta\":${quote(text)}}")
+}
+
+fn Rig.done(mut r: Rig, id: str, status: str) needs { Env } {
+    r.server("{\"type\":\"response.done\",\"response\":{\"id\":\"$id\",\"status\":\"$status\"}}")
+}
+
+fn Rig.function(mut r: Rig, response: str, call_id: str, name: str) needs { Env } {
+    r.server("{\"type\":\"response.output_item.done\",\"response_id\":\"$response\",\"item\":{\"type\":\"function_call\",\"status\":\"completed\",\"name\":\"$name\",\"call_id\":\"$call_id\",\"arguments\":\"{\\\"request\\\":\\\"the voice's own words\\\"}\"}}")
+}
+
+fn Rig.delegate(mut r: Rig, response: str, call_id: str) needs { Env } {
+    r.function(response, call_id, "generate_chat_completion")
+}
+
+fn Rig.lose(mut r: Rig, cause: call.Cause) needs { Env } {
+    r.event(.Call { event: .Lost { link: r.link, cause } })
+}
+
+fn network_lost() -> call.Cause { .Bridge { code: .Some(1006), refusal: .None, loss: .Network } }
+
+/// `start`, speech, `send`, then the take is given to the conversation.
+fn Rig.ask(mut r: Rig, text: str) -> Asked needs { Env } {
+    r.items += 1
+    let item = "i${r.items}"
+    let out: Vec<Effect> = []
+    let _ = r.talk.start_take(r.at(), mut out)
+    r.talk.audio(Vec.filled(6400, 1u8).view_of(), r.at(), mut out)
+    r.apply(out)
+    r.run()
+    r.server("{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"$item\"}")
+    r.server("{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"$item\"}")
+    r.server("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"$item\",\"transcript\":${quote(text)}}")
+    let ended: Vec<Effect> = []
+    let _ = r.talk.end_take(r.at(), mut ended)
+    let before = r.taken.len()
+    r.apply(ended)
+    for _ in 0..30 {
+        if r.taken.len() > before { break }
+        r.pass(100)
+    }
+    assert r.taken.len() == before + 1
+    assert r.taken[before] == call.Take.Understood { text: text.clone(), last_item_id: item.clone() }
+    r.take(r.items, text, item)
+    Asked { number: r.items, item }
+}
+
+fn Rig.take(mut r: Rig, number: u64, text: str, item: str) needs { Env } {
+    let out: Vec<Effect> = []
+    r.talk.take(number, text, item, r.at(), mut out)
+    r.apply(out)
+    r.run()
+}
+
+fn Rig.mute(mut r: Rig) needs { Env } {
+    let out: Vec<Effect> = []
+    r.talk.mute(r.at(), mut out)
+    r.apply(out)
+    r.run()
+}
+
+fn Rig.interrupt(mut r: Rig) needs { Env } {
+    let out: Vec<Effect> = []
+    r.talk.interrupt(r.at(), mut out)
+    r.apply(out)
+    r.run()
+}
+
+fn Rig.select(mut r: Rig, chat_id: Option<str>) needs { Env } {
+    let out: Vec<Effect> = []
+    r.talk.select(chat_id, r.at(), mut out)
+    r.apply(out)
+    r.run()
+}
+
+fn Rig.close(mut r: Rig) needs { Env } {
+    let out: Vec<Effect> = []
+    r.talk.close(r.at(), mut out)
+    r.apply(out)
+    r.run()
+}
+
+fn Rig.finish_speaker(mut r: Rig) needs { Env } {
+    Fake.hear_all()
+    r.event(.SpeakerIdle)
+    r.run()
+}
+
+/// A whole response of the voice to a take.
+fn Rig.answers(mut r: Rig, turn: Asked, response: str, text: str) needs { Env } {
+    r.created(response, "input_item_id", turn.item)
+    r.speak(response, text, 100)
+    r.done(response, "completed")
+    r.run()
+}
+
+/// The voice delegates a take, maybe after a few words.
+fn Rig.delegates(mut r: Rig, turn: Asked, response: str, call_id: str, speech: str) needs { Env } {
+    r.created(response, "input_item_id", turn.item)
+    if !speech.is_empty() { r.speak(response, speech, 100) }
+    r.delegate(response, call_id)
+    r.done(response, "completed")
+    r.run()
+    r.finish_speaker()
+}
+
+/// A delegated take and the message of its work.
+fn Rig.working(mut r: Rig, text: str, call_id: str) -> (Asked, str) needs { Env } {
+    let turn = r.ask(text)
+    r.delegates(turn, "r-$call_id", call_id, "")
+    let chat = r.talk.chat_id() ?? ""
+    (turn, Fake.last_id(chat))
+}
+
+fn Rig.follow_up(mut r: Rig, response: str, call_id: str, text: str) needs { Env } {
+    r.created(response, "call_id", call_id)
+    r.speak(response, text, 100)
+    r.done(response, "completed")
+    r.run()
+    r.finish_speaker()
+}
+
+fn Rig.of(r: Rig, turn: Asked) -> Vec<TurnEvent> {
+    let out: Vec<TurnEvent> = []
+    for e in r.events {
+        if e.0 == turn.number { out.push(e.1.clone()) }
+    }
+    out
+}
+
+fn Rig.answers_of(r: Rig, turn: Asked) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.of(turn) {
+        if e is .Answer { text } { out.push(text.clone()) }
+    }
+    out
+}
+
+fn Rig.failures(r: Rig, turn: Asked) -> Vec<link.Failure> {
+    let out: Vec<link.Failure> = []
+    for e in r.of(turn) {
+        if e is .Failed { failure } { out.push(failure) }
+    }
+    out
+}
+
+fn Rig.spoken(r: Rig, turn: Asked) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for e in r.of(turn) {
+        if e is .Spoken { on } { out.push(on) }
+    }
+    out
+}
+
+fn Rig.closed(r: Rig, turn: Asked) -> bool { r.over.contains(turn.number) }
+
+fn Rig.has(r: Rig, turn: Asked, event: TurnEvent) -> bool {
+    for e in r.of(turn) {
+        if e == event { return true }
+    }
+    false
+}
+
+fn Rig.last_is(r: Rig, turn: Asked, event: TurnEvent) -> bool {
+    let all = r.of(turn)
+    !all.is_empty() && all[all.len() - 1] == event
+}
+
+/// The commands of one type.
+fn Rig.sent_of(r: Rig, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for command in r.sent {
+        if text_of(parse(command), "type") == kind { out.push(command.clone()) }
+    }
+    out
+}
+
+fn Rig.results(r: Rig) -> Vec<str> {
+    let out: Vec<str> = []
+    for command in r.sent_of("bridge.result") {
+        let v = parse(command)
+        out.push("${text_of(v, "call_id")} ${text_of(v, "status")}")
+    }
+    out
+}
+
+/// The values of `name` in the speech of a message.
+fn speech(id: str, name: str) -> Vec<str> needs { Fake } {
+    let voice = member(member(parse(Fake.message_of(id)), "meta"), "voice")
+    let out: Vec<str> = []
+    for piece in webui.objects(member(voice, "speech")) {
+        let value = member(piece, name)
+        out.push(value.as_str() ?? value.encode())
+    }
+    out
+}
+
+fn voice_field(id: str, name: str) -> str needs { Fake } {
+    let value = member(member(member(parse(Fake.message_of(id)), "meta"), "voice"), name)
+    value.as_str() ?? value.encode()
+}
+
+fn count(list: Vec<str>, value: str) -> u64 {
+    let n: u64 = 0
+    for item in list {
+        if item == value { n += 1 }
+    }
+    n
+}
+
+test "R-246 R-249 R-250 R-251 R-252 a voice answer is written after its question, with the voice model" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("Why?")
+        assert Fake.contents("chat1") == ["Why?"]
+        let question = Fake.last_id("chat1")
+        assert voice_field(question, "input_item_id") == turn.item
+        assert voice_field(question, "model") == "voice-model"
+        assert voice_field(question, "call_id") != ""
+        assert r.of(turn)[0] == .Current { id: "chat1", title: "New Chat" }
+        assert r.sent_of("bridge.respond").len() == 1
+        r.answers(turn, "r1", "Because.")
+        let reply = Fake.last_id("chat1")
+        assert Fake.contents("chat1") == ["Why?", "Because."]
+        assert text_of(parse(Fake.message_of(reply)), "model") == "voice-model"
+        assert text_of(parse(Fake.message_of(reply)), "parentId") == question
+        assert speech(reply, "interrupted") == ["false"]
+        assert speech(reply, "transcript") == ["Because."]
+        assert speech(reply, "item_id") == ["speech-r1"]
+        assert speech(reply, "response_id") == ["r1"]
+        assert speech(reply, "model") == ["voice-model"]
+        assert voice_field(reply, "function_call_id") == "null"
+        assert r.answers_of(turn) == ["Because."]
+        assert r.spoken(turn) == [true]
+        r.finish_speaker()
+        assert r.spoken(turn) == [true, false]
+        assert r.closed(turn)
+        // The title comes in the background, and the voice knows the conversation.
+        assert r.has(turn, .Current { id: "chat1", title: "Sky" })
+        assert r.talk.call.context.len() == 2
+        assert r.talk.call.context[0].role == "user"
+        assert r.talk.call.context[1].role == "assistant"
+    }
+}
+
+test "R-249 the title does not delay the answer and its failure is ignored" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.fail_on("POST /api/v1/system_model/title/completions", .Refuse, 9)
+        let r = rig()
+        let turn = r.ask("Why?")
+        r.answers(turn, "r1", "Because.")
+        assert r.answers_of(turn) == ["Because."]
+        assert r.failures(turn).is_empty()
+    }
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        // A slow title holds nothing back, but the turn is not over before it.
+        let r = rig()
+        r.hold_title = true
+        let turn = r.ask("Again?")
+        r.answers(turn, "r1", "Yes.")
+        r.finish_speaker()
+        assert r.answers_of(turn) == ["Yes."]
+        assert !r.closed(turn)
+        r.release()
+        assert r.has(turn, .Current { id: "chat1", title: "Sky" })
+        assert r.closed(turn)
+    }
+}
+
+test "R-251 R-255 R-257 R-264 a delegated request submits the take and says the result after the answer" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("What is the weather?")
+        r.delegates(turn, "r1", "call-1", "Let me look.")
+        assert Fake.asked() == ["What is the weather?"]
+        assert r.has(turn, .Working)
+        let answer = Fake.last_id("chat1")
+        assert speech(answer, "transcript") == ["Let me look."]
+        assert voice_field(answer, "function_call_id") == "call-1"
+        Fake.finish(answer, "Sunny.")
+        r.pass(1000)
+        // The answer does not wait for the voice.
+        assert r.answers_of(turn) == ["Sunny."]
+        let result = r.sent_of("bridge.result")
+        assert result.len() == 1
+        assert text_of(parse(result[0]), "answer") == "Sunny."
+        let respond = r.sent_of("bridge.respond")
+        assert text_of(parse(respond[respond.len() - 1]), "call_id") == "call-1"
+        r.follow_up("r2", "call-1", "It is sunny.")
+        assert speech(answer, "transcript") == ["Let me look.", "It is sunny."]
+        assert r.closed(turn)
+        assert r.spoken(turn) == [true, false, true, false]
+        // The voice of a delegated turn adds no message.
+        assert Fake.contents("chat1").len() == 2
+    }
+}
+
+test "R-256 a second function call of a take is cancelled, one without a spoken input fails" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("Do it")
+        r.created("r1", "input_item_id", turn.item)
+        r.delegate("r1", "call-1")
+        r.delegate("r1", "call-2")
+        r.run()
+        assert r.results() == ["call-2 cancelled"]
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer") == "This input has already been delegated."
+        assert Fake.asked() == ["Do it"]
+        r.done("r1", "completed")
+        r.created("r2", "input_item_id", "nothing")
+        r.delegate("r2", "call-3")
+        r.run()
+        assert r.results()[1] == "call-3 failed"
+        assert text_of(parse(r.sent_of("bridge.result")[1]), "answer") == "This request matches no spoken input."
+    }
+}
+
+test "R-256 a gesture is unavailable" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("Wave")
+        r.created("r1", "input_item_id", turn.item)
+        r.function("r1", "g", "play_animation")
+        r.run()
+        assert text_of(parse(r.sent_of("bridge.animation.result")[0]), "status") == "unavailable"
+    }
+}
+
+test "R-246 R-253 a question that cannot be written fails and nothing is asked" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.fail_on("POST /api/v1/chats/new", .Refuse, 9)
+        let r = rig()
+        let turn = r.ask("Why?")
+        assert r.failures(turn) == [.ModelFailed]
+        assert r.sent_of("bridge.respond").is_empty()
+        assert r.closed(turn)
+    }
+}
+
+test "R-253 a voice answer that cannot be written is not reported as answered" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("Why?")
+        Fake.fail_on("GET /api/v1/chats/chat1", .Refuse, 99)
+        r.answers(turn, "r1", "Because.")
+        assert r.answers_of(turn).is_empty()
+        assert r.failures(turn) == [.ModelFailed]
+        Fake.heal()
+        Fake.fail_on("GET /api/v1/chats/chat1", .LostBefore, 99)
+        let next = r.ask("Why not?")
+        assert r.failures(next) == [.NoNetwork]
+        assert failure_of(.SessionExpired) == .SessionExpired
+    }
+}
+
+test "R-252 R-265 the next response waits for the sound to be played" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", false)
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "answer", 500)
+        r.done("r1", "completed")
+        r.run()
+        let out: Vec<call.Effect> = []
+        r.talk.call.announce("working", r.at(), mut out)
+        assert out.is_empty()
+        r.finish_speaker()
+        assert r.sent_of("bridge.status").len() == 1
+    }
+}
+
+test "R-252 sound already heard at the end of the response frees the queue at once" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "answer", 100)
+        Fake.hear_millis(100)
+        r.done("r1", "completed")
+        r.run()
+        assert r.spoken(turn) == [true, false]
+        let out: Vec<call.Effect> = []
+        r.talk.call.announce("working", r.at(), mut out)
+        let announced = false
+        for effect in out {
+            if effect is .Send { command, .. } && command is .Status { .. } { announced = true }
+        }
+        assert announced
+    }
+}
+
+test "R-265 mute stops the sound and keeps the response, which still gets written" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "long", 500)
+        r.mute()
+        assert Fake.stops() == 1
+        let queued = Fake.queued()
+        r.speak("r1", "longer", 500)
+        r.done("r1", "completed")
+        r.run()
+        assert Fake.queued() == queued
+        assert r.sent_of("response.cancel").is_empty()
+        assert count(Fake.contents("chat1"), "longer") == 1
+        assert r.spoken(turn) == [true, false]
+        assert r.closed(turn)
+    }
+}
+
+test "R-269 mute stops the speaker even once the voice is heard" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.answers(turn, "r1", "Because.")
+        r.finish_speaker()
+        let stops = Fake.stops()
+        r.mute()
+        assert Fake.stops() == stops + 1
+    }
+}
+
+test "R-269 mute then start cancels, truncates and writes the reply as interrupted" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "long", 500)
+        Fake.hear_millis(200)
+        r.mute()
+        r.interrupt()
+        assert r.sent_of("response.cancel").len() == 1
+        assert text_of(parse(r.sent_of("response.cancel")[0]), "response_id") == "r1"
+        assert member(parse(r.sent_of("conversation.item.truncate")[0]), "audio_end_ms").encode() == "200"
+        r.done("r1", "cancelled")
+        r.run()
+        let reply = Fake.last_id("chat1")
+        assert speech(reply, "interrupted") == ["true"]
+        let next = r.ask("two")
+        r.answers(next, "r2", "Second.")
+        assert r.answers_of(next) == ["Second."]
+        assert Fake.contents("chat1") == ["one", "long", "two", "Second."]
+    }
+}
+
+test "R-269 a reply already written and cut while playing is marked interrupted" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 500)
+        r.done("r1", "completed")
+        r.run()
+        r.mute()
+        r.interrupt()
+        assert speech(Fake.last_id("chat1"), "interrupted") == ["true"]
+        assert r.closed(turn)
+    }
+}
+
+test "R-260 a new delegation stops the old work, even during a tool" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, old) = r.working("one", "call-1")
+        Fake.tool(old, "completed")
+        r.pass(1000)
+        r.interrupt()
+        let (second, work) = r.working("two", "call-2")
+        r.pass(2000)
+        assert Fake.cancels() == 1
+        assert r.results()[0] == "call-1 cancelled"
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer") == "Superseded by a new request."
+        assert Fake.asked() == ["one", "two"]
+        Fake.finish(work, "Done.")
+        r.pass(3000)
+        assert r.answers_of(second) == ["Done."]
+        assert r.answers_of(first).is_empty()
+        assert r.last_is(first, .Replaced)
+        assert voice_field(old, "superseded") == "true"
+    }
+}
+
+test "R-262 a stop that is not confirmed fails the new request and follows the old work again" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, old) = r.working("one", "call-1")
+        Fake.fail_on("POST /api/v1/chats/chat1/runs/cancel", .Refuse, 9)
+        r.interrupt()
+        let (second, _) = r.working("two", "call-2")
+        r.pass(16000)
+        assert r.failures(second) == [.ModelFailed]
+        assert r.results() == ["call-2 failed"]
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer")
+            == "The previous request could not be stopped. Nothing was submitted."
+        assert Fake.asked() == ["one"]
+        Fake.finish(old, "Late.")
+        r.pass(3000)
+        assert r.answers_of(first) == ["Late."]
+    }
+}
+
+test "R-262 a server that never shows the stop is given up after 15 s" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let _ = r.working("one", "call-1")
+        Fake.break_cancel()
+        let started = Fake.time()
+        r.interrupt()
+        let (second, _) = r.working("two", "call-2")
+        assert r.failures(second) == [.ModelFailed]
+        assert Fake.time() - started >= 15000
+        assert Fake.asked() == ["one"]
+    }
+}
+
+test "R-265 when the voice answers alone the old work goes on and is not said" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, old) = r.working("one", "call-1")
+        r.interrupt()
+        let second = r.ask("thanks")
+        r.answers(second, "r2", "You are welcome.")
+        r.finish_speaker()
+        Fake.finish(old, "Result.")
+        r.pass(3000)
+        assert Fake.cancels() == 0
+        assert r.answers_of(first) == ["Result."]
+        assert r.results() == ["call-1 completed"]
+        for command in r.sent_of("bridge.respond") { assert !command.contains("call_id") }
+        assert r.closed(first)
+    }
+}
+
+test "R-258 an answer from another page is left alone and the request is deferred" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", true)
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        r.delegates(turn, "r1", "call-1", "")
+        assert r.failures(turn) == [.ModelFailed]
+        assert r.results() == ["call-1 deferred"]
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer")
+            == "Another answer is in progress in this chat. Nothing was submitted."
+        assert Fake.cancels() == 0
+        assert Fake.asked().is_empty()
+    }
+}
+
+test "R-259 a chat that got several models meanwhile is refused at the delegation" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        Fake.set_models("[\"m\",\"n\"]")
+        r.delegates(turn, "r1", "call-1", "")
+        assert r.failures(turn) == [.ModelFailed]
+        assert r.results() == ["call-1 failed"]
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer")
+            == "This chat answers with several models. Nothing was submitted."
+    }
+}
+
+test "R-266 an approval is reported and announced once, and the follow-up goes on" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (turn, answer) = r.working("one", "call-1")
+        Fake.tool(answer, "pending")
+        r.pass(3000)
+        let approvals: u64 = 0
+        for e in r.of(turn) {
+            if e == .Approval { approvals += 1 }
+        }
+        assert approvals == 1
+        assert r.approvals == ["chat1"]
+        assert r.sent_of("bridge.status").len() == 1
+        assert text_of(parse(r.sent_of("bridge.status")[0]), "status") == "approval"
+        Fake.finish(answer, "Approved.")
+        r.pass(3000)
+        assert r.answers_of(turn) == ["Approved."]
+    }
+}
+
+test "R-266 work that resumes after an approval is reported" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (turn, answer) = r.working("one", "call-1")
+        Fake.tool(answer, "pending")
+        r.pass(3000)
+        Fake.resume(answer)
+        r.pass(3000)
+        let seen: Vec<bool> = []
+        for e in r.of(turn) {
+            if e == .Working { seen.push(true) }
+            if e == .Approval { seen.push(false) }
+        }
+        assert seen == [true, false, true]
+        assert r.failures(turn).is_empty()
+    }
+}
+
+test "R-263 a failed work is reported as such" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (turn, answer) = r.working("one", "call-1")
+        Fake.stall(answer)
+        r.pass(3000)
+        assert r.failures(turn) == [.ModelFailed]
+        assert r.results() == ["call-1 failed"]
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer") == BACKEND_FAILED
+        r.follow_up("r2", "call-1", "It failed.")
+        assert r.closed(turn)
+    }
+}
+
+test "R-263 a submission that fails is told to the voice" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        Fake.fail_on("POST /api/chat/completions", .Refuse, 9)
+        r.delegates(turn, "r1", "call-1", "")
+        assert r.failures(turn) == [.ModelFailed]
+        assert r.results() == ["call-1 failed"]
+        assert text_of(parse(r.sent_of("bridge.result")[0]), "answer") == BACKEND_FAILED
+    }
+}
+
+test "R-265 R-267 a call lost during the work still brings the answer, without voice" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (turn, answer) = r.working("one", "call-1")
+        r.lose(network_lost())
+        r.run()
+        Fake.finish(answer, "Still here.")
+        r.pass(3000)
+        assert r.answers_of(turn) == ["Still here."]
+        assert r.failures(turn).is_empty()
+        assert r.results().is_empty()
+        assert r.closed(turn)
+    }
+}
+
+test "R-270 a call lost before the voice answered fails" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.lose(network_lost())
+        r.run()
+        assert r.failures(turn) == [.NoNetwork]
+        assert r.closed(turn)
+    }
+}
+
+test "R-270 a call refused midway is not reported as a network loss" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.lose(.Bridge { code: .None, refusal: .Some(.ProviderLost), loss: .Refused })
+        r.run()
+        assert r.failures(turn) == [.VoiceUnavailable]
+    }
+}
+
+test "R-270 the cause of a lost call gives one failure" {
+    assert call_failure(.Some(network_lost())) == .NoNetwork
+    assert call_failure(.Some(.Net { problem: .Unreachable { unsent: false } })) == .NoNetwork
+    assert call_failure(.Some(.Net { problem: .SessionExpired })) == .SessionExpired
+    assert call_failure(.Some(.Net { problem: .Server { status: 500 } })) == .VoiceUnavailable
+    assert call_failure(.Some(.SeveralModels)) == .ModelFailed
+    for loss in [call.Loss.Timeout, call.Loss.Protocol, call.Loss.Refused] {
+        assert call_failure(.Some(.Bridge { code: .None, refusal: .None, loss })) == .VoiceUnavailable
+    }
+    assert call_failure(.None) == .VoiceUnavailable
+}
+
+test "R-273 another conversation starts with its own context and closes the call" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", false)
+        let r = rig_on(.Some("chat1"))
+        assert r.talk.call.context.len() == 1
+        assert r.talk.call.context[0].content == "Earlier"
+        let _ = r.ask("one")
+        r.select(.None)
+        assert r.talk.chat_id() is .None
+        assert r.talk.call.context.is_empty()
+        assert r.closed_links.len() == 1
+    }
+}
+
+test "R-273 a conversation changed during a response keeps what was said and leaves the works going" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, old) = r.working("one", "call-1")
+        let second = r.ask("two")
+        r.created("r2", "input_item_id", second.item)
+        r.sound("r2", 500)
+        r.draft("r2", "Half")
+        r.select(.None)
+        assert r.spoken(second) == [true, false]
+        assert count(Fake.contents("chat1"), "Half") == 1
+        Fake.finish(old, "Result.")
+        r.pass(3000)
+        assert r.answers_of(first) == ["Result."]
+        assert r.talk.call.context.is_empty()
+    }
+}
+
+test "R-246 a read that fails after the question still asks the voice" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.fail_on("GET /api/v1/chats/chat1", .Refuse, 99)
+        let r = rig()
+        let _ = r.ask("one")
+        assert r.sent_of("bridge.respond").len() == 1
+    }
+}
+
+test "R-254 a response cut before its first word ends the take as replaced" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.interrupt()
+        r.done("r1", "cancelled")
+        r.run()
+        assert r.last_is(turn, .Replaced)
+        assert r.closed(turn)
+    }
+}
+
+test "R-254 an answer of blank text is an unavailable voice" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.answers(turn, "r1", " \n ")
+        assert r.failures(turn) == [.VoiceUnavailable]
+        assert Fake.contents("chat1") == ["one"]
+    }
+}
+
+test "R-268 a take whose voice never began is replaced by the next one" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("one")
+        let _ = r.ask("two")
+        assert r.last_is(first, .Replaced)
+        assert r.closed(first)
+    }
+}
+
+test "R-268 a gesture whose follow-up was dropped ends at the next take" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("wave")
+        r.created("r1", "input_item_id", first.item)
+        r.function("r1", "g", "play_animation")
+        r.done("r1", "completed")
+        r.run()
+        r.interrupt()
+        let _ = r.ask("two")
+        assert r.last_is(first, .Replaced)
+        assert r.closed(first)
+    }
+}
+
+test "R-268 a take whose reply is still being written is not replaced" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 100)
+        r.hold_next = true
+        r.done("r1", "completed")
+        r.finish_speaker()
+        let _ = r.ask("two")
+        r.release()
+        assert r.answers_of(turn) == ["Because."]
+        assert !r.has(turn, .Replaced)
+    }
+}
+
+test "R-272 nothing waits for ever after close" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.close()
+        assert r.closed == 1
+        assert r.closed(turn)
+        // The closing of the call reaches the turn before the end of the conversation.
+        assert r.failures(turn) == [.VoiceUnavailable]
+        r.close()
+        assert r.closed == 2
+        let sent = r.sent.len()
+        r.select(.None)
+        r.mute()
+        r.interrupt()
+        r.take(9, "late", turn.item)
+        assert r.sent.len() == sent
+        let late = Asked { number: 9, item: turn.item.clone() }
+        assert r.failures(late) == [.VoiceUnavailable]
+        assert r.closed(late)
+    }
+}
+
+test "R-272 close waits 5 s at most for what is being written" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 100)
+        r.hold_next = true
+        r.done("r1", "completed")
+        r.close()
+        r.pass(4999)
+        assert r.closed == 0
+        r.pass(1)
+        assert r.closed == 1
+        assert r.closed(turn)
+        assert r.last_is(turn, .Replaced)
+        assert r.forgotten.len() == 1
+    }
+}
+
+test "R-272 close keeps what was already said" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.draft("r1", "Half a")
+        r.close()
+        assert Fake.contents("chat1") == ["one", "Half a"]
+        assert r.answers_of(turn) == ["Half a"]
+        assert r.failures(turn).is_empty()
+        assert r.closed == 1
+    }
+}
+
+test "R-267 a call lost in the middle of a delegated reply keeps what was said" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.delegate("r1", "call-1")
+        r.run()
+        r.draft("r1", "Let me")
+        r.lose(network_lost())
+        r.pass(100)
+        assert speech(Fake.last_id("chat1"), "transcript") == ["Let me"]
+        assert speech(Fake.last_id("chat1"), "interrupted") == ["true"]
+    }
+}
+
+test "R-251 R-258 the spoken explanation of a request not submitted is written" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", true)
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        let question = Fake.last_id("chat1")
+        r.delegates(turn, "r1", "call-1", "Let me see.")
+        r.follow_up("r2", "call-1", "Another answer is running.")
+        let written = parse(Fake.message_of(Fake.last_id("chat1")))
+        assert text_of(written, "content") == "Another answer is running."
+        assert text_of(written, "role") == "assistant"
+        assert text_of(written, "parentId") == question
+        assert voice_field(Fake.last_id("chat1"), "function_call_id") == "call-1"
+    }
+}
+
+test "R-247 a take whose call is gone is not written" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("one")
+        r.answers(first, "r1", "Because.")
+        let out: Vec<Effect> = []
+        r.talk.close_call(r.at(), mut out)
+        r.apply(out)
+        r.run()
+        let before = Fake.contents("chat1").len()
+        r.take(7, "late", first.item)
+        assert Fake.contents("chat1").len() == before
+        let late = Asked { number: 7, item: first.item.clone() }
+        assert r.of(late) == [.Failed { failure: .VoiceUnavailable }]
+        assert r.closed(late)
+    }
+}
+
+test "R-248 a chat with several models is left untouched" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", false)
+        Fake.set_models("[\"m\",\"n\"]")
+        let r = rig_on(.Some("chat1"))
+        let turn = r.ask("one")
+        assert r.failures(turn) == [.ModelFailed]
+        assert Fake.contents("chat1").len() == 1
+        assert r.sent_of("bridge.respond").is_empty()
+    }
+}
+
+test "R-264 the voice knows the answer before it is asked to say it" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (_, answer) = r.working("one", "call-1")
+        Fake.finish(answer, "Sunny.")
+        r.pass(1000)
+        let context = ""
+        let said = false
+        for command in r.sent {
+            let kind = text_of(parse(command), "type")
+            if kind == "bridge.context" { context = command.clone() }
+            if kind == "bridge.respond" && command.contains("call_id") {
+                said = true
+                break
+            }
+        }
+        assert said
+        assert context.contains("Sunny.")
+    }
+}
+
+test "R-261 a work finished just before the stop is answered" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, old) = r.working("one", "call-1")
+        r.interrupt()
+        let second = r.ask("two")
+        Fake.finish(old, "Full answer.")
+        r.delegates(second, "r2", "call-2", "")
+        r.pass(3000)
+        assert r.answers_of(first) == ["Full answer."]
+        assert !r.has(first, .Replaced)
+        assert !Fake.message_of(old).contains("superseded")
+        assert Fake.cancels() == 0
+        assert Fake.asked() == ["one", "two"]
+    }
+}
+
+test "R-267 a call lost while the reply is being written still answers" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 100)
+        r.hold_next = true
+        r.done("r1", "completed")
+        r.lose(network_lost())
+        r.release()
+        assert r.answers_of(turn) == ["Because."]
+        assert r.failures(turn).is_empty()
+        assert r.closed(turn)
+    }
+}
+
+test "R-269 a second mute keeps the first position" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "long", 5000)
+        Fake.hear_millis(3000)
+        r.mute()
+        r.pass(500)
+        Fake.hear_millis(1000)
+        r.mute()
+        r.interrupt()
+        assert member(parse(r.sent_of("conversation.item.truncate")[0]), "audio_end_ms").encode() == "3000"
+    }
+}
+
+test "R-257 the delegated request waits for the writes before it" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("one")
+        r.created("r1", "input_item_id", first.item)
+        r.speak("r1", "Because.", 100)
+        let second = r.ask("two")
+        r.hold_next = true
+        r.done("r1", "completed")
+        r.finish_speaker()
+        r.delegates(second, "r2", "call-2", "")
+        assert Fake.asked().is_empty()
+        r.release()
+        assert Fake.asked() == ["two"]
+    }
+}
+
+test "R-269 a reply cut while it is being written is marked interrupted" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let turn = r.ask("one")
+        r.created("r1", "input_item_id", turn.item)
+        r.speak("r1", "Because.", 500)
+        r.hold_next = true
+        r.done("r1", "completed")
+        r.mute()
+        r.interrupt()
+        r.release()
+        assert speech(Fake.last_id("chat1"), "interrupted") == ["true"]
+    }
+}
+
+test "R-271 20 turns are kept: an older one still under way is not forgotten" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let (first, work) = r.working("one", "call-1")
+        let oldest = ""
+        for i in 0..23 {
+            let turn = r.ask("q$i")
+            if i == 0 { oldest = turn.item.clone() }
+            r.answers(turn, "a$i", "yes")
+            r.finish_speaker()
+            assert r.closed(turn)
+        }
+        Fake.finish(work, "Kept.")
+        r.pass(5000)
+        assert r.answers_of(first) == ["Kept."]
+        r.follow_up("r-first", "call-1", "Here it is.")
+        assert r.closed(first)
+        let last = r.ask("after")
+        // Once the oldest is over, those beyond 20 are forgotten: their input is unknown.
+        r.created("old", "input_item_id", oldest)
+        r.delegate("old", "call-old")
+        r.run()
+        assert r.results()[r.results().len() - 1] == "call-old failed"
+        r.done("old", "completed")
+        r.run()
+        r.answers(last, "z", "ok")
+        assert r.answers_of(last) == ["ok"]
+    }
+}
+
+/// One take whose question meets this fault: what the chat then holds of it, and what the badge is told.
+fn faulty(seeded: bool, key: str, mode: Mode, times: u64) -> (u64, u64, Vec<link.Failure>) {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        if seeded { Fake.seed("chat1", false) }
+        let r = if seeded { rig_on(.Some("chat1")) } else { rig() }
+        // The chat is read once the call opens: the faults are for the writing only.
+        let out: Vec<Effect> = []
+        let _ = r.talk.start_take(r.at(), mut out)
+        r.apply(out)
+        r.run()
+        Fake.fail_on(key, mode, times)
+        let turn = r.ask("Why?")
+        (count(Fake.contents("chat1"), "Why?"), Fake.chat_count(), r.failures(turn))
+    }
+}
+
+test "R-246 R-253 a new chat whose reply is lost is read back, never created twice" {
+    assert faulty(false, "POST /api/v1/chats/new", .LostAfter, 1) == (1, 1, [])
+    assert faulty(false, "POST /api/v1/chats/new", .LostBefore, 1) == (0, 0, [.NoNetwork])
+    // Only a request that never left is sent again, once.
+    assert faulty(false, "POST /api/v1/chats/new", .Unsent, 1) == (1, 1, [])
+    assert faulty(false, "POST /api/v1/chats/new", .Unsent, 2) == (0, 0, [.NoNetwork])
+    // A lost reading is asked once more, as every GET.
+    assert faulty(false, "GET /api/models", .LostBefore, 1) == (1, 1, [])
+    assert faulty(false, "GET /api/models", .LostBefore, 2) == (0, 0, [.NoNetwork])
+    assert faulty(false, "GET /api/config", .LostBefore, 2) == (0, 0, [.NoNetwork])
+}
+
+test "R-246 R-253 a question added to a chat is never twice in it, wherever the network is lost" {
+    let chat = "GET /api/v1/chats/chat1"
+    let post = "POST /api/v1/chats/chat1"
+    // A lost reading is asked once more, then nothing is written.
+    assert faulty(true, chat, .LostBefore, 1) == (1, 1, [])
+    assert faulty(true, chat, .LostBefore, 2) == (0, 1, [.NoNetwork])
+    assert faulty(true, post, .LostAfter, 1) == (1, 1, [])
+    // Read back as absent, the same message is sent once more, under the same id.
+    assert faulty(true, post, .LostBefore, 1) == (1, 1, [])
+    assert faulty(true, post, .LostBefore, 2) == (0, 1, [.NoNetwork])
+    assert faulty(true, post, .LostAfter, 2) == (1, 1, [])
+}
+
+test "R-260 a take during a delegation leaves it going and the submission happens once" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        let r = rig()
+        let first = r.ask("one")
+        r.created("r1", "input_item_id", first.item)
+        r.hold_next = true
+        r.delegate("r1", "call-1")
+        r.done("r1", "completed")
+        r.interrupt()
+        let second = r.ask("two")
+        r.release()
+        assert Fake.asked() == ["one"]
+        assert count(Fake.contents("chat1"), "one") == 1
+        assert count(Fake.contents("chat1"), "two") == 1
+        r.pass(1000)
+        r.answers(second, "r2", "Fine.")
+        assert r.answers_of(second) == ["Fine."]
+    }
+}
+
+test "R-250 R-252 French text with an emoji goes through unchanged" {
+    provide { Fake.Memory, webui.Memory.Live("fr-FR") } {
+        let r = rig()
+        let question = "Quelle météo à l’île d’Yeu aujourd’hui ? 🌦️"
+        let turn = r.ask(question)
+        let answer: str = "Ça « tombe » bien : grand soleil 🌞, 21 °C."
+        r.answers(turn, "r1", answer)
+        assert Fake.contents("chat1") == [question.clone(), answer.clone()]
+        assert r.answers_of(turn) == [answer.clone()]
+        assert speech(Fake.last_id("chat1"), "transcript") == [answer.clone()]
+    }
+}
+
+test "R-248 R-270 a call is opened with the model of the chat, not for several models" {
+    provide { Fake.Memory, webui.Memory.Live("en-US") } {
+        Fake.seed("chat1", false)
+        let opened: Result<Opening, call.Cause> = try open_auth(.Some("chat1"))
+        let .Ok(opening) = opened else {
+            assert false
+            return
+        }
+        assert opening.auth.model_id == "m"
+        assert opening.auth.token == "access"
+        assert opening.auth.chat_id == .Some("chat1")
+        assert opening.access_ends_s == .Some(42)
+        Fake.set_models("[\"m\",\"n\"]")
+        let refused: Result<Opening, call.Cause> = try open_auth(.Some("chat1"))
+        let several = match refused {
+            .Ok(_) => false
+            .Err(cause) => cause == .SeveralModels
+        }
+        assert several
+    }
+}

@@ -164,10 +164,7 @@ fn refusal_during_call(message: str) -> Refusal {
 /// Nothing for a message that changes nothing. After `.Lost`, nothing more is read.
 pub fn Listener.received(mut l: Listener, text: str) -> Option<Said> {
     if l.over { return .None }
-    let event: std.json.Value = match (try std.json.Value.parse(text)) {
-        .Ok(value) => move value
-        .Err(_) => .Null
-    }
+    let event: std.json.Value = net.read_json(text) ?? .Null
     if !event.is_object() {
         l.over = true
         return .Some(.Lost { cause: lost(.Protocol) })
