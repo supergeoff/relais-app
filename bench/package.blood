@@ -1,6 +1,7 @@
 /// The bench that replays the scenarios on the Blood code and compares with what the original printed.
 Package {
     name: "bench"
+    entry: "bench.main"
     deps: [
         Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link" }

@@ -12,6 +12,8 @@ Package {
         Dep { name: "account", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "phone", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link" }
+        Dep { name: "bench", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     ffi: Ffi { symbols: ["Java_*", "@indirect"] }

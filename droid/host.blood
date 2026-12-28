@@ -31,7 +31,10 @@ priv fn package() -> str needs { Java } fails { Thrown } { Java.text(obj(Java.ap
 pub layer Audible.Live: phone.alerts.Audible needs { Java } {
     fn audible() -> bool {
         // INTERRUPTION_FILTER_ALL.
-        scoped() { try { int(service("notification")?, "$MANAGER_KIND.getCurrentInterruptionFilter()I", [])? == 1 } catch { e => died(e) } }
+        scoped() { try { int(service("notification")?, "$MANAGER_KIND.getCurrentInterruptionFilter()I", [])? == 1 } catch { e => {
+            logged(e)
+            false
+        } } }
     }
 }
 

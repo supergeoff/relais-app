@@ -35,7 +35,7 @@ pub fn Wake.apply(mut w: Wake, orders: Vec<core.Watch>) -> Vec<WakeAsk> needs { 
         match order {
             .Hold { lock, ms } => {
                 let held = lock_of(w, lock)
-                scoped() { try { unit(held, "$WAKE_LOCK.acquire(J)V", [.Long { v: ms }])? } catch { e => died(e) } }
+                scoped() { try { unit(held, "$WAKE_LOCK.acquire(J)V", [.Long { v: ms }])? } catch { e => logged(e) } }
             }
             .Release { lock } => release(lock_of(w, lock))
             .Listen { on } => if on { listen(mut w) } else { deafen(mut w) }
@@ -80,12 +80,12 @@ pub fn stay_awake() needs { Java } {
 }
 
 priv fn release(held: Obj) needs { Java } {
-    scoped() { try { if bool(held, "$WAKE_LOCK.isHeld()Z", [])? { unit(held, "$WAKE_LOCK.release()V", [])? } } catch { e => died(e) } }
+    scoped() { try { if bool(held, "$WAKE_LOCK.isHeld()Z", [])? { unit(held, "$WAKE_LOCK.release()V", [])? } } catch { e => logged(e) } }
 }
 
 /// Not exact: no permission is asked for it.
 priv fn alarm(on: bool) needs { Java } {
-    scoped() { try { set_alarm(on)? } catch { e => died(e) } }
+    scoped() { try { set_alarm(on)? } catch { e => logged(e) } }
 }
 
 priv fn set_alarm(on: bool) needs { Java } fails { Thrown } {
@@ -101,7 +101,10 @@ priv fn set_alarm(on: bool) needs { Java } fails { Thrown } {
 }
 
 priv fn listen(mut w: Wake) needs { Java } {
-    w.heard = scoped() { try { register()? } catch { e => died(e) } }
+    w.heard = scoped() { try { register()? } catch { e => {
+        logged(e)
+        []
+    } } }
 }
 
 priv fn register() -> Vec<Obj> needs { Java } fails { Thrown } {
@@ -123,7 +126,7 @@ priv fn register() -> Vec<Obj> needs { Java } fails { Thrown } {
 
 priv fn deafen(mut w: Wake) needs { Java } {
     if w.heard.is_empty() { return }
-    scoped() { try { unregister(w.heard[0], w.heard[1])? } catch { e => died(e) } }
+    scoped() { try { unregister(w.heard[0], w.heard[1])? } catch { e => logged(e) } }
     for kept in w.heard { Java.release(kept) }
     w.heard = []
 }

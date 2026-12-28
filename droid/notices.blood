@@ -77,7 +77,7 @@ pub fn Notices.account(mut n: Notices, account: core.Account, mut out: Vec<Notic
 }
 
 pub fn show_notices(orders: Vec<NoticeOrder>) needs { Java } {
-    for order in orders { scoped() { try { show_notice(order)? } catch { e => died(e) } } }
+    for order in orders { scoped() { try { show_notice(order)? } catch { e => logged(e) } } }
 }
 
 priv fn show_notice(order: NoticeOrder) needs { Java } fails { Thrown } {

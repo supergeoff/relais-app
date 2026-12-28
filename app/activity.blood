@@ -135,17 +135,26 @@ pub fn activity_intent(handle: u64, me: droid.Obj, intent: droid.Obj) needs { dr
     post(handle, .Page { event: .NewIntent { activity: number_of(handle, me), action: droid.intent_action(intent)? } })
 }
 
-pub fn activity_save(handle: u64, me: droid.Obj, bundle: droid.Obj) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
-    droid.Java.parent(me, "android/app/Activity.onSaveInstanceState(Landroid/os/Bundle;)V", [.Obj { o: bundle }])?
-    let number = number_of(handle, me)
-    // The engine first handles what the view told it before.
+/// Puts a mark behind what the engine has to handle.
+pub fn mark(handle: u64) -> u64 {
     let turn = with(handle) { mut s =>
         s.saves += 1
         s.saves
     }
     post(handle, .Saving { turn })
+    turn
+}
+
+/// Whether the engine went past this mark.
+pub fn passed(handle: u64, turn: u64) -> bool { with(handle) { mut s => s.saved >= turn } }
+
+pub fn activity_save(handle: u64, me: droid.Obj, bundle: droid.Obj) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    droid.Java.parent(me, "android/app/Activity.onSaveInstanceState(Landroid/os/Bundle;)V", [.Obj { o: bundle }])?
+    let number = number_of(handle, me)
+    // The engine first handles what the view told it before.
+    let turn = mark(handle)
     let waited: i64 = 0
-    while waited < SAVE_MS && with(handle, { mut s => s.saved < turn }) {
+    while waited < SAVE_MS && !passed(handle, turn) {
         std.sys.Clock.sleep(std.time.millis(2))
         waited += 2
     }

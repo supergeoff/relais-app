@@ -363,6 +363,9 @@ pub fn log_error(what: str) needs { Java } {
     try { let _ = Java.static_call("android/util/Log.e(Ljava/lang/String;Ljava/lang/String;)I", [.Text { s: "RELAIS" }, .Text { s: what.clone() }])? } catch { Thrown {} => dead<()>() }
 }
 
+/// For an exception in what the original ran in its engine: its class goes to the log, and the engine goes on.
+pub fn logged(e: Thrown) needs { Java } { log_error(e.class) }
+
 /// For an exception of what never throws: it ends the process, as one that nobody catches does.
 pub fn died<T>(e: Thrown) -> T needs { Java } {
     log_error(e.class)

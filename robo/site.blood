@@ -1,0 +1,527 @@
+/// What the whole application is driven with: Android as it delivers the starts of the service and the answers of
+/// the Bluetooth stack, a badge played over the shadows of Robolectric, and the false Open WebUI of the bench over
+/// plain HTTP, which the app takes on 127.0.0.1.
+namespace robo
+
+priv const BADGE_ADDRESS: str = "C0:11:22:33:44:55"
+priv const CCCD_UUID: str = "00002902-0000-1000-8000-00805f9b34fb"
+priv const GATT: str = "android/bluetooth/BluetoothGatt"
+priv const HEAR: str = "android/bluetooth/BluetoothGattCallback"
+priv const CHARACTERISTIC: str = "android/bluetooth/BluetoothGattCharacteristic"
+priv const SHADOW_GATT: str = "org/robolectric/shadows/ShadowBluetoothGatt"
+priv const SHADOW_DEVICE: str = "org/robolectric/shadows/ShadowBluetoothDevice"
+
+// --- Android ---
+
+/// The one instance of the service that Android would keep, and the last start it gave.
+@derive(Copy)
+struct Phone { engine: u64, controller: droid.Obj = droid.NULL, service: droid.Obj = droid.NULL, starts: i32 = 0, made: i32 = 0 }
+
+fn extract(o: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("org/robolectric/shadow/api/Shadow.extract(Ljava/lang/Object;)Ljava/lang/Object;", [.Obj { o }])?.as_obj()
+}
+
+fn application() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    shadow(droid.Java.app(), "android/app/Application", "ShadowApplication")?
+}
+
+/// Lets the main thread run, then delivers what the app asked of Android about its service.
+fn pump(mut p: Phone) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    droid.Java.enter()
+    let unit = droid.Java.static_field("java/util/concurrent/TimeUnit.MILLISECONDS:Ljava/util/concurrent/TimeUnit;")?.as_obj()
+    let _ = droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper(JLjava/util/concurrent/TimeUnit;)V", [.Long { v: 10 }, .Obj { o: unit }])?
+    if !p.service.is_null() {
+        let seen = shadow(p.service, "android/app/Service", "ShadowService")?
+        if droid.bool(seen, "org/robolectric/shadows/ShadowService.isStoppedBySelf()Z", [])? {
+            let _ = droid.obj(p.controller, "org/robolectric/android/controller/ServiceController.destroy()Lorg/robolectric/android/controller/ServiceController;", [])?
+            droid.Java.release(p.controller)
+            droid.Java.release(p.service)
+            p.controller = droid.NULL
+            p.service = droid.NULL
+        }
+    }
+    loop {
+        let intent = droid.obj(application()?, "org/robolectric/shadows/ShadowContextWrapper.getNextStartedService()Landroid/content/Intent;", [])?
+        if intent.is_null() { break }
+        deliver(mut p, intent)?
+    }
+    droid.Java.leave()
+    std.sys.Clock.sleep(std.time.millis(10))
+}
+
+/// As `startForegroundService` does: the instance is made if there is none, then told of the start.
+fn deliver(mut p: Phone, intent: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    if p.service.is_null() {
+        let controller = droid.Java.static_call(
+            "org/robolectric/Robolectric.buildService(Ljava/lang/Class;Landroid/content/Intent;)Lorg/robolectric/android/controller/ServiceController;",
+            [.Obj { o: droid.Java.class("top/supergeoff/relais/RelayService")? }, .Obj { o: intent }])?.as_obj()
+        let _ = droid.obj(controller, "org/robolectric/android/controller/ServiceController.create()Lorg/robolectric/android/controller/ServiceController;", [])?
+        p.controller = droid.Java.keep(controller)
+        p.service = droid.Java.keep(droid.obj(controller, "org/robolectric/android/controller/ComponentController.get()Ljava/lang/Object;", [])?)
+        p.made += 1
+    }
+    p.starts += 1
+    let sticky = droid.int(p.service, "android/app/Service.onStartCommand(Landroid/content/Intent;II)I", [.Obj { o: intent }, .Int { v: 0 }, .Int { v: p.starts }])?
+    // START_STICKY.
+    assert sticky == 1
+}
+
+fn model(p: Phone) -> Option<core.ScreenModel> { app.shown(p.engine).0 }
+
+/// An activity made, started and resumed.
+fn screen() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    let controller = droid.Java.static_call("org/robolectric/Robolectric.buildActivity(Ljava/lang/Class;)Lorg/robolectric/android/controller/ActivityController;",
+        [.Obj { o: droid.Java.class("top/supergeoff/relais/MainActivity")? }])?.as_obj()
+    let _ = droid.obj(controller, "org/robolectric/android/controller/ActivityController.setup()Lorg/robolectric/android/controller/ActivityController;", [])?
+    droid.Java.keep(controller)
+}
+
+fn activity_of(controller: droid.Obj) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(controller, "org/robolectric/android/controller/ComponentController.get()Ljava/lang/Object;", [])?
+}
+
+fn click(p: Phone, move action: core.Action) { app.post(p.engine, .Act { action }) }
+
+/// The permissions that the activity asks for now, or none.
+fn asked_now(activity: droid.Obj) -> Vec<str> needs { droid.Java } fails { droid.Thrown } {
+    let seen = shadow(activity, "android/app/Activity", "ShadowActivity")?
+    let request = droid.obj(seen, "org/robolectric/shadows/ShadowActivity.getLastRequestedPermission()Lorg/robolectric/shadows/ShadowActivity$$PermissionsRequest;", [])?
+    if request.is_null() { return [] }
+    droid.texts(droid.Java.field(request, "org/robolectric/shadows/ShadowActivity$$PermissionsRequest.requestedPermissions:[Ljava/lang/String;")?.as_obj())
+}
+
+/// The user allows everything asked.
+fn allow(activity: droid.Obj, code: i32, permissions: Vec<str>) needs { droid.Java } fails { droid.Thrown } {
+    let list: Vec<droid.Obj> = []
+    for permission in permissions {
+        list.push(droid.Java.make("java/lang/String(Ljava/lang/String;)", [.Text { s: permission.clone() }])?)
+    }
+    let names = droid.Java.new_array("java/lang/String", list)?
+    let kind = droid.Java.static_field("java/lang/Integer.TYPE:Ljava/lang/Class;")?.as_obj()
+    // PERMISSION_GRANTED is 0.
+    let results = droid.Java.static_call("java/lang/reflect/Array.newInstance(Ljava/lang/Class;I)Ljava/lang/Object;", [.Obj { o: kind }, .Int { v: permissions.len().to_i32() }])?.as_obj()
+    for permission in permissions { decide("grant", permission)? }
+    answered(activity)?
+    droid.unit(activity, "android/app/Activity.onRequestPermissionsResult(I[Ljava/lang/String;[I)V", [.Int { v: code }, .Obj { o: names }, .Obj { o: results }])?
+}
+
+/// The request is over, as `dispatchActivityResult` would note: another one may be made.
+fn answered(activity: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let no = droid.Java.static_field("java/lang/Boolean.FALSE:Ljava/lang/Boolean;")?.as_obj()
+    let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V",
+        [.Obj { o: activity }, .Text { s: "mHasCurrentPermissionsRequest" }, .Obj { o: no }])?
+}
+
+fn bluetooth_on() needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(extract(adapter_object()?)?, "org/robolectric/shadows/ShadowBluetoothAdapter.setEnabled(Z)V", [.Bool { v: true }])?
+}
+
+fn adapter_object() -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.obj(system("bluetooth")?, "android/bluetooth/BluetoothManager.getAdapter()Landroid/bluetooth/BluetoothAdapter;", [])?
+}
+
+// --- The badge ---
+
+/// The badge as the phone sees it: its device, the connection of the moment and what was written to it.
+struct Badge {
+    device: droid.Obj = droid.NULL
+    gatt: droid.Obj = droid.NULL
+    /// The callback of the app for this connection.
+    callback: droid.Obj = droid.NULL
+    voice: droid.Obj = droid.NULL
+    to_phone: droid.Obj = droid.NULL
+    to_badge: droid.Obj = droid.NULL
+    connections: u64 = 0
+    speaks: bool = false
+    /// Whether the writes wait for [Badge.listen].
+    holding: bool = false
+    parts: link.Reassembly = link.Reassembly.new()
+    /// The messages of the phone, in order.
+    heard: Vec<str> = []
+}
+
+fn Badge.make() -> Badge needs { droid.Java } fails { droid.Thrown } {
+    let device = droid.Java.keep(droid.Java.static_call("$SHADOW_DEVICE.newInstance(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;", [.Text { s: BADGE_ADDRESS }])?.as_obj())
+    droid.unit(extract(device)?, "$SHADOW_DEVICE.setCreatedBond(Z)V", [.Bool { v: true }])?
+    Badge { device }
+}
+
+fn uuid(text: str) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    droid.Java.static_call("java/util/UUID.fromString(Ljava/lang/String;)Ljava/util/UUID;", [.Text { s: text.clone() }])?.as_obj()
+}
+
+fn characteristic(service: droid.Obj, id: str, properties: i32, notifies: bool) -> droid.Obj needs { droid.Java } fails { droid.Thrown } {
+    // PERMISSION_WRITE.
+    let made = droid.Java.make("$CHARACTERISTIC(Ljava/util/UUID;II)", [.Obj { o: uuid(id)? }, .Int { v: properties }, .Int { v: 16 }])?
+    if notifies {
+        let descriptor = droid.Java.make("android/bluetooth/BluetoothGattDescriptor(Ljava/util/UUID;I)", [.Obj { o: uuid(CCCD_UUID)? }, .Int { v: 16 }])?
+        let _ = droid.bool(made, "$CHARACTERISTIC.addDescriptor(Landroid/bluetooth/BluetoothGattDescriptor;)Z", [.Obj { o: descriptor }])?
+    }
+    let _ = droid.bool(service, "android/bluetooth/BluetoothGattService.addCharacteristic(L$CHARACTERISTIC;)Z", [.Obj { o: made }])?
+    droid.Java.keep(made)
+}
+
+/// The advertisement of a badge: its name, then its service, little endian.
+priv fn advertisement() -> Vec<u8> {
+    let out: Vec<u8> = [7u8, 9u8]
+    for i in 0..link.NAME.len() { out.push(link.NAME.byte(i)) }
+    out.push(17)
+    out.push(7)
+    let hex = link.SERVICE.replace("-", "")
+    for i in 0u64..16 {
+        let at = 30 - 2 * i
+        out.push(nibble(hex.byte(at)) * 16 + nibble(hex.byte(at + 1)))
+    }
+    out
+}
+
+priv fn nibble(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+/// The searches under way.
+fn searches() -> i32 needs { droid.Java } fails { droid.Thrown } {
+    let scanner = droid.obj(adapter_object()?, "android/bluetooth/BluetoothAdapter.getBluetoothLeScanner()Landroid/bluetooth/le/BluetoothLeScanner;", [])?
+    let callbacks = droid.obj(extract(scanner)?, "org/robolectric/shadows/ShadowBluetoothLeScanner.getScanCallbacks()Ljava/util/Set;", [])?
+    droid.int(callbacks, "java/util/Set.size()I", [])?
+}
+
+fn Badge.advertise(b: Badge) needs { droid.Java } fails { droid.Thrown } {
+    let record = droid.Java.static_call("android/bluetooth/le/ScanRecord.parseFromBytes([B)Landroid/bluetooth/le/ScanRecord;", [.Bytes { b: advertisement() }])?.as_obj()
+    let result = droid.Java.make("android/bluetooth/le/ScanResult(Landroid/bluetooth/BluetoothDevice;Landroid/bluetooth/le/ScanRecord;IJ)",
+        [.Obj { o: b.device }, .Obj { o: record }, .Int { v: -50 }, .Long { v: 1 }])?
+    let scanner = droid.obj(adapter_object()?, "android/bluetooth/BluetoothAdapter.getBluetoothLeScanner()Landroid/bluetooth/le/BluetoothLeScanner;", [])?
+    let callbacks = droid.obj(extract(scanner)?, "org/robolectric/shadows/ShadowBluetoothLeScanner.getScanCallbacks()Ljava/util/Set;", [])?
+    for callback in droid.Java.items(droid.obj(callbacks, "java/util/Set.toArray()[Ljava/lang/Object;", [])?) {
+        // CALLBACK_TYPE_ALL_MATCHES.
+        droid.unit(callback, "android/bluetooth/le/ScanCallback.onScanResult(ILandroid/bluetooth/le/ScanResult;)V", [.Int { v: 1 }, .Obj { o: result }])?
+    }
+}
+
+fn Badge.gatts(b: Badge) -> i32 needs { droid.Java } fails { droid.Thrown } {
+    let all = droid.obj(extract(b.device)?, "$SHADOW_DEVICE.getBluetoothGatts()Ljava/util/List;", [])?
+    droid.int(all, "java/util/List.size()I", [])?
+}
+
+/// Takes the last connection the phone asked for, and gives it the services of a badge.
+fn Badge.accept(mut b: Badge) needs { droid.Java } fails { droid.Thrown } {
+    let all = droid.obj(extract(b.device)?, "$SHADOW_DEVICE.getBluetoothGatts()Ljava/util/List;", [])?
+    let count = droid.int(all, "java/util/List.size()I", [])?
+    b.gatt = droid.Java.keep(at(all, count - 1)?)
+    b.connections = count.to_u64()
+    let seen = extract(b.gatt)?
+    b.callback = droid.Java.keep(droid.obj(seen, "$SHADOW_GATT.getGattCallback()Landroid/bluetooth/BluetoothGattCallback;", [])?)
+    // SERVICE_TYPE_PRIMARY.
+    let service = droid.Java.make("android/bluetooth/BluetoothGattService(Ljava/util/UUID;I)", [.Obj { o: uuid(link.SERVICE)? }, .Int { v: 0 }])?
+    // PROPERTY_NOTIFY, PROPERTY_WRITE, PROPERTY_WRITE_NO_RESPONSE.
+    b.voice = characteristic(service, link.VOICE, 16, true)?
+    b.to_phone = characteristic(service, link.TO_PHONE, 16, true)?
+    b.to_badge = characteristic(service, link.TO_BADGE, 8, false)?
+    if b.speaks { let _ = characteristic(service, link.SPEAKER, 4, false)? }
+    droid.unit(seen, "$SHADOW_GATT.addDiscoverableService(Landroid/bluetooth/BluetoothGattService;)V", [.Obj { o: service }])?
+    for c in [b.voice, b.to_phone] {
+        droid.unit(seen, "$SHADOW_GATT.allowCharacteristicNotification(L$CHARACTERISTIC;)V", [.Obj { o: c }])?
+    }
+    b.parts.reset()
+    b.holding = false
+}
+
+/// `status` and `state` of `onConnectionStateChange`.
+fn Badge.state(b: Badge, status: i32, state: i32) needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(b.callback, "$HEAR.onConnectionStateChange(L$GATT;II)V", [.Obj { o: b.gatt }, .Int { v: status }, .Int { v: state }])?
+}
+
+/// The system pairs the two, and says so.
+fn Badge.pair(b: Badge) needs { droid.Java } fails { droid.Thrown } {
+    droid.unit(extract(b.device)?, "$SHADOW_DEVICE.setBondState(I)V", [.Int { v: 12 }])?
+    let set = droid.Java.make("java/util/HashSet()", [])?
+    let _ = droid.bool(set, "java/util/Set.add(Ljava/lang/Object;)Z", [.Obj { o: b.device }])?
+    droid.unit(extract(adapter_object()?)?, "org/robolectric/shadows/ShadowBluetoothAdapter.setBondedDevices(Ljava/util/Set;)V", [.Obj { o: set }])?
+    let intent = droid.Java.make("android/content/Intent(Ljava/lang/String;)", [.Text { s: "android.bluetooth.device.action.BOND_STATE_CHANGED" }])?
+    let _ = droid.obj(intent, "android/content/Intent.putExtra(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;",
+        [.Text { s: "android.bluetooth.device.extra.DEVICE" }, .Obj { o: b.device }])?
+    let _ = droid.obj(intent, "android/content/Intent.putExtra(Ljava/lang/String;I)Landroid/content/Intent;",
+        [.Text { s: "android.bluetooth.device.extra.BOND_STATE" }, .Int { v: 12 }])?
+    droid.unit(droid.Java.app(), "android/content/Context.sendBroadcast(Landroid/content/Intent;)V", [.Obj { o: intent }])?
+}
+
+/// From now on the writes of the phone wait for [Badge.listen] to acknowledge them, as over the air: the
+/// shadow would otherwise answer each one at once, and only the last one could be read.
+fn Badge.hold_writes(mut b: Badge) needs { droid.Java } fails { droid.Thrown } {
+    let seen = extract(b.gatt)?
+    let other = droid.Java.make("top/supergeoff/relais/Gatt(J)", [.Long { v: 999999 }])?
+    droid.unit(seen, "$SHADOW_GATT.setGattCallback(Landroid/bluetooth/BluetoothGattCallback;)V", [.Obj { o: other }])?
+    forget_written(seen)?
+    b.holding = true
+}
+
+priv fn forget_written(seen: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
+    let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V",
+        [.Obj { o: seen }, .Text { s: "writtenBytes" }, .Obj { o: droid.NULL }])?
+}
+
+/// One fragment written by the phone, if there is one: kept, then acknowledged.
+fn Badge.listen(mut b: Badge) needs { droid.Java } fails { droid.Thrown } {
+    if !b.holding { return }
+    droid.Java.enter()
+    let seen = extract(b.gatt)?
+    let written = droid.obj(seen, "$SHADOW_GATT.getLatestWrittenBytes()[B", [])?
+    if !written.is_null() {
+        let bytes = droid.Java.bytes(written)
+        forget_written(seen)?
+        if b.parts.add(bytes.view_of()) is .Some(message) { b.heard.push(message) }
+        droid.unit(b.callback, "$HEAR.onCharacteristicWrite(L$GATT;L$CHARACTERISTIC;I)V", [.Obj { o: b.gatt }, .Obj { o: b.to_badge }, .Int { v: 0 }])?
+    }
+    droid.Java.leave()
+}
+
+/// A notification of the badge, by the API of this version of Android.
+fn Badge.notify(b: Badge, from: droid.Obj, bytes: Vec<u8>, old: bool) needs { droid.Java } fails { droid.Thrown } {
+    if old {
+        let _ = droid.bool(from, "$CHARACTERISTIC.setValue([B)Z", [.Bytes { b: bytes.clone() }])?
+        droid.unit(b.callback, "$HEAR.onCharacteristicChanged(L$GATT;L$CHARACTERISTIC;)V", [.Obj { o: b.gatt }, .Obj { o: from }])?
+    } else {
+        droid.unit(b.callback, "$HEAR.onCharacteristicChanged(L$GATT;L$CHARACTERISTIC;[B)V", [.Obj { o: b.gatt }, .Obj { o: from }, .Bytes { b: bytes.clone() }])?
+    }
+}
+
+fn Badge.say(b: Badge, json: str, old: bool = false) needs { droid.Java } fails { droid.Thrown } {
+    for fragment in link.fragments(json, 247) { b.notify(b.to_phone, fragment, old)? }
+}
+
+/// Frames of 20 ms of a tone, as the microphone of the badge sends them.
+fn Badge.speak(b: Badge, turn: u32, frames: i32) needs { droid.Java } fails { droid.Thrown } {
+    let codec = link.Adpcm {}
+    for seq in 0..frames {
+        let pcm: Vec<i16> = []
+        for i in 0..320 { pcm.push(if (i / 16) % 2 == 0 { 6000 } else { -6000 }) }
+        b.notify(b.voice, link.speaker_frame(turn, seq, mut codec, pcm.view_of()), false)?
+    }
+}
+
+/// The position of the first message, from `from`, that holds this text.
+fn Badge.find(b: Badge, text: str, from: u64 = 0) -> Option<u64> {
+    for i in from..b.heard.len() {
+        if b.heard[i].contains(text) { return .Some(i) }
+    }
+    .None
+}
+
+// --- Waiting ---
+
+/// One turn of the whole: Android, then the badge.
+fn turn_once(mut p: Phone, mut b: Badge) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    pump(mut p)?
+    b.listen()?
+}
+
+/// Turns until `done`, and ends the test with `what` if it never is.
+fn reach(mut p: Phone, mut b: Badge, what: str, done: |Phone, Badge| -> bool) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..1500 {
+        turn_once(mut p, mut b)?
+        droid.Java.enter()
+        let over = done(p, b)
+        droid.Java.leave()
+        if over { return }
+    }
+    droid.log_error("jamais : $what")
+    for line in b.heard { droid.log_error("badge a reçu $line") }
+    if model(p) is .Some(m) { droid.log_error("écran : problème=${m.problem ?? ""} erreur=${m.last_error} état=${core.pill(m.status).word}") }
+    assert false
+}
+
+fn status_is(p: Phone, status: core.LinkStatus) -> bool { model(p) is .Some(m) && m.status == status }
+
+fn saved_badge() -> Option<str> needs { droid.Java } {
+    provide { droid.Prefs.Live } { core.Settings.read().badge }
+}
+
+/// Associates the badge as the user does, up to the bond of the system.
+fn associate(mut p: Phone, mut b: Badge, controller: droid.Obj, old: bool) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let activity = activity_of(controller)?
+    click(p, .Associate)
+    reach(mut p, mut b, "demande de permissions") { _, _ => try { !asked_now(activity)?.is_empty() } catch { e => droid.died(e) } }?
+    let wanted = asked_now(activity)?
+    let expected: Vec<str> = ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT"]
+    if !old { expected.push("android.permission.POST_NOTIFICATIONS") }
+    assert wanted == expected
+    allow(activity, app.ASK_TO_ASSOCIATE, wanted)?
+    reach(mut p, mut b, "recherche") { _, _ => try { searches()? == 1 } catch { e => droid.died(e) } }?
+    reach(mut p, mut b, "état Recherche") { p, _ => status_is(p, .Searching) }?
+    b.advertise()?
+    reach(mut p, mut b, "connexion demandée") { _, b => try { b.gatts()? == 1 } catch { e => droid.died(e) } }?
+    assert searches()? == 0
+    b.accept()?
+    b.state(0, 2)?
+    reach(mut p, mut b, "appairage") { p, _ => status_is(p, .Pairing) }?
+    b.pair()?
+    reach(mut p, mut b, "badge gardé") { _, _ => saved_badge() == .Some(BADGE_ADDRESS) }?
+}
+
+/// The hello of the badge, then what the phone says first.
+fn greet(mut p: Phone, mut b: Badge, old: bool) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    b.say(r#"{"type":"hello","version":1,"session":"session-du-badge"}"#, old)?
+    reach(mut p, mut b, "liaison") { p, b => status_is(p, .Linked) && b.find(r#""type":"link""#).is_some() }?
+}
+
+// --- The false Open WebUI ---
+
+priv fn serve_one(move fd: std.os.Fd, site: std.sync.Mutex<bench.Site>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let sock = http.Socket.from_fd(move fd)?
+        defer sock.close_before(bench.after_ms(1000))
+        answer(mut sock, site)?
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | std.io.TooLong { .. } | std.Malformed { .. } =>
+            // The app closes its connections as it wishes: the test judges by what reached it.
+            site.with { mut s => s.log.push("connexion coupée") }
+    }
+}
+
+/// The next line of a request, without keeping a worker of the pool while nothing comes.
+priv fn line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    loop {
+        try {
+            return sock.read_line_str(16384u64, bench.after_ms(1))?
+        } catch {
+            std.sys.IoError { path, kind } => if !(kind is .TimedOut) { fail std.sys.IoError { path, kind } }
+            _ => ?
+        }
+        if !bench.nap(5) { return .None }
+    }
+}
+
+priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<bench.Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    loop {
+        let .Some(first) = line(mut sock)? else { return }
+        let words = first.split(" ")
+        if words.len() != 3 { return }
+        let bearer = ""
+        let key = ""
+        let length: u64 = 0
+        loop {
+            let .Some(text) = line(mut sock)? else { return }
+            if text.is_empty() { break }
+            let colon = try { text.find(":")? } catch { std.NotFound {} => continue }
+            let name = std.text.ascii_lower_str(text[0..colon].clone())
+            let value: str = text[colon + 1..].trim()
+            if name == "authorization" && value.starts_with("Bearer ") { bearer = value[7..].clone() }
+            if name == "sec-websocket-key" { key = value.clone() }
+            if name == "content-length" { length = try { std.num.parse_u64(value)? } catch { std.Malformed {} | std.Overflow {} => return } }
+        }
+        let socket = words[1].starts_with("/ws/socket.io/")
+        if socket || words[1].starts_with("/api/v1/audio/realtime") {
+            let out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
+            sock.write_all(std.bytes.of_str(out).view_of(), bench.after_ms(10000))?
+            if socket { bench.serve_live(mut sock, site)? } else { bench.serve_voice(mut sock, site)? }
+            return
+        }
+        let body = std.bytes.Bytes.new()
+        while body.len() < length {
+            if sock.read(mut body, length - body.len(), bench.after_ms(10000))? == 0 { return }
+        }
+        let text = std.text.from_utf8_lossy(body.view_of())
+        let now = bench.now_s()
+        let head = bench.Head.of(words[0], words[1], bearer)
+        let found = site.with { mut s => s.handle(head, text, now) }
+        let .Some(reply) = found else { return }
+        let out = "HTTP/1.1 ${reply.status} OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.body.len()}\r\n\r\n${reply.body}"
+        sock.write_all(std.bytes.of_str(out).view_of(), bench.after_ms(10000))?
+    }
+}
+
+/// Serves until its task is cancelled.
+fn serve_plain(listener: std.os.Fd, site: std.sync.Mutex<bench.Site>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..16 {
+            servers.push_linear(fork {
+                while !std.tasks.scope_cancelled() {
+                    match move try std.sys.Net.accept_nonblocking(listener) {
+                        .Ok(fd) => serve_one(move fd, site)
+                        .Err(_) => if !bench.nap(5) { break }
+                    }
+                }
+            })
+        }
+        Vec.drain_with(move servers) { move t => t.join_ok() }
+    }
+}
+
+/// The browser comes back to the app, once the user approved.
+fn browse(redirect: str, path: str) needs { std.sys.Net } {
+    let host = "http://127.0.0.1:"
+    assert redirect.starts_with(host)
+    let rest = redirect[host.len()..]
+    let port = rest[0..rest.find("/") ?? 0].clone()
+    try {
+        let number = std.num.parse_u64(port)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(number.to_u16()), .None)?
+        std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())?
+        std.sys.Net.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => assert false
+    }
+}
+
+// --- A process that starts again ---
+
+/// Writes what an earlier run of the app would have left: a session, the name of its account and its server.
+fn seed_account(server: str) needs { droid.Java, std.sys.Fs } fails { droid.Thrown } {
+    install_keystore()?
+    provide { droid.Vault.Live, droid.Prefs.Live } {
+        try {
+            account.Store.save(account.Stored {
+                server: server.clone(), session_id: "0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90", access_token: "jeton-0", expires_at: 4000000000
+                refresh_token: "renouveau-0", pending_request_id: .None, refresh_expires_at: .None
+            })?
+        } catch { account.NotKept {} => assert false }
+        core.set(.Account { account: .Some("Ann") })
+        core.set(.Server { server: .Some(server.clone()) })
+    }
+}
+
+/// What the app kept of its badge.
+fn seed_badge() needs { droid.Java } {
+    provide { droid.Prefs.Live } { core.set(.Badge { address: .Some(BADGE_ADDRESS) }) }
+}
+
+fn keeps_link() -> bool needs { droid.Java } {
+    provide { droid.Prefs.Live } { core.Settings.read().link_on }
+}
+
+fn keep_link(on: bool) needs { droid.Java } {
+    provide { droid.Prefs.Live } { core.set(.LinkOn { on }) }
+}
+
+/// As a process that starts: a new engine, which reads what was kept. Its handle.
+fn relaunch(env: u64) -> u64 needs { droid.Java, std.Unsafe, jni.JniCall } fails { droid.Thrown } {
+    droid.unit(droid.Java.app(), "android/app/Application.onCreate()V", [])?
+    droid.static_long(env, "engine")
+}
+
+/// Everything the badge and the notifications need.
+fn allow_all() needs { droid.Java } fails { droid.Thrown } {
+    for permission in ["android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_CONNECT", "android.permission.POST_NOTIFICATIONS"] {
+        decide("grant", permission)?
+    }
+}
+
+/// The last step of a test. The engines of the tests stay alive in this process: a timer of one would ask Android
+/// while Robolectric takes its application away, and end the process. This one is left waiting for preferences
+/// that never finish loading, on its next reading of them.
+fn hush(mut p: Phone) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let prefs = droid.obj(droid.Java.app(), "android/content/Context.getSharedPreferences(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+        [.Text { s: "relais" }, .Int { v: 0 }])?
+    let no = droid.Java.static_field("java/lang/Boolean.FALSE:Ljava/lang/Boolean;")?.as_obj()
+    let _ = droid.Java.static_call("org/robolectric/util/ReflectionHelpers.setField(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V",
+        [.Obj { o: prefs }, .Text { s: "mLoaded" }, .Obj { o: no }])?
+    app.post(p.engine, .Service { event: .Refresh })
+    for _ in 0..30 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        let _ = droid.Java.static_call("org/robolectric/shadows/ShadowLooper.idleMainLooper()V", [])?
+    }
+}

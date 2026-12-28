@@ -1,0 +1,245 @@
+/// A whole day against the false Open WebUI of this machine: the sign-in, the badge, a take and its answer on the
+/// badge, an alert, the sign-out.
+namespace robo
+
+/// The names of the channels of the notifications that are shown.
+priv fn shown_titles() -> Vec<str> needs { droid.Java } fails { droid.Thrown } {
+    let manager = shadow(system("notification")?, "android/app/NotificationManager", "ShadowNotificationManager")?
+    let all = droid.obj(manager, "org/robolectric/shadows/ShadowNotificationManager.getAllNotifications()Ljava/util/List;", [])?
+    let out: Vec<str> = []
+    for i in 0..droid.int(all, "java/util/List.size()I", [])? {
+        let one = at(all, i)?
+        let extras = droid.Java.field(one, "android/app/Notification.extras:Landroid/os/Bundle;")?.as_obj()
+        let title = droid.obj(extras, "android/os/Bundle.getCharSequence(Ljava/lang/String;)Ljava/lang/CharSequence;", [.Text { s: "android.title" }])?
+        let body = droid.obj(extras, "android/os/Bundle.getCharSequence(Ljava/lang/String;)Ljava/lang/CharSequence;", [.Text { s: "android.text" }])?
+        out.push("${words(title)? ?? ""} | ${words(body)? ?? ""}")
+    }
+    out
+}
+
+priv fn file_of_session() -> bool needs { droid.Java } fails { droid.Thrown } {
+    let dir = droid.obj(droid.Java.app(), "android/content/Context.getFilesDir()Ljava/io/File;", [])?
+    let file = droid.Java.make("java/io/File(Ljava/io/File;Ljava/lang/String;)", [.Obj { o: dir }, .Text { s: "session" }])?
+    droid.bool(file, "java/io/File.exists()Z", [])?
+}
+
+/// The next address that the app asked Android to open, or nothing.
+priv fn opened() -> Option<str> needs { droid.Java } fails { droid.Thrown } {
+    let intent = droid.obj(application()?, "org/robolectric/shadows/ShadowContextWrapper.getNextStartedActivity()Landroid/content/Intent;", [])?
+    if intent.is_null() { return .None }
+    droid.text(intent, "android/content/Intent.getDataString()Ljava/lang/String;", [])?
+}
+
+priv fn signed_in(p: Phone) -> bool { model(p) is .Some(m) && m.account is .In { name, .. } && name == "Ann" }
+
+/// The whole day, the server being served at `address`.
+priv fn day(engine: u64, address: str, site: std.sync.Mutex<bench.Site>)
+    needs { droid.Java, std.sys.Clock, std.sys.Net } fails { droid.Thrown } {
+    bluetooth_on()?
+    let controller = screen()?
+    let activity = activity_of(controller)?
+    let p = Phone { engine }
+    let b = Badge.make()?
+    reach(mut p, mut b, "accueil") { p, _ => model(p) is .Some(m) && m.page == .Home }?
+
+    // The sign-in, with the browser played here.
+    click(p, .Open { page: .Account })
+    click(p, .Typed { address: address.clone() })
+    click(p, .SignIn)
+    reach(mut p, mut b, "attente de l'accord") { p, _ => model(p) is .Some(m) && m.account is .Waiting { .. } }?
+    let page: Option<str> = .None
+    for _ in 0..500 {
+        pump(mut p)?
+        if opened()? is .Some(url) {
+            page = .Some(url.clone())
+            break
+        }
+    }
+    assert page is .Some(url) && url.starts_with("$address/auth/sessions/")
+    let asked: Option<(str, str)> = site.with { mut s => if s.asked is .Some(a) { .Some((a.redirect.clone(), a.callback())) } else { .None } }
+    let .Some((redirect, path)) = move asked else {
+        assert false
+        return
+    }
+    browse(redirect, path)
+    reach(mut p, mut b, "compte connecté") { p, _ => signed_in(p) }?
+    assert file_of_session()?
+    assert model(p) is .Some(m) && m.version == .Some(bench.SITE_VERSION.clone())
+
+    // The badge, then the live signals that it wants.
+    click(p, .Open { page: .Home })
+    associate(mut p, mut b, controller, false)?
+    b.hold_writes()?
+    greet(mut p, mut b, false)?
+    for _ in 0..500 {
+        turn_once(mut p, mut b)?
+        if site.with({ mut s => s.joined }) > 0 { break }
+    }
+    assert site.with { mut s => s.joined } > 0
+
+    // A take: what is said reaches the chat model, and its answer the badge.
+    b.say(r#"{"type":"start","turn":1}"#)?
+    b.speak(1, 25)?
+    b.say(r#"{"type":"send","turn":1}"#)?
+    for _ in 0..20 { turn_once(mut p, mut b)? }
+    site.with { mut s => s.utterance = .Some(bench.HEARD.clone()) }
+    reach(mut p, mut b, "réponse sur le badge") { _, b => b.find(r#""type":"answer","turn":1"#).is_some() }?
+    assert b.find(bench.ANSWER) is .Some(_)
+    assert b.find("\"type\":\"understood\"") is .Some(_)
+    assert model(p) is .Some(m) && m.version == .Some(bench.SITE_VERSION.clone())
+
+    // A chat that nobody reads is over: the phone and the badge are told.
+    let now = bench.now_s()
+    site.with { mut s => s.finish_answer("chat-veille", "Jardin", "Les tomates sont arrosées.", now) }
+    reach(mut p, mut b, "alerte notifiée") { _, _ => try { shown_titles()?.any({ t => t.contains("Jardin") }) } catch { e => droid.died(e) } }?
+    reach(mut p, mut b, "alerte sur le badge") { _, b => b.find("\"type\":\"alert\"").is_some() }?
+    assert b.find("Jardin") is .Some(_)
+
+    // A-015 read elsewhere, the chat is no longer told: its alert leaves the phone.
+    site.with { mut s => s.read_elsewhere("chat-veille", "Jardin", "Les tomates sont arrosées.", now) }
+    reach(mut p, mut b, "alerte retirée") { _, _ => try { !shown_titles()?.any({ t => t.contains("Jardin") }) } catch { e => droid.died(e) } }?
+    let later = bench.now_s()
+    site.with { mut s => s.finish_answer("chat-soir", "Cuisine", "Le four est éteint.", later) }
+    reach(mut p, mut b, "seconde alerte") { _, _ => try { shown_titles()?.any({ t => t.contains("Cuisine") }) } catch { e => droid.died(e) } }?
+
+    // The end of the day.
+    click(p, .SignOut)
+    reach(mut p, mut b, "déconnexion") { p, _ => model(p) is .Some(m) && m.account is .None }?
+    for _ in 0..500 {
+        turn_once(mut p, mut b)?
+        if site.with({ mut s => s.revoked }) { break }
+    }
+    assert site.with { mut s => s.revoked }
+    assert !file_of_session()?
+    reach(mut p, mut b, "alertes effacées") { _, _ => try { !shown_titles()?.any({ t => t.contains("Cuisine") }) } catch { e => droid.died(e) } }?
+    let _ = activity
+    hush(mut p)?
+}
+
+/// A-015 A-016 A-010 the sign-in, the badge, a take, its answer, an alert and the sign-out
+@export("Java_top_supergeoff_relais_RoboJourney_day")
+pub fn journey_day(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } { try {
+            install_keystore()?
+            try {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                let address = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+                let site: std.sync.Mutex<bench.Site> = std.sync.Mutex.new(bench.Site.new())
+                let failed: Option<str> = .None
+                scope {
+                    let server = fork { serve_plain(listener, site) }
+                    match move try day(engine, address, site) {
+                        .Ok(_) => ()
+                        .Err(e) => failed = .Some(e.class.clone())
+                    }
+                    server.cancel()
+                }
+                let _ = std.sync.Mutex.into_inner(move site)
+                if failed is .Some(class) { droid.log_error("exception $class") } else { finished("RoboJourney.day")? }
+            } catch {
+                std.sys.IoError { .. } => droid.log_error("pas de serveur local")
+                _ => ?
+            }
+        } catch { e => droid.died(e) } }
+    } }
+}
+
+/// The lock of the checks, the last one that the app makes.
+priv fn check_held() -> bool needs { droid.Java } fails { droid.Thrown } {
+    let lock = droid.Java.static_call("org/robolectric/shadows/ShadowPowerManager.getLatestWakeLock()Landroid/os/PowerManager$$WakeLock;", [])?.as_obj()
+    if lock.is_null() { return false }
+    let tag = droid.text(shadow(lock, "android/os/PowerManager$$WakeLock", "ShadowPowerManager$$ShadowWakeLock")?,
+        "org/robolectric/shadows/ShadowPowerManager$$ShadowWakeLock.getTag()Ljava/lang/String;", [])?
+    assert tag == .Some("relais:check")
+    droid.bool(lock, "android/os/PowerManager$$WakeLock.isHeld()Z", [])?
+}
+
+/// Lets the holds of before end. One still on its way from the engine may land after the first try.
+priv fn lapse(mut p: Phone, mut b: Badge) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    for _ in 0..20 {
+        for _ in 0..30 { turn_once(mut p, mut b)? }
+        let _ = droid.Java.static_call("android/os/SystemClock.sleep(J)V", [.Long { v: 60000 }])?
+        if !check_held()? { return }
+    }
+    droid.log_error("jamais : le verrou relâché")
+    assert false
+}
+
+priv fn watched(engine: u64, site: std.sync.Mutex<bench.Site>) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+    let p = Phone { engine }
+    let b = Badge.make()?
+    b.pair()?
+    for _ in 0..1500 {
+        turn_once(mut p, mut b)?
+        if site.with({ mut s => s.joined }) > 0 { break }
+    }
+    if site.with({ mut s => s.joined }) == 0 { droid.log_error("jamais : signaux joints") }
+    assert site.with { mut s => s.joined } > 0
+
+    lapse(mut p, mut b)?
+    let screen = droid.Java.make("android/content/Intent(Ljava/lang/String;)", [.Text { s: "android.intent.action.SCREEN_ON" }])?
+    droid.unit(droid.Java.app(), "android/content/Context.sendBroadcast(Landroid/content/Intent;)V", [.Obj { o: screen }])?
+    reach(mut p, mut b, "verrou de l'écran") { _, _ => try { check_held()? } catch { e => droid.died(e) } }?
+
+    // A network that comes: the callback that the app registered is told.
+    lapse(mut p, mut b)?
+    let manager = shadow(system("connectivity")?, "android/net/ConnectivityManager", "ShadowConnectivityManager")?
+    let set = droid.obj(manager, "org/robolectric/shadows/ShadowConnectivityManager.getNetworkCallbacks()Ljava/util/Set;", [])?
+    let told: i32 = 0
+    for callback in droid.Java.items(droid.obj(set, "java/util/Set.toArray()[Ljava/lang/Object;", [])?) {
+        // The first one may be the network that the connection already uses.
+        for _ in 0..2 {
+            droid.unit(callback, "android/net/ConnectivityManager$$NetworkCallback.onAvailable(Landroid/net/Network;)V", [.Obj { o: droid.NULL }])?
+        }
+        told += 1
+    }
+    assert told >= 1
+    reach(mut p, mut b, "verrou du réseau") { _, _ => try { check_held()? } catch { e => droid.died(e) } }?
+
+    // The alarm, as the manifest wakes it: a process that was not there has run `App.onCreate` by then. The receiver
+    // holds a lock of its own before it returns.
+    lapse(mut p, mut b)?
+    let receiver = droid.Java.make("top/supergeoff/relais/AlarmReceiver()", [])?
+    let intent = droid.Java.make("android/content/Intent()", [])?
+    droid.unit(receiver, "android/content/BroadcastReceiver.onReceive(Landroid/content/Context;Landroid/content/Intent;)V",
+        [.Obj { o: droid.Java.app() }, .Obj { o: intent }])?
+    assert check_held()?
+    hush(mut p)?
+}
+
+/// A-134 A-135 A-138 A-084 the alarm, the screen and the network make the phone look at the connection again
+@export("Java_top_supergeoff_relais_RoboJourney_vigil")
+pub fn journey_vigil(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let first = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(first)), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } { try {
+            try {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                bluetooth_on()?
+                allow_all()?
+                seed_account("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+                seed_badge()
+                let engine = relaunch(env)?
+                let site: std.sync.Mutex<bench.Site> = std.sync.Mutex.new(bench.Site.new())
+                let failed: Option<str> = .None
+                scope {
+                    let server = fork { serve_plain(listener, site) }
+                    match move try watched(engine, site) {
+                        .Ok(_) => ()
+                        .Err(e) => failed = .Some(e.class.clone())
+                    }
+                    server.cancel()
+                }
+                let _ = std.sync.Mutex.into_inner(move site)
+                if failed is .Some(class) { droid.log_error("exception $class") } else { finished("RoboJourney.vigil")? }
+            } catch {
+                std.sys.IoError { .. } => droid.log_error("pas de serveur local")
+                _ => ?
+            }
+        } catch { e => droid.died(e) } }
+    } }
+}

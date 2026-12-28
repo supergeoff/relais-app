@@ -42,6 +42,9 @@ pub struct Site {
     priv renewals: u64 = 0
 }
 
+/// The site before anyone signed in, for the tests of `robo`, which serve it over plain HTTP.
+pub fn Site.new() -> Site { Site {} }
+
 priv fn token_of(s: Site) -> str { "jeton-${s.renewals}" }
 
 priv fn credentials(s: Site, now_s: i64) -> str {
@@ -135,6 +138,23 @@ pub fn Site.finish_answer(mut s: Site, chat_id: str, title: str, text: str, now_
     s.events.push(chat_event(chat_id, "m-$chat_id", r#"{"active":false}"#))
 }
 
+/// The same chat, once it was read on another screen.
+pub fn Site.read_elsewhere(mut s: Site, chat_id: str, title: str, text: str, now_s: i64) {
+    s.fake.answered(chat_id, Answered {
+        text: text.clone(),
+        updated_at: now_s,
+        asked_at: now_s - 5,
+        last_read_at: now_s + 60,
+        message_id: "m-$chat_id",
+        done: true,
+        error: false,
+        title: title.clone(),
+        spoken: false,
+        delegated: false,
+    })
+    s.events.push("42[\"events\",{\"chat_id\":${q(chat_id)},\"data\":{\"type\":\"chat:list\",\"data\":{\"last_read_at\":${now_s + 60}}}}]")
+}
+
 pub fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
 
 pub fn now_s() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000) }
@@ -196,6 +216,9 @@ pub struct Head {
     priv key: str = ""
     priv length: u64 = 0
 }
+
+/// The head of a request read by another server than this one.
+pub fn Head.of(method: str, target: str, bearer: str) -> Head { Head { method: method.clone(), target: target.clone(), bearer: bearer.clone() } }
 
 /// Waits without keeping a worker of the pool: a blocked read would keep one from the other connections.
 /// False once the task is cancelled.
