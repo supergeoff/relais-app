@@ -508,7 +508,7 @@ fn stopped(chat_id: str) -> bool needs { webui.Web } fails { net.Problem } {
             }
         }
         if net.Time.now().ticks_ms >= stop.deadline_ms { return false }
-        net.Pause.sleep(500)
+        net.Pause.sleep(std.num.min(500, stop.deadline_ms - net.Time.now().ticks_ms))
         if net.Time.now().ticks_ms >= stop.deadline_ms { return false }
     }
 }

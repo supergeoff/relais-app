@@ -27,7 +27,7 @@ fn utc_s(days: i64, hour: i64) -> i64 { days * 86400 + hour * 3600 }
 pub fn zone_offset_s(zone: str, wall_ms: i64) -> i64 {
     let at = wall_ms / 1000
     let year = year_of(at / 86400)
-    if zone == "UTC" {
+    if zone == "UTC" || zone == "Z" {
         0
     } else if zone == "Asia/Kolkata" {
         19800

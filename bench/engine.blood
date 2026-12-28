@@ -64,6 +64,7 @@ pub enum Ev {
     Start { work: Work, tag: u64 }
     Exec { worker: u64, method: net.Method, url: str, bearer: Option<str>, body: Option<str> }
     Resume { worker: u64, down: Down }
+    Settle { worker: u64, down: Down }
     Out { out: Out }
 }
 
@@ -98,6 +99,9 @@ pub struct Rig {
     pub renews_away: bool = false
     pub away: Option<(u64, Down)> = .None
     pub silent: bool = false
+    /// How long a request waits before it leaves. Without it, the order of what ends within one instant would be
+    /// that of the coroutines of the original, which no real network keeps.
+    pub lag: i64 = 0
     /// Texts hidden in the lines of the requests.
     pub hidden: Vec<(str, str)> = []
 }
@@ -159,13 +163,19 @@ pub fn Rig.next(mut r: Rig, w: Wires, until: i64) -> Option<Out> {
                 if drive(mut r, w, worker) is .Some(out) { return .Some(move out) }
             }
             .Exec { worker, method, url, bearer, body } => {
+                if r.lag > 0 && r.forgotten.contains(r.tags.lookup(worker) ?? 0) { continue }
                 let down = serve(mut r, w, method, url, bearer, body)
                 if r.renews_away && url.ends_with("/sessions/refresh") {
                     r.away = .Some((worker, move down))
+                } else if r.lag > 0 && method == .Post {
+                    // The original brings what is written back through its queue of writes: after the readings that
+                    // end at the same instant.
+                    r.post(w, 0, .Settle { worker, down: move down })
                 } else {
                     r.post(w, 0, .Resume { worker, down: move down })
                 }
             }
+            .Settle { worker, down } => r.post(w, 0, .Resume { worker, down: move down })
             .Resume { worker, down } => {
                 if r.forgotten.contains(r.tags.lookup(worker) ?? 0) { continue }
                 send_down(w, worker, down)
@@ -188,7 +198,7 @@ fn drive(mut r: Rig, w: Wires, worker: u64) -> Option<Out> {
     match receive_up(w) {
         .Http { method, url, bearer, body } => {
             r.parked.insert(worker, .Http)
-            r.post(w, 0, .Exec { worker, method, url, bearer, body })
+            r.post(w, r.lag, .Exec { worker, method, url, bearer, body })
             .None
         }
         .Sleep { ms } => {

@@ -35,7 +35,7 @@ fn answer_of_open(b: Bridge) -> Out {
 /// A link opened by the code under test; with a `refusal` it is never ready.
 pub fn Voice.open(mut v: Voice, w: Wires, mut r: Rig, link: u64, refusal: Option<call.Cause>) {
     let bridge = Bridge { link, gated: v.gated, refusal }
-    if !bridge.gated { r.emit(w, answer_of_open(bridge)) }
+    if !bridge.gated { r.post(w, r.lag, .Out { out: answer_of_open(bridge) }) }
     v.bridges.push(move bridge)
 }
 

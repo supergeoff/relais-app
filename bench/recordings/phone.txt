@@ -2050,7 +2050,7 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 > pass
-@ 900
+@ 1120
 badge {"type":"understood","turn":1,"text":"Pourquoi ?"}
 badge {"type":"current","id":"chat2","title":"Nouvelle conversation"}
 badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat2","title":"Nouvelle conversation","when":"Il y a 162 semaines"}]}
@@ -2072,7 +2072,7 @@ http GET /api/v1/chats/chat2
 http GET /api/v1/users/user/settings
 http GET /api/v1/users/user/settings
 http POST /api/v1/chats/chat2 {"chat":{"title":"Sky"}}
-http POST /api/v1/chats/new {"chat":{"title":"New Chat","models":["m"],"machine_id":null,"working_directory":"","params":{},"history":{"currentId":"w1","messages":{"w1":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}}},"messages":[{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}],"files":[],"tags":[],"timestamp":1798027200900},"folder_id":null,"variables":null,"task_id":null}
+http POST /api/v1/chats/new {"chat":{"title":"New Chat","models":["m"],"machine_id":null,"working_directory":"","params":{},"history":{"currentId":"w1","messages":{"w1":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}}},"messages":[{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}],"files":[],"tags":[],"timestamp":1798027201044},"folder_id":null,"variables":null,"task_id":null}
 http POST /api/v1/system_model/title/completions {"model":"m","messages":[{"role":"user","content":"Pourquoi ?"}],"chat_id":"chat2"}
 > send
 badge {"type":"current","id":"c1","title":"Seeded"}
@@ -2094,7 +2094,6 @@ badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Il y 
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"}]}
 bridge0 closed
 bridge1 opened
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"}]}
 cmd1 append 1920:4559dee7ebc91b71
 cmd1 append 1920:d7c4cc84cdd1f04a
 cmd1 append 1920:4e880a5a6adb9c67
@@ -2126,7 +2125,7 @@ cmd1 append 9600:1679c52cd5075125
 cmd1 append 9600:1679c52cd5075125
 cmd1 append 9600:1679c52cd5075125
 > pass
-@ 4500
+@ 4880
 badge {"type":"understood","turn":2,"text":"ici"}
 cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"user","content":"ici"}]}
 cmd1 {"type":"bridge.respond","item_id":"i2"}
@@ -2147,7 +2146,7 @@ http GET /api/v1/chats/c1
 http GET /api/v1/chats/c1
 http GET /api/v1/chats/c1
 http GET /api/v1/chats/c1
-http POST /api/v1/chats/c1 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"assistant","content":"Parce que.","done":true,"timestamp":1798027205,"meta":{"voice":{"call_id":"c2","input_item_id":"i2","model":"voice-model","speech":[{"item_id":"speech-r-i2","transcript":"Parce que.","response_id":"r-i2","model":"voice-model","interrupted":false}]}},"model":"voice-model","modelName":"voice-model","modelIdx":0}}}}}
+http POST /api/v1/chats/c1 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"assistant","content":"Parce que.","done":true,"timestamp":1798027206,"meta":{"voice":{"call_id":"c2","input_item_id":"i2","model":"voice-model","speech":[{"item_id":"speech-r-i2","transcript":"Parce que.","response_id":"r-i2","model":"voice-model","interrupted":false}]}},"model":"voice-model","modelName":"voice-model","modelIdx":0}}}}}
 > pass
 == select_timeout
 > seed
@@ -2270,7 +2269,7 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 > pass
-@ 900
+@ 1120
 badge {"type":"understood","turn":1,"text":"Pourquoi ?"}
 badge {"type":"current","id":"chat2","title":"Nouvelle conversation"}
 badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Il y a 162 semaines"},{"id":"chat2","title":"Nouvelle conversation","when":"Il y a 162 semaines"}]}
@@ -2292,7 +2291,7 @@ http GET /api/v1/chats/chat2
 http GET /api/v1/users/user/settings
 http GET /api/v1/users/user/settings
 http POST /api/v1/chats/chat2 {"chat":{"title":"Sky"}}
-http POST /api/v1/chats/new {"chat":{"title":"New Chat","models":["m"],"machine_id":null,"working_directory":"","params":{},"history":{"currentId":"w1","messages":{"w1":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}}},"messages":[{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}],"files":[],"tags":[],"timestamp":1798027200900},"folder_id":null,"variables":null,"task_id":null}
+http POST /api/v1/chats/new {"chat":{"title":"New Chat","models":["m"],"machine_id":null,"working_directory":"","params":{},"history":{"currentId":"w1","messages":{"w1":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}}},"messages":[{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}],"files":[],"tags":[],"timestamp":1798027201044},"folder_id":null,"variables":null,"task_id":null}
 http POST /api/v1/system_model/title/completions {"model":"m","messages":[{"role":"user","content":"Pourquoi ?"}],"chat_id":"chat2"}
 > send
 badge {"type":"current","id":"c1","title":"Seeded"}
@@ -2315,7 +2314,6 @@ badge {"type":"conversations","items":[{"id":"c1","title":"Seeded","when":"Il y 
 badge {"type":"messages","items":[{"mine":true,"text":"Earlier"}]}
 bridge0 closed
 bridge1 opened
-cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"}]}
 cmd1 append 1920:4559dee7ebc91b71
 cmd1 append 1920:d7c4cc84cdd1f04a
 cmd1 append 1920:4e880a5a6adb9c67
@@ -2345,14 +2343,14 @@ http POST /api/v1/chats/chat2 {"chat":{"history":{"currentId":"w2","messages":{"
 > pass
 > hear
 > pass
-@ 3700
+@ 4080
 badge {"type":"understood","turn":2,"text":"ici"}
 cmd1 {"type":"bridge.context","messages":[{"role":"user","content":"Earlier"},{"role":"user","content":"ici"}]}
 cmd1 {"type":"bridge.respond","item_id":"i2"}
 http GET /api/v1/chats/c1
 http GET /api/v1/chats/c1
 http GET /api/v1/chats/c1
-http POST /api/v1/chats/c1 {"chat":{"history":{"currentId":"w3","messages":{"w3":{"id":"w3","parentId":"old","childrenIds":[],"role":"user","content":"ici","done":true,"timestamp":1798027203,"meta":{"voice":{"call_id":"c2","input_item_id":"i2","model":"voice-model"}}}}}}}
+http POST /api/v1/chats/c1 {"chat":{"history":{"currentId":"w3","messages":{"w3":{"id":"w3","parentId":"old","childrenIds":[],"role":"user","content":"ici","done":true,"timestamp":1798027204,"meta":{"voice":{"call_id":"c2","input_item_id":"i2","model":"voice-model"}}}}}}}
 > created
 > speak
 badge {"type":"speaking","turn":2,"on":true}
@@ -5306,7 +5304,7 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 > pass
-@ 900
+@ 1120
 badge {"type":"understood","turn":1,"text":"Pourquoi ?"}
 badge {"type":"current","id":"chat1","title":"Nouvelle conversation"}
 badge {"type":"conversations","items":[{"id":"chat1","title":"Nouvelle conversation","when":"Il y a 162 semaines"}]}
@@ -5328,7 +5326,7 @@ http GET /api/v1/chats/chat1
 http GET /api/v1/users/user/settings
 http GET /api/v1/users/user/settings
 http POST /api/v1/chats/chat1 {"chat":{"title":"Sky"}}
-http POST /api/v1/chats/new {"chat":{"title":"New Chat","models":["m"],"machine_id":null,"working_directory":"","params":{},"history":{"currentId":"w1","messages":{"w1":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}}},"messages":[{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}],"files":[],"tags":[],"timestamp":1798027200900},"folder_id":null,"variables":null,"task_id":null}
+http POST /api/v1/chats/new {"chat":{"title":"New Chat","models":["m"],"machine_id":null,"working_directory":"","params":{},"history":{"currentId":"w1","messages":{"w1":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}}},"messages":[{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}}}],"files":[],"tags":[],"timestamp":1798027201044},"folder_id":null,"variables":null,"task_id":null}
 http POST /api/v1/system_model/title/completions {"model":"m","messages":[{"role":"user","content":"Pourquoi ?"}],"chat_id":"chat1"}
 > created
 > delegate
@@ -5338,11 +5336,11 @@ http GET /api/v1/auths/
 http GET /api/v1/chats/chat1
 http GET /api/v1/chats/chat1
 http GET /api/v1/users/user/settings
-http POST /api/chat/completions {"stream":true,"model":"m","params":{"model_controls":{}},"tool_ids":[],"machine_id":null,"features":{"voice":true,"image_generation":false,"video_generation":false,"code_interpreter":false,"web_search":false},"variables":{"{{USER_NAME}}":"Ann","{{USER_EMAIL}}":"Unknown","{{USER_LOCATION}}":"Unknown","{{CURRENT_DATETIME}}":"2026-12-23 12:00:02","{{CURRENT_DATE}}":"2026-12-23","{{CURRENT_TIME}}":"12:00:02","{{CURRENT_WEEKDAY}}":"Wednesday","{{CURRENT_TIMEZONE}}":"Z","{{USER_LANGUAGE}}":"en-US"},"session_id":"w2","chat_id":"chat1","id":"w3","message_ids":[{"model_id":"m","message_id":"w3","modelIdx":0}],"parent_id":null,"user_message":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027200,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}},"models":["m"]},"background_tasks":{"title_generation":true,"tags_generation":false,"follow_up_generation":true}}
+http POST /api/chat/completions {"stream":true,"model":"m","params":{"model_controls":{}},"tool_ids":[],"machine_id":null,"features":{"voice":true,"image_generation":false,"video_generation":false,"code_interpreter":false,"web_search":false},"variables":{"{{USER_NAME}}":"Ann","{{USER_EMAIL}}":"Unknown","{{USER_LOCATION}}":"Unknown","{{CURRENT_DATETIME}}":"2026-12-23 12:00:02","{{CURRENT_DATE}}":"2026-12-23","{{CURRENT_TIME}}":"12:00:02","{{CURRENT_WEEKDAY}}":"Wednesday","{{CURRENT_TIMEZONE}}":"Z","{{USER_LANGUAGE}}":"en-US"},"session_id":"w2","chat_id":"chat1","id":"w3","message_ids":[{"model_id":"m","message_id":"w3","modelIdx":0}],"parent_id":null,"user_message":{"id":"w1","parentId":null,"childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027201,"meta":{"voice":{"call_id":"c1","input_item_id":"i1","model":"voice-model"}},"models":["m"]},"background_tasks":{"title_generation":true,"tags_generation":false,"follow_up_generation":true}}
 > done
 http GET /api/v1/chats/chat1
 > pass
-@ 2800
+@ 2980
 http GET /api/v1/chats/chat1
 > send
 cue OPEN
@@ -5366,19 +5364,19 @@ cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 cmd0 append 9600:1679c52cd5075125
 > pass
-@ 3500
+@ 3660
 http GET /api/v1/chats/chat1
-@ 3900
+@ 4160
 badge {"type":"understood","turn":2,"text":"Pourquoi ?"}
 cmd0 {"type":"bridge.context","messages":[{"role":"user","content":"Pourquoi ?"},{"role":"assistant","content":"[Chat model; message_id=w3; state=working]\n"},{"role":"user","content":"Pourquoi ?"}]}
 cmd0 {"type":"bridge.respond","item_id":"i2"}
 http GET /api/v1/chats/chat1
 http GET /api/v1/chats/chat1
 http GET /api/v1/chats/chat1
-http POST /api/v1/chats/chat1 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027203,"meta":{"voice":{"call_id":"c1","input_item_id":"i2","model":"voice-model"}}}}}}}
-@ 4200
+http POST /api/v1/chats/chat1 {"chat":{"history":{"currentId":"w4","messages":{"w4":{"id":"w4","parentId":"w3","childrenIds":[],"role":"user","content":"Pourquoi ?","done":true,"timestamp":1798027204,"meta":{"voice":{"call_id":"c1","input_item_id":"i2","model":"voice-model"}}}}}}}
+@ 4360
 http GET /api/v1/chats/chat1
-@ 4900
+@ 5060
 http GET /api/v1/chats/chat1
 > created
 > delegate
@@ -5389,98 +5387,100 @@ http POST /api/v1/chats/chat1/runs/cancel {}
 > done
 http GET /api/v1/chats/chat1
 > pass
-@ 5600
+@ 5920
 http GET /api/v1/chats/chat1
-@ 6100
+@ 6420
 http GET /api/v1/chats/chat1
 > pass
-@ 6600
+@ 6920
 http GET /api/v1/chats/chat1
-@ 7100
+@ 7420
 http GET /api/v1/chats/chat1
-@ 7600
+@ 7920
 http GET /api/v1/chats/chat1
-@ 8100
+@ 8420
 http GET /api/v1/chats/chat1
-@ 8600
+@ 8920
 http GET /api/v1/chats/chat1
-@ 9100
+@ 9420
 http GET /api/v1/chats/chat1
-@ 9600
+@ 9920
 http GET /api/v1/chats/chat1
-@ 10100
+@ 10220
 cmd0 {"type":"bridge.ping"}
+@ 10420
 http GET /api/v1/chats/chat1
-@ 10600
+@ 10920
 http GET /api/v1/chats/chat1
-@ 11100
+@ 11420
 http GET /api/v1/chats/chat1
-@ 11600
+@ 11920
 http GET /api/v1/chats/chat1
-@ 12100
+@ 12420
 http GET /api/v1/chats/chat1
-@ 12600
+@ 12920
 http GET /api/v1/chats/chat1
-@ 13100
+@ 13420
 http GET /api/v1/chats/chat1
-@ 13600
+@ 13920
 http GET /api/v1/chats/chat1
-@ 14100
+@ 14420
 http GET /api/v1/chats/chat1
-@ 14600
+@ 14920
 http GET /api/v1/chats/chat1
-@ 15100
+@ 15420
 http GET /api/v1/chats/chat1
-@ 15600
+@ 15920
 http GET /api/v1/chats/chat1
-@ 16100
+@ 16420
 http GET /api/v1/chats/chat1
-@ 16600
+@ 16920
 http GET /api/v1/chats/chat1
-@ 17100
+@ 17420
 http GET /api/v1/chats/chat1
-@ 17600
+@ 17920
 http GET /api/v1/chats/chat1
-@ 18100
+@ 18420
 http GET /api/v1/chats/chat1
-@ 18600
+@ 18920
 http GET /api/v1/chats/chat1
-@ 19100
+@ 19420
 http GET /api/v1/chats/chat1
-@ 19600
+@ 19920
 http GET /api/v1/chats/chat1
-@ 20100
+@ 20220
+cmd0 {"type":"bridge.ping"}
+@ 20420
 badge {"type":"failed","turn":2,"failure":"model_failed"}
 badge {"type":"conversations","items":[{"id":"chat1","title":"Sky","when":"Il y a 162 semaines"}]}
 badge {"type":"messages","items":[{"mine":true,"text":"Pourquoi ?"},{"mine":true,"text":"Pourquoi ?"}]}
-cmd0 {"type":"bridge.ping"}
 cmd0 {"type":"bridge.result","call_id":"f-i2","status":"failed","answer":"The previous request could not be stopped. Nothing was submitted."}
 cmd0 {"type":"bridge.respond","call_id":"f-i2"}
 http GET /api/v1/chats/?page=1&limit=10&include_pinned=true&include_folders=true
 http GET /api/v1/chats/chat1
 http GET /api/v1/chats/chat1
-@ 20800
+@ 21120
 http GET /api/v1/chats/chat1
-@ 21500
+@ 21820
 http GET /api/v1/chats/chat1
-@ 22200
+@ 22520
 http GET /api/v1/chats/chat1
-@ 22900
+@ 23220
 http GET /api/v1/chats/chat1
 > pass
-@ 23600
+@ 23920
 http GET /api/v1/chats/chat1
-@ 24300
+@ 24620
 http GET /api/v1/chats/chat1
-@ 25000
+@ 25320
 http GET /api/v1/chats/chat1
-@ 25700
+@ 26020
 http GET /api/v1/chats/chat1
-@ 26400
+@ 26720
 http GET /api/v1/chats/chat1
-@ 27100
+@ 27420
 http GET /api/v1/chats/chat1
-@ 27800
+@ 28120
 http GET /api/v1/chats/chat1
 == delegate_failed
 > connect
