@@ -1,0 +1,60 @@
+== accueil après la mise à jour ==
+RELAIS
+En attente
+L'économiseur de batterie peut couper la liaison avec le badge.
+[ ] Corriger
+[ ] Badge / Pas encore réveillé
+[ ] Compte / Ann, 10.0.2.2:8443
+[ ] Conversation / modele-banc, réponse sur le téléphone
+[ ] Diagnostic / Essayer un appel ou la liaison
+[ ] Aide / Un réglage est à corriger
+== compte après la mise à jour ==
+[ ] Retour
+Compte
+Ann
+10.0.2.2:8443
+[ ] Se déconnecter
+Version du serveur
+Vérifiée avec RELAIS
+0.14.3
+== conversation après la mise à jour ==
+[ ] Retour
+Conversation
+[ ] Modèle / modele-banc
+Bip
+Petits sons quand tu parles, envoies ou annules
+( ) Bip, Aucun
+(x) Bip, Badge
+( ) Bip, Téléphone
+Réponse
+Où la réponse est lue à voix haute
+( ) Réponse, Silence
+( ) Réponse, Badge
+(x) Réponse, Téléphone
+[ ] Appareil / Haut-parleur du téléphone ou écouteurs / Téléphone
+Fermer l'appel après
+Sans activité de ta part
+( ) Fermer l'appel après, 10 s
+( ) Fermer l'appel après, 20 s
+(x) Fermer l'appel après, 40 s
+( ) Fermer l'appel après, 60 s
+== badge après la mise à jour ==
+[ ] Retour
+Badge
+Garder la liaison
+Pas encore réveillé
+(x) Garder la liaison
+Batterie
+Au dernier réveil
+Inconnue
+Oublier ce badge
+[ ] Oublier
+== préférences ==
+boolean linkOn = true
+int idleSeconds = 40
+long alertsSeen = <temps>
+string account = Ann
+string answer = PHONE
+string badge = AA:BB:CC:DD:EE:FF
+string model = modele-banc
+string server = https://10.0.2.2:8443
