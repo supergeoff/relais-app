@@ -3,7 +3,9 @@
 /// - a text that cannot be touched is itself; a touchable element is one entry with all the texts under it, since
 ///   `ui` labels a whole line where Compose gives a row of texts;
 /// - a choice of a group is named "Group, Option": Compose puts the group's name on the container, `ui` on each choice;
-/// - a text field is its text, without the name each gives it in its own way;
+/// - `ui` also gives a touchable line the name made of all its texts, which is dropped when it only repeats them;
+/// - a text field is its text, without the name each gives it in its own way. An empty one shows its example
+///   to Compose and its name to `ui`: the example drawn is proved in `screens`;
 /// - with a sheet open, only what starts at its title: the page behind stays in the tree of `ui`;
 /// - times, dates and measured delays are masked. Positions are only used to touch.
 namespace bench
@@ -179,6 +181,16 @@ priv fn texts_of(t: Tag, mut into: Vec<str>) {
     }
 }
 
+/// Without a first text that only says again the following ones.
+priv fn without_name(move texts: Vec<str>) -> Vec<str> {
+    if texts.len() < 2 { return texts }
+    let rest = texts[1..].to_vec()
+    if std.text.join(rest, " ") == texts[0] { rest } else { texts }
+}
+
+/// What an empty field shows: the example of Compose, the name of `ui`.
+priv const EMPTY_FIELD: [str; 3] = ["", "https://chat.exemple.fr", "Adresse d'Open WebUI"]
+
 priv fn has_choices(t: Tag) -> bool {
     for child in t.children {
         if attr(child, "checkable") == "true" || has_choices(child) { return true }
@@ -192,13 +204,13 @@ priv fn walk(t: Tag, package: str, group: str, mut out: Vec<Element>) {
     let inner = group.clone()
     if ours && is_field(t) {
         let text = mask(attr(t, "text"))
-        out.push(Element { label: text.clone(), line: "champ: $text", field: true, x, y })
+        out.push(Element { label: text.clone(), line: if EMPTY_FIELD.any({ e => e == text }) { "champ vide" } else { "champ: $text" }, field: true, x, y })
         return
     }
     if ours && touchable(t) {
         let texts: Vec<str> = []
         texts_of(t, mut texts)
-        let label = std.text.join(texts, " / ")
+        let label = std.text.join(without_name(move texts), " / ")
         if attr(t, "checkable") == "true" && !group.is_empty() && !label.starts_with("$group, ") { label = "$group, $label" }
         let state = if attr(t, "checkable") != "true" { "[ ]" } else if attr(t, "checked") == "true" { "(x)" } else { "( )" }
         let off = if attr(t, "enabled") == "false" { " (inactif)" } else { "" }

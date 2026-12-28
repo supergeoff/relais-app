@@ -27,7 +27,7 @@ test "the tree of Compose and the tree of `ui` give the same entries" {
     let name = node("View", "", "Adresse d'Open WebUI", "clickable=\"false\"", "")
     let drawn = dumped([
         plain("Conversation"),
-        node("Button", "Modèle&#10;m &amp; n", "", "clickable=\"true\"", ""),
+        node("Button", "", "Modèle m &amp; n", "clickable=\"true\"", "${plain("Modèle")}${plain("m &amp; n")}"),
         node("RadioButton", "", "Bip, Aucun", on, ""),
         node("RadioButton", "", "Bip, Badge", off, ""),
         node("EditText", "https://10.0.2.2:8443", "", "clickable=\"true\"", name),
@@ -38,6 +38,13 @@ test "the tree of Compose and the tree of `ui` give the same entries" {
     let screen = screen_of(compose, APP)
     assert find_element(screen, "Modèle") == .Some(1)
     assert screen[1].x == 100 && screen[1].y == 200
+}
+
+test "an empty field is the same in both trees" {
+    let compose = dumped([node("EditText", "https://chat.exemple.fr", "", "clickable=\"true\"", plain("Adresse d'Open WebUI"))])
+    let drawn = dumped([node("EditText", "Adresse d'Open WebUI", "", "clickable=\"true\"", "")])
+    assert lines_of(screen_of(compose, APP)) == ["champ vide"]
+    assert lines_of(screen_of(drawn, APP)) == ["champ vide"]
 }
 
 test "a sheet hides the page behind it, and what varies is masked" {

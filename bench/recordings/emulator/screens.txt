@@ -5,13 +5,13 @@ Relie ton compte Open WebUI
 Le badge capte ta voix, le téléphone mène la conversation dans ton compte.
 COMPTE
 Adresse d'Open WebUI
-champ: https://chat.exemple.fr
+champ vide
 [ ] Se connecter
 == compte sans compte ==
 [ ] Retour
 Compte
 Adresse d'Open WebUI
-champ: https://chat.exemple.fr
+champ vide
 [ ] Se connecter
 == accueil sans compte, badge ==
 RELAIS
@@ -20,7 +20,7 @@ L'économiseur de batterie peut couper la liaison avec le badge.
 [ ] Corriger
 COMPTE
 Adresse d'Open WebUI
-champ: https://chat.exemple.fr
+champ vide
 [ ] Se connecter
 [ ] Badge / Pas encore réveillé
 [ ] Aide / Un réglage est à corriger
