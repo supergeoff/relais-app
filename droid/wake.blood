@@ -69,6 +69,16 @@ priv fn lock(tag: str) -> Obj needs { Java } fails { Thrown } {
     Java.keep(made)
 }
 
+/// Keeps the phone awake after the return of the receiver of the alarm, until the engine holds its own lock.
+/// It releases itself.
+pub fn stay_awake() needs { Java } {
+    scoped() { try {
+        let held = lock("relais:check")?
+        unit(held, "$WAKE_LOCK.acquire(J)V", [.Long { v: core.CHECK_MS }])?
+        Java.release(held)
+    } catch { e => died(e) } }
+}
+
 priv fn release(held: Obj) needs { Java } {
     scoped() { try { if bool(held, "$WAKE_LOCK.isHeld()Z", [])? { unit(held, "$WAKE_LOCK.release()V", [])? } } catch { e => died(e) } }
 }

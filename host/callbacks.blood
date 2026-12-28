@@ -18,6 +18,7 @@ pub fn alarm_rang(env: u64, _this: u64, _context: u64, _intent: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
         provide { droid.Java.Live(app.context(engine)) } {
+            droid.stay_awake()
             app.post(engine, .Alarm)
         }
     } }

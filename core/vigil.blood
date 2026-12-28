@@ -40,7 +40,7 @@ priv const DELAY_MS: i64 = 60000
 /// The count of the delays is 0 between two of them, and while what follows one is read.
 priv const SETTLED_MS: i64 = 10000
 /// To connect and join again.
-priv const CHECK_MS: i64 = 15000
+pub const CHECK_MS: i64 = 15000
 pub fn Vigil.new() -> Vigil {
     Vigil { running: false, lost: false, delayed: false, first_network: true, held_until: 0 }
 }

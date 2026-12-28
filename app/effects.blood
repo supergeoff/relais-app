@@ -151,6 +151,7 @@ fn Engine.handle(mut e: Engine, move event: Event) needs { Machine, call.Speaker
             e.vigil.check(mut out)
             e.watch(move out)
         }
+        .Saving { turn } => with(e.handle) { mut s => s.saved = turn }
         .Online => {
             let out: Vec<core.Watch> = []
             e.vigil.available(e.relay.joined, mut out)

@@ -20,6 +20,7 @@ pub fn task_run(env: u64, this: u64) {
             let id = try { app.task_id(droid.Obj.from_raw(this))? } catch { e => droid.died(e) }
             if id == app.HELLO { try { app.hello(engine)? } catch { e => droid.died<()>(e) } }
             if id == app.CHORES { try { app.do_chores(engine)? } catch { e => droid.died<()>(e) } }
+            if id == app.KEEPER { try { app.keep_engine()? } catch { e => droid.died<()>(e) } }
             if id == app.ENGINE {
                 provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
                     droid.Prefs.Live, droid.Zone.Live, droid.Time.Live, net.Ids.Live, account.Secrets.Live, droid.Vault.Live,
@@ -103,7 +104,7 @@ pub fn activity_intent(env: u64, this: u64, intent: u64) {
 pub fn activity_save(env: u64, this: u64, bundle: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
-        provide { droid.Java.Live(app.context(engine)) } {
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } {
             try { app.activity_save(engine, droid.Obj.from_raw(this), droid.Obj.from_raw(bundle))? } catch { e => droid.died(e) }
         }
     } }

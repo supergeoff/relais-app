@@ -9,19 +9,22 @@ fn forward(handle: u64, told: std.sync.Channel<RelayEvent>) {
     }
 }
 
-/// Runs one order: any task may take any of them.
+/// Runs the orders one after the other: any task may take any of them. `idle` counts the tasks that wait.
 fn obey(handle: u64, orders: std.sync.Channel<TaskOrder>, guard: std.sync.Shared<std.sync.Mutex<Guard>>, tell: std.sync.Sink<RelayEvent>,
-    turn: std.sync.Shared<std.sync.Mutex<bool>>, language: str) needs { Machine } {
-    let order = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
-    match move order {
-        .Worker { generation, jobs } =>
-            run_worker(generation, move jobs, Wiring { guard: guard.share(), tell: tell.share(), turn: turn.share(), language: language.clone() })
-        .SignIn { attempt, address } => run_sign_in(attempt, address, guard, tell)
-        .Revoke { session } => run_revoke(move session)
-        .Listen { run, stop } => {
-            listen(handle, run, stop)
-            stop.release()
+    turn: std.sync.Shared<std.sync.Mutex<bool>>, idle: std.sync.Atomic<u64>, language: str) needs { Machine } {
+    loop {
+        let order = try { orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match move order {
+            .Worker { generation, jobs } =>
+                run_worker(generation, move jobs, Wiring { guard: guard.share(), tell: tell.share(), turn: turn.share(), language: language.clone() })
+            .SignIn { attempt, address } => run_sign_in(attempt, address, guard, tell)
+            .Revoke { session } => run_revoke(move session)
+            .Listen { run, stop } => {
+                listen(handle, run, stop)
+                stop.release()
+            }
         }
+        let _ = idle.fetch_add(1, .SeqCst)
     }
 }
 

@@ -35,6 +35,9 @@ pub struct Shared {
     count: u64 = 0
     windows: Vec<Window> = []
     kept: Vec<KeptPage> = []
+    /// The savings asked by Android, and the last one that the engine has reached.
+    saves: u64 = 0
+    saved: u64 = 0
     instances: Vec<Instance> = []
     chores: Vec<Chore> = []
     /// The permanent notification of the moment: the service shows one before the engine hears of its start.

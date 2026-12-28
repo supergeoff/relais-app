@@ -13,6 +13,8 @@ pub enum Event {
     Trial { event: core.TrialEvent }
     /// The alarm of the live link rang.
     Alarm
+    /// Android saves an activity: `turn` is reached once all told before is handled.
+    Saving { turn: u64 }
     /// The phone has a network.
     Online
     ScreenOn
@@ -98,8 +100,18 @@ linear struct Engine {
 pub fn create(ctx: droid.Context, this: droid.Obj) needs { droid.Java } fails { droid.Thrown } {
     droid.Java.parent(this, "android/app/Application.onCreate()V", [])?
     droid.Java.set_static_long("top/supergeoff/relais/App.engine:J", open(ctx).to_i64())?
+    let thread = droid.Java.make("java/lang/Thread(Ljava/lang/Runnable;Ljava/lang/String;)", [.Obj { o: task(KEEPER)? }, .Text { s: "keeper" }])?
+    droid.unit(thread, "java/lang/Thread.start()V", [])?
+}
+
+/// Starts the engine on its own thread. It never ends but by a mistake, which would leave the app open and deaf:
+/// the process ends then, and Android starts the service again.
+pub fn keep_engine() needs { droid.Java } fails { droid.Thrown } {
     let thread = droid.Java.make("java/lang/Thread(Ljava/lang/Runnable;Ljava/lang/String;)", [.Obj { o: task(ENGINE)? }, .Text { s: "engine" }])?
     droid.unit(thread, "java/lang/Thread.start()V", [])?
+    droid.unit(thread, "java/lang/Thread.join()V", [])?
+    droid.log_error("engine")
+    let _ = droid.Java.static_call("java/lang/System.exit(I)V", [.Int { v: 10 }])?
 }
 
 /// What the voice says to the badge goes to its link, behind what already waits.
@@ -124,6 +136,7 @@ pub fn run(handle: u64) needs { Machine } {
     let told: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
     let tell = told.sink()
     let orders: std.sync.Channel<TaskOrder> = std.sync.Channel.unbounded()
+    let idle = std.sync.Atomic.new(0u64)
     let language = droid.language()
     provide { app.ToLink(handle) } { provide { droid.Outputs.Live(sound.share()) } { provide { call.Speaker.Queued(speaker.share()) } {
         scope {
@@ -135,7 +148,9 @@ pub fn run(handle: u64) needs { Machine } {
             loop {
                 while e.waiting > 0 {
                     e.waiting -= 1
-                    tasks.push_linear(fork { obey(handle, orders, guard, tell, turn, language) })
+                    // A task that waits takes it, else a new one.
+                    if idle.load(.SeqCst) > 0 { let _ = idle.fetch_sub(1, .SeqCst) }
+                    else { tasks.push_linear(fork { obey(handle, orders, guard, tell, turn, idle, language) }) }
                 }
                 match move inbox.recv_timeout(e.patience()) {
                     .Ok(event) => framed(mut e, move event)
@@ -148,6 +163,7 @@ pub fn run(handle: u64) needs { Machine } {
             sound.with({ s => s.close() })
             speaker.with({ s => s.close() })
             told.close()
+            orders.close()
             tasks.drain_with({ move task => let _ = std.tasks.Task.join(move task) })
         }
     } } }
