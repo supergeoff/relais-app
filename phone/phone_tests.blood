@@ -10,6 +10,10 @@ struct Clock {
     heard: i64 = 0
     ids: u64 = 0
     output: bool = true
+    /// The zone: its offset, and what summer adds between two instants.
+    offset_s: i64 = 0
+    summer_from_ms: i64 = 0
+    summer_to_ms: i64 = 0
 }
 
 layer Device.Fake: call.Speaker, net.Ids, net.Time, alerts.Seen, alerts.Audible, Host, Device {
@@ -26,7 +30,11 @@ layer Device.Fake: call.Speaker, net.Ids, net.Time, alerts.Seen, alerts.Audible,
         }
     }
     fn now() -> net.Now { std.sync.Shared.with_mutex(clock) { mut c => net.Now { wall_ms: c.wall_ms, ticks_ms: c.ticks_ms } } }
-    fn offset_s(wall_ms: i64) -> i64 { 0 }
+    fn offset_s(wall_ms: i64) -> i64 {
+        std.sync.Shared.with_mutex(clock) { mut c =>
+            if wall_ms >= c.summer_from_ms && wall_ms < c.summer_to_ms { c.offset_s + 3600 } else { c.offset_s }
+        }
+    }
     fn zone() -> str { "UTC" }
     fn get() -> Option<i64> { .Some(0) }
     fn set(at_s: i64) {}
@@ -43,6 +51,15 @@ layer Device.Fake: call.Speaker, net.Ids, net.Time, alerts.Seen, alerts.Audible,
     fn hear_all() { std.sync.Shared.with_mutex(clock) { mut c => c.played = c.heard } }
     fn unplug() { std.sync.Shared.with_mutex(clock) { mut c => c.output = false } }
     fn samples() -> i64 { std.sync.Shared.with_mutex(clock) { mut c => c.heard } }
+    fn set_wall(ms: i64) { std.sync.Shared.with_mutex(clock) { mut c => c.wall_ms = ms } }
+    fn set_ticks(ms: i64) { std.sync.Shared.with_mutex(clock) { mut c => c.ticks_ms += ms } }
+    fn paris_2026() {
+        std.sync.Shared.with_mutex(clock) { mut c =>
+            c.offset_s = 3600
+            c.summer_from_ms = 1774746000000
+            c.summer_to_ms = 1792890000000
+        }
+    }
 }
 
 /// What a test does to the device.
@@ -52,6 +69,11 @@ service Device {
     fn hear_all();
     fn unplug();
     fn samples() -> i64;
+    /// Sets the wall clock alone, as a correction of the time does.
+    fn set_wall(ms: i64);
+    /// Lets the other clock go alone.
+    fn set_ticks(ms: i64);
+    fn paris_2026();
 }
 
 bundle Fakes = { Around, Device }
@@ -70,6 +92,8 @@ struct Rig {
     opened: Vec<u64> = []
     hung: Vec<u64> = []
     events: Vec<str> = []
+    chats: Vec<str> = []
+    readied: u64 = 0
 }
 
 fn take_in(mut r: Rig, effects: Vec<Effect>) needs { Fakes } {
@@ -77,7 +101,10 @@ fn take_in(mut r: Rig, effects: Vec<Effect>) needs { Fakes } {
         match effect {
             .Badge { message } => r.badge.push(link.encode(message))
             .Cue { cue } => r.cues.push(cue)
-            .Open { link, .. } => r.opened.push(link)
+            .Open { link, chat_id } => {
+                r.opened.push(link)
+                r.chats.push(chat_id.clone() ?? "")
+            }
             .Send { command, .. } => r.commands.push(command.clone())
             .Hangup { link } => r.hung.push(link)
             .Job { id, job } => r.jobs.push(Asked { id, job: job.clone() })
@@ -210,6 +237,7 @@ fn from_server(mut r: Rig, text: str) needs { Fakes } {
 }
 
 fn ready(mut r: Rig) needs { Fakes } {
+    r.readied = r.opened[r.opened.len() - 1]
     give(mut r, .Call { event: .Ready { link: r.opened[r.opened.len() - 1], ready: call.Ready { model: "voice-model", voice: "voice" } } })
 }
 
@@ -527,14 +555,23 @@ test "R-317 R-318 a turn without news for 180 s of ticks fails, whatever the wal
         ready(mut r)
         transcribed(mut r, "i1", "Why?")
         r.badge.clear()
-        pass(mut r, 176000)
+        // The wall clock alone goes an hour ahead.
+        Device.set_wall(net.Time.now().wall_ms + 3600000)
+        pass(mut r, 500)
         assert said(mut r, "failed").is_empty()
-        pass(mut r, 5000)
+        // Then the ticks alone.
+        let wall = net.Time.now().wall_ms
+        pass(mut r, 175000)
+        Device.set_wall(wall)
+        assert said(mut r, "failed").is_empty()
+        Device.set_ticks(6000)
+        pass(mut r, 500)
+        Device.set_wall(wall)
         assert said(mut r, "failed") == ["{\"type\":\"failed\",\"turn\":1,\"failure\":\"voice_unavailable\"}"]
     }
 }
 
-test "R-320 R-321 only the last reading counts, a failed one keeps the lists, ten chats and six messages" {
+test "R-320 R-321 only the last reading counts, a failed one keeps the lists, six messages" {
     provide { Device.Fake } {
         let r = linked()
         receive(mut r, .Select { id: "x" })
@@ -644,5 +681,668 @@ test "R-379 the host hears of each event of the call, and of the end of the rela
         give(mut r, .Close)
         pass(mut r, 6000)
         assert r.events == ["closed", "over"]
+    }
+}
+
+/// Gives the last reading of the lists this result.
+fn lists_read(mut r: Rig, move chats: Vec<webui.ChatSummary>) needs { Fakes } {
+    let last: u64 = 0
+    for asked in r.jobs {
+        if asked.job is .Refresh { .. } { last = asked.id }
+    }
+    give(mut r, .Job { id: last, done: .Refresh { chats: .Some(move chats), chat: .None } })
+}
+
+fn summary(id: str, updated_at: i64) -> webui.ChatSummary {
+    webui.ChatSummary { id: id.clone(), title: id.clone(), updated_at, last_read_at: 0 }
+}
+
+/// What happens to the turn at this place, as the conversation would say it.
+fn turn_says(mut r: Rig, at: u64, move event: call.talk.TurnEvent) needs { Fakes } {
+    let out: Vec<Effect> = []
+    r.phone.happened(r.phone.store[at].uid, move event, net.Time.now(), mut out)
+    take_in(mut r, out)
+}
+
+fn turn_reported(mut r: Rig, at: u64) needs { Fakes } {
+    let out: Vec<Effect> = []
+    r.phone.reported(r.phone.store[at].uid, net.Time.now(), mut out)
+    take_in(mut r, out)
+}
+
+fn lose(mut r: Rig, cause: call.Cause) needs { Fakes } {
+    give(mut r, .Call { event: .Lost { link: r.opened[r.opened.len() - 1], cause } })
+}
+
+/// A dictated take for the alert `id`, heard and sent.
+fn dictate(mut r: Rig, turn: u32, id: str) needs { Fakes } {
+    receive(mut r, .Dictate { turn, id: id.clone(), question: 0 })
+    give(mut r, .Audio { link: 1, turn, pcm16k: Vec.filled(3200, 0u8) })
+    if r.opened[r.opened.len() - 1] != r.readied { ready(mut r) }
+    receive(mut r, .Send { turn })
+    transcribed(mut r, "i$turn", "Train")
+}
+
+fn asked_to_respond(r: Rig) -> u64 {
+    let count: u64 = 0
+    for command in r.commands {
+        if command is .RespondInput { .. } { count += 1 }
+    }
+    count
+}
+
+/// A response still being said, and the request of another one which waits for its end.
+fn a_response_waits(mut r: Rig) needs { Fakes } {
+    speak(mut r, 1)
+    ready(mut r)
+    // The voice answers by itself before the take is transcribed; the response asked then has to wait.
+    voice(mut r, 1, "Because.")
+    voice_done(mut r, 1)
+    transcribed(mut r, "i1", "Why?")
+    serve(mut r)
+    r.commands.clear()
+}
+
+test "R-291 a new take is under way before the voice is cancelled: the response that waits stays" {
+    provide { Device.Fake } {
+        let r = linked()
+        a_response_waits(mut r)
+        receive(mut r, .Start { turn: 2 })
+        assert asked_to_respond(r) == 0
+    }
+}
+
+test "R-287 a restarted badge gets no response that waited" {
+    provide { Device.Fake } {
+        let r = linked()
+        a_response_waits(mut r)
+        give(mut r, .Connected { link: 2, session: "s2", trial: false })
+        assert asked_to_respond(r) == 0
+    }
+}
+
+test "R-322 forgetting the phone asks no response that waited" {
+    provide { Device.Fake } {
+        let r = linked()
+        a_response_waits(mut r)
+        receive(mut r, .ForgetPhone)
+        assert asked_to_respond(r) == 0
+    }
+}
+
+test "R-320 R-323 a date that cannot be written keeps the old list, also after a new connection" {
+    provide { Device.Fake } {
+        let r = linked()
+        lists_read(mut r, [summary("old", 100000)])
+        receive(mut r, .Awake { on: true })
+        r.badge.clear()
+        lists_read(mut r, [summary("new", 100000), summary("far", 1798027200000000000)])
+        assert r.badge.is_empty()
+        connect(mut r)
+        lists_read(mut r, [summary("far", 1798027200000000000)])
+        assert r.phone.list.len() == 1 && r.phone.list[0].id == "old"
+    }
+}
+
+test "R-320 a date too far for the clock of the zone is still listed" {
+    provide { Device.Fake } {
+        let r = linked()
+        lists_read(mut r, [summary("far", 10000000000000000)])
+        assert r.phone.list.len() == 1
+    }
+}
+
+test "R-323 replaced: no action raises, a reading that failed only leaves the lists, and the turn goes on" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        ready(mut r)
+        receive(mut r, .Awake { on: true })
+        let last: u64 = 0
+        for asked in r.jobs {
+            if asked.job is .Refresh { .. } { last = asked.id }
+        }
+        r.badge.clear()
+        give(mut r, .Job { id: last, done: .Refresh { chats: .None, chat: .None } })
+        assert r.badge.is_empty() && r.hung.is_empty()
+    }
+}
+
+test "R-312 replaced: the conversation gives the ticket of a take at once, no delay waits for it" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        assert r.phone.tickets.len() == 1
+        assert !r.timers.any({ t => t.at == 5000 })
+    }
+}
+
+test "R-378 the call opens for the chat shown, which is its target" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Select { id: "x" })
+        receive(mut r, .Start { turn: 1 })
+        assert r.chats == ["x"]
+    }
+}
+
+test "R-380 the call of a written question is named by an id of the host" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        ready(mut r)
+        transcribed(mut r, "i1", "Why?")
+        let named = false
+        for asked in r.jobs {
+            if asked.job is .Talk { job: work } {
+                if work is .Ask { voice, .. } {
+                    named = account.string(voice, "call_id") is .Some(id) && id.starts_with("id")
+                }
+            }
+        }
+        assert named
+    }
+}
+
+test "R-319 today and when follow the zone, summer time included" {
+    provide { Device.Fake } {
+        Device.paris_2026()
+        // 2026-10-25 12:00 UTC, after the end of summer: 22:30 UTC the day before was already that day.
+        Device.set_wall(1792929600000)
+        let r = linked()
+        lists_read(mut r, [summary("a", 1792881000)])
+        assert r.phone.list[0].when == "Aujourd'hui"
+        // One minute before the midnight of Paris, the lists are read again once the day changes.
+        Device.set_wall(1798066740000)
+        pass(mut r, 500)
+        r.jobs.clear()
+        pass(mut r, 30000)
+        assert r.jobs.is_empty()
+        pass(mut r, 31000)
+        assert r.jobs.any({ a => a.job is .Refresh { .. } })
+    }
+}
+
+test "R-319 no list is read for a new day while the badge is away" {
+    provide { Device.Fake } {
+        let r = linked()
+        give(mut r, .Lost { link: 1 })
+        r.jobs.clear()
+        Device.set_wall(net.Time.now().wall_ms + 86400000)
+        pass(mut r, 1000)
+        assert r.jobs.is_empty()
+    }
+}
+
+test "R-316 a new connection does not make the conversation used, and leaves an old one at once" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Select { id: "x" })
+        pass(mut r, 599000)
+        connect(mut r)
+        pass(mut r, 2000)
+        assert r.phone.current_id is .None
+        receive(mut r, .Select { id: "y" })
+        give(mut r, .Lost { link: 1 })
+        pass(mut r, 601000)
+        r.badge.clear()
+        connect(mut r)
+        assert !said(mut r, "current").any({ m => m.contains("\"id\":\"y\"") })
+    }
+}
+
+test "R-331 a trial link gets no alert, nor what waits" {
+    provide { Device.Fake } {
+        let r = rig()
+        give(mut r, .Connected { link: 1, session: "s1", trial: true })
+        assert !types(r).contains("waiting")
+    }
+}
+
+test "R-297 the voice held for a conversation not yet joined stops at five minutes" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .NewConversation)
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Audio { link: 1, turn: 2, pcm16k: Vec.filled(14400000, 0u8) })
+        give(mut r, .Audio { link: 1, turn: 2, pcm16k: Vec.filled(3200, 0u8) })
+        let held = r.phone.store[r.phone.at(r.phone.mic ?? 0)].held
+        assert held is .Some(voice) && voice.len() == 14400000
+    }
+}
+
+test "R-305 a badge that turns both outputs off ends the voice at once" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        voice(mut r, 1, "Because.")
+        voice_done(mut r, 1)
+        r.jobs.clear()
+        receive(mut r, .Output { ear: false, speaker: false })
+        assert !r.jobs.is_empty()
+    }
+}
+
+test "R-327 the outcome of a dictation is not told to another badge" {
+    provide { Device.Fake } {
+        let r = linked()
+        blocked(mut r)
+        dictate(mut r, 1, "a1")
+        give(mut r, .Connected { link: 2, session: "s2", trial: false })
+        r.badge.clear()
+        assert answer(mut r, { job =>
+            if job is .Alerts { job: work } && work is .Resolve { .. } { .Some(.Alerts { done: .Resolve { result: .Ok(true) } }) } else { .None }
+        })
+        assert said(mut r, "alert_result").is_empty()
+    }
+}
+
+/// A question blocks a chat: the badge gets the alert `a1`.
+fn blocked(mut r: Rig) needs { Fakes } {
+    give(mut r, .Signal { signal: .Changed { chat_id: "q", message_id: .None, change: .Blocked } })
+    assert answer(mut r, { job =>
+        if job is .Alerts { job: work } && work is .Read { .. } {
+            let call = "{\"type\":\"function_call\",\"call_id\":\"q\",\"name\":\"ask_user\",\"status\":\"pending\",\"arguments\":\"{\\\"questions\\\":[{\\\"id\\\":\\\"q1\\\",\\\"question\\\":\\\"How?\\\",\\\"options\\\":[{\\\"label\\\":\\\"Train\\\"},{\\\"label\\\":\\\"Car\\\"}]}]}\"}"
+            let chat = json("{\"title\":\"T\",\"chat\":{\"history\":{\"currentId\":\"m\",\"messages\":{\"m\":{\"id\":\"m\",\"role\":\"assistant\",\"output\":[$call]}}}}}")
+            .Some(.Alerts { done: .Read { chat: .Some(chat), gone: false, list: .None } })
+        } else {
+            .None
+        }
+    })
+    pass(mut r, 1000)
+}
+
+test "R-290 a send seen before its start gives it no cue" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Send { turn: 7 })
+        receive(mut r, .Start { turn: 7 })
+        assert r.cues.is_empty()
+    }
+}
+
+test "R-325 the send of a link just connected is kept, those of older links are not" {
+    provide { Device.Fake } {
+        let r = rig()
+        r.phone.sending(2, 1)
+        give(mut r, .Connected { link: 2, session: "s1", trial: false })
+        give(mut r, .Received { link: 2, message: .Start { turn: 1 } })
+        assert r.cues.is_empty()
+    }
+}
+
+test "R-328 an unexplained failure is not given the cause of an earlier one" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Start { turn: 1 })
+        ready(mut r)
+        lose(mut r, .Net { problem: .Unreachable { unsent: true } })
+        pass(mut r, 10000)
+        r.badge.clear()
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Audio { link: 1, turn: 2, pcm16k: Vec.filled(6400, 1u8) })
+        ready(mut r)
+        from_server(mut r, "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"a\"}")
+        from_server(mut r, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"a\"}")
+        from_server(mut r, "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"a\",\"transcript\":\"Why?\"}")
+        from_server(mut r, "{\"type\":\"input_audio_buffer.speech_started\",\"item_id\":\"b\"}")
+        from_server(mut r, "{\"type\":\"input_audio_buffer.speech_stopped\",\"item_id\":\"b\"}")
+        from_server(mut r, "{\"type\":\"conversation.item.input_audio_transcription.failed\",\"item_id\":\"b\"}")
+        receive(mut r, .Send { turn: 2 })
+        pass(mut r, 3000)
+        assert said(mut r, "failed") == ["{\"type\":\"failed\",\"turn\":2,\"failure\":\"voice_unavailable\"}"]
+    }
+}
+
+test "R-303 a turn followed by another take says no more that it speaks" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .Start { turn: 2 })
+        r.badge.clear()
+        turn_says(mut r, 0, .Spoken { on: true })
+        assert said(mut r, "speaking").is_empty()
+    }
+}
+
+test "R-304 a turn muted before it was understood is not said" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        ready(mut r)
+        receive(mut r, .Mute { turn: 1 })
+        transcribed(mut r, "i1", "Why?")
+        serve(mut r)
+        voice(mut r, 1, "Because.")
+        assert Device.samples() == 0
+    }
+}
+
+test "R-326 the call of a dictated take stays while an answer is not said to its end" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .Dictate { turn: 2, id: "a-1", question: 0 })
+        receive(mut r, .Send { turn: 2 })
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        transcribed(mut r, "i2", "Train")
+        assert r.hung.is_empty()
+    }
+}
+
+test "R-326 the call of a dictated take closes once the other turn is over" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        turn_says(mut r, 0, .Working)
+        dictate(mut r, 2, "a-1")
+        assert r.hung.is_empty()
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        turn_reported(mut r, 0)
+        pass(mut r, 500)
+        assert r.hung == r.opened
+    }
+}
+
+/// The voice gives the question of this turn to the chat model, which is still busy with it.
+fn delegates(mut r: Rig, turn: u32) needs { Fakes } {
+    from_server(mut r, "{\"type\":\"response.created\",\"response\":{\"id\":\"r$turn\",\"metadata\":{\"input_item_id\":\"i$turn\"}}}")
+    from_server(mut r, "{\"type\":\"response.output_item.done\",\"response_id\":\"r$turn\",\"item\":{\"type\":\"function_call\",\"status\":\"completed\",\"name\":\"generate_chat_completion\",\"call_id\":\"f$turn\",\"arguments\":\"{\\\"request\\\":\\\"x\\\"}\"}}")
+    from_server(mut r, "{\"type\":\"response.done\",\"response\":{\"id\":\"r$turn\",\"status\":\"completed\"}}")
+    // The writes are done, the request stays with the chat model.
+    while answer(mut r, { job =>
+        if job is .Talk { job: work } {
+            match work {
+                .Reply { .. } => .Some(.Talk { done: .Replied { result: .Ok("reply") } })
+                .Save { .. } => .Some(.Talk { done: .Saved })
+                .Read { .. } => .Some(.Talk { done: .Read { chat: .None } })
+                _ => .None
+            }
+        } else {
+            .None
+        }
+    }) {}
+}
+
+test "R-326 a work in a conversation left does not keep the call of a dictated take" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        delegates(mut r, 1)
+        receive(mut r, .NewConversation)
+        pass(mut r, 1000)
+        assert r.phone.turns.len() == 1
+        dictate(mut r, 2, "a-1")
+        assert r.hung.len() == r.opened.len()
+    }
+}
+
+test "R-326 a dictated take keeps the call of a work under way" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        turn_says(mut r, 0, .Working)
+        dictate(mut r, 2, "a-1")
+        assert r.hung.is_empty()
+    }
+}
+
+test "R-326 a call already gone is not closed again for the dictated take that it heard" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Dictate { turn: 1, id: "a-1", question: 0 })
+        ready(mut r)
+        receive(mut r, .Send { turn: 1 })
+        lose(mut r, .Broken)
+        asked(mut r, 2)
+        voice(mut r, 2, "Because.")
+        voice_done(mut r, 2)
+        Device.hear_all()
+        give(mut r, .SpeakerIdle)
+        serve(mut r)
+        pass(mut r, 1000)
+        assert r.opened.len() == 2 && r.hung.len() < 2 && !r.hung.contains(r.opened[1])
+    }
+}
+
+test "R-304 the sound to replay is that of the last question, whatever the order of the transcriptions" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Output { ear: false, speaker: false })
+        speak(mut r, 1)
+        ready(mut r)
+        speak(mut r, 2)
+        let out: Vec<Effect> = []
+        r.phone.understood(r.phone.turns[1], "When?", "i2", net.Time.now(), mut out)
+        r.phone.understood(r.phone.turns[0], "Why?", "i1", net.Time.now(), mut out)
+        take_in(mut r, out)
+        voice(mut r, 2, "Now.")
+        assert r.phone.talk.sound.remembers()
+    }
+}
+
+test "R-307 only the answer of the last question can be replayed" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        speak(mut r, 2)
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        assert r.phone.answered is .None
+    }
+}
+
+/// An answer replayed in discreet mode.
+fn replaying(mut r: Rig) needs { Fakes } {
+    receive(mut r, .Output { ear: false, speaker: false })
+    asked(mut r, 1)
+    voice(mut r, 1, "Because.")
+    voice_done(mut r, 1)
+    receive(mut r, .Replay)
+    r.badge.clear()
+}
+
+test "R-306 a replay is over once its end is heard, not before" {
+    provide { Device.Fake } {
+        let r = linked()
+        replaying(mut r)
+        give(mut r, .SpeakerIdle)
+        assert said(mut r, "speaking").is_empty()
+        turn_says(mut r, 0, .Spoken { on: false })
+        assert said(mut r, "speaking").is_empty()
+    }
+}
+
+test "R-306 a voice that starts stops the replay" {
+    provide { Device.Fake } {
+        let r = linked()
+        replaying(mut r)
+        receive(mut r, .Output { ear: true, speaker: false })
+        turn_says(mut r, 0, .Spoken { on: true })
+        assert r.phone.replay_end is .None
+    }
+}
+
+test "R-344 an answer that came after the link was lost does not count, so it is alerted" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        give(mut r, .Lost { link: 1 })
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        assert r.phone.talking().answered.is_empty()
+    }
+}
+
+test "R-344 an answer still being said counts until shortly after its end" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        pass(mut r, 16000)
+        assert r.phone.talking().exchanges == ["c"]
+        give(mut r, .Lost { link: 1 })
+        let before = r.phone.talking().answered.get_cloned("c")
+        pass(mut r, 1000)
+        turn_reported(mut r, 0)
+        // Reported while the badge is away: its time is not moved.
+        assert r.phone.talking().answered.get_cloned("c") == before
+    }
+}
+
+test "R-300 a report that ends while an approval waits fails nothing" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        turn_says(mut r, 0, .Approval)
+        r.badge.clear()
+        turn_reported(mut r, 0)
+        assert said(mut r, "failed").is_empty()
+    }
+}
+
+test "R-344 an exchange counts while the badge hears it in its conversation" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        delegates(mut r, 1)
+        assert r.phone.talking().exchanges == ["c"]
+        receive(mut r, .NewConversation)
+        assert r.phone.talking().exchanges.is_empty()
+    }
+}
+
+test "R-344 a dictated take is not an exchange of the conversation" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        turn_reported(mut r, 0)
+        receive(mut r, .Dictate { turn: 2, id: "a-1", question: 0 })
+        assert r.phone.talking().exchanges.is_empty()
+    }
+}
+
+test "R-310 the answer awaited keeps the call of a conversation left with a take open" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .Start { turn: 2 })
+        receive(mut r, .NewConversation)
+        assert r.hung.is_empty()
+    }
+}
+
+test "R-310 a delegated question keeps no call for the take open as the conversation is left" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        delegates(mut r, 1)
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Audio { link: 1, turn: 2, pcm16k: Vec.filled(6400, 1u8) })
+        r.commands.clear()
+        receive(mut r, .NewConversation)
+        // The take is thrown away, not ended: its voice is not committed.
+        assert r.commands.is_empty()
+    }
+}
+
+test "R-327 a dictated take goes on across a change of conversation" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Dictate { turn: 1, id: "a-1", question: 0 })
+        ready(mut r)
+        receive(mut r, .NewConversation)
+        // The change waits for the sentence being dictated.
+        assert r.phone.applied == 0
+        r.badge.clear()
+        receive(mut r, .Send { turn: 1 })
+        transcribed(mut r, "i1", "Train")
+        assert said(mut r, "failed").is_empty()
+    }
+}
+
+test "R-311 a dictated take dropped by a late switch says it failed" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Dictate { turn: 1, id: "a-1", question: 0 })
+        receive(mut r, .Send { turn: 1 })
+        receive(mut r, .NewConversation)
+        r.badge.clear()
+        Device.set_ticks(31000)
+        pass(mut r, 500)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\"}"]
+    }
+}
+
+test "R-318 a take that waited for its conversation has its news from when it starts" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .NewConversation)
+        speak(mut r, 2)
+        pass(mut r, 31000)
+        assert r.phone.applied == 1
+        let i = r.phone.at(r.phone.turns[r.phone.turns.len() - 1])
+        assert r.phone.store[i].news_at > 29000
+    }
+}
+
+test "R-311 the change that waits leaves the call of the take held for the next one" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .NewConversation)
+        receive(mut r, .NewConversation)
+        receive(mut r, .Start { turn: 2 })
+        r.badge.clear()
+        turn_says(mut r, 0, .Working)
+        receive(mut r, .Awake { on: false })
+        assert said(mut r, "call_closed").is_empty()
+    }
+}
+
+test "R-322 forgetting the phone goes at once to the conversation chosen last" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .Select { id: "x" })
+        receive(mut r, .Select { id: "y" })
+        receive(mut r, .ForgetPhone)
+        receive(mut r, .Start { turn: 2 })
+        assert r.chats[r.chats.len() - 1] == "y"
+    }
+}
+
+test "R-290 a restarted badge is told again of a send without start" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Send { turn: 7 })
+        give(mut r, .Connected { link: 1, session: "s2", trial: false })
+        r.badge.clear()
+        receive(mut r, .Send { turn: 7 })
+        assert said(mut r, "failed").len() == 1
+    }
+}
+
+test "R-288 a link lost with a take held leaves the call to the answer awaited" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .NewConversation)
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Lost { link: 1 })
+        pass(mut r, 10500)
+        assert r.hung.is_empty()
+    }
+}
+
+test "R-315 no renewal while an answer is not said to its end" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        turn_says(mut r, 0, .Answer { text: "Done." })
+        Device.ends_in(100000)
+        pass(mut r, 1000)
+        assert r.hung.is_empty()
     }
 }

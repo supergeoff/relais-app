@@ -576,7 +576,7 @@ priv fn advance(a: Alerts, list: Vec<webui.ChatSummary>, time: i64) needs { Seen
     let to = time
     for summary in list {
         if a.settling.contains(summary.id) || a.due.contains(summary.id.clone()) || a.answering.contains(summary.id.clone()) {
-            to = std.num.min(to, summary.updated_at - 1)
+            to = std.num.min(to, std.i64.wrapping_sub(summary.updated_at, 1))
         }
     }
     Seen.set(std.num.max(Seen.get() ?? to, to))
@@ -660,7 +660,8 @@ priv fn took_long(chat: std.json.Value, updated_at: i64) -> bool {
         let .Some(time) = account.long(message, "timestamp") else { return false }
         // Seconds, or milliseconds as the web page writes them.
         let asked = if time > 100000000000 { time / 1000 } else { time }
-        return updated_at - asked > LONG_ANSWER
+        // Wraps as the original does: these are numbers of the server.
+        return std.i64.wrapping_sub(updated_at, asked) > LONG_ANSWER
     }
     false
 }

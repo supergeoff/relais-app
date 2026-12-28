@@ -267,10 +267,11 @@ fn PhoneHost.pass(mut h: PhoneHost, w: Wires, mut r: Rig, mut p: phone.Phone, ms
 pub fn phone_case(w: Wires, mut r: Rig, c: Case) {
     r.aside = true
     if has(c.config, "lag") { r.lag = num_of(get(c.config, "lag")) }
+    if has(c.config, "open_lag") { r.open_lag = .Some(num_of(get(c.config, "open_lag"))) }
     std.sync.Shared.with_mutex(w.env) { mut e =>
         e.origin = 1798027200000
         // The id of `ZoneOffset.UTC`, the zone of the clock of the original.
-        e.zone = "Z"
+        e.zone = if has(c.config, "zone") { content(get(c.config, "zone")) } else { "Z" }
         if has(c.config, "seen") { e.seen = .Some(num_of(get(c.config, "seen"))) }
         e.stored = .Some(account.Stored {
             server: ADDRESS,
@@ -302,7 +303,7 @@ pub fn phone_case(w: Wires, mut r: Rig, c: Case) {
             } else {
                 h.op(w, mut r, mut p, op)
             }
-            h.settle(w, mut r, mut p, now_at(w) + if s(op, 0) == "pass" { 0 } else { 20 * r.lag })
+            h.settle(w, mut r, mut p, now_at(w) + if s(op, 0) == "pass" || r.open_lag is .Some(_) { 0 } else { 20 * r.lag })
             h.flush(w, p, .None)
         }
         for bridge in h.voice.bridges {

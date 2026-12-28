@@ -102,6 +102,7 @@ pub struct Rig {
     /// How long a request waits before it leaves. Without it, the order of what ends within one instant would be
     /// that of the coroutines of the original, which no real network keeps.
     pub lag: i64 = 0
+    pub open_lag: Option<i64> = .None
     /// Texts hidden in the lines of the requests.
     pub hidden: Vec<(str, str)> = []
 }

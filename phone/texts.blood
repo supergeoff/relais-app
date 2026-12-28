@@ -226,16 +226,17 @@ pub fn shorten(text: str, max: i64) -> Shortened {
 }
 
 /// The days from 1970-01-01 to the local date.
-priv fn day_of(ms: i64, offset_s: i64) -> i64 {
-    let local = ms + offset_s * 1000
-    let days = local / 86400000
-    if local % 86400000 < 0 { days - 1 } else { days }
-}
+priv fn day_of(seconds: i64, offset_s: i64) -> i64 { std.i64.div_floor(seconds + offset_s, 86400) }
 
 /// When a conversation was last used, as the badge writes it. The dates are in milliseconds, the offsets in
 /// seconds.
 pub fn when_label(updated_ms: i64, updated_offset_s: i64, now_ms: i64, now_offset_s: i64) -> str {
-    let days = day_of(now_ms, now_offset_s) - day_of(updated_ms, updated_offset_s)
+    when_label_s(std.i64.div_floor(updated_ms, 1000), updated_offset_s, now_ms, now_offset_s)
+}
+
+/// [when_label] for a date in seconds, as the server gives it: it may be too large for milliseconds.
+pub fn when_label_s(updated_s: i64, updated_offset_s: i64, now_ms: i64, now_offset_s: i64) -> str {
+    let days = day_of(std.i64.div_floor(now_ms, 1000), now_offset_s) - day_of(updated_s, updated_offset_s)
     if days <= 0 {
         "Aujourd'hui"
     } else if days == 1 {

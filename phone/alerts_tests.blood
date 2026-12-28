@@ -1398,3 +1398,103 @@ test "R-368 what is told shows only its kind" {
     let told = Told { kind: .Question, title: "secret", text: "secret" }
     assert "$told" == "Told(kind=Question)"
 }
+
+test "R-350 a chat read during an earlier catch-up does not stay read" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        signal(mut r, "c1", .Read)
+        release(mut r)
+        answered("c1", "Done", NOW + 10)
+        back(mut r)
+        assert shown(r).len() == 1
+    }
+}
+
+test "R-348 a catch-up during which a reading failed leaves the date" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c1", "Done", NOW + 10)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        signal(mut r, "c2", .Finished)
+        pass(mut r, 11000)
+        let catching = first_job(mut r)
+        Server.fail_path("/api/v1/chats/c2")
+        release(mut r)
+        Server.mend()
+        r.jobs.push(move catching)
+        release(mut r)
+        assert Seen.get() == .Some(NOW)
+    }
+}
+
+test "R-348 an answer read while behind does not move the date" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        answered("c9", "Done", NOW + 5)
+        Server.fail_path("/api/v1/chats/c9")
+        let r = rig("a")
+        back(mut r)
+        pass(mut r, 6000)
+        answered("c1", "Done", NOW + 10)
+        finished_chat(mut r, "c1")
+        assert Seen.get() == .Some(NOW)
+    }
+}
+
+test "R-348 an answer read during a catch-up does not move the date" {
+    provide { Server.Fake } {
+        Server.see(NOW)
+        let r = rig("a")
+        r.holding = true
+        link_badge(mut r, true)
+        let catching = first_job(mut r)
+        answered("c1", "Done", NOW + 10)
+        signal(mut r, "c1", .Finished)
+        pass(mut r, 11000)
+        release(mut r)
+        assert Seen.get() == .Some(NOW)
+        r.jobs.push(move catching)
+    }
+}
+
+test "R-340 of the missed alerts, the one alerted last is sent again" {
+    provide { Server.Fake } {
+        waits_at("c1", permission(), "1", 5)
+        waits_at("c2", permission(), "2", 1)
+        let r = rig("a")
+        blocked(mut r, "c1")
+        blocked(mut r, "c2")
+        r.heard.clear()
+        back(mut r)
+        assert shown(r)[0].title == "2"
+    }
+}
+
+test "R-352 the new title of an unchanged request is the one sent again" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        waits_at("c1", permission(), "Renamed", 0)
+        blocked(mut r, "c1")
+        send(mut r, .OpenAlert { id: "a1" })
+        assert shown(r)[shown(r).len() - 1].title == "Renamed"
+    }
+}
+
+test "R-320 the badge lists the ten newest chats" {
+    provide { Server.Fake, Choice.Fake } {
+        for i in 0..12 { answered("c$i", "Done", NOW + i.to_i64()) }
+        let done = phone.run(.Refresh { chat_id: .None })
+        assert done is .Refresh { chats: .Some(found), .. } && found.len() == 10 && found[0].id == "c11" && found[9].id == "c2"
+    }
+}
+
+layer Choice.Fake: call.talk.ModelChoice {
+    fn model() -> str fails { net.Problem } { "m" }
+}

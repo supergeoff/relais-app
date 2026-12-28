@@ -100,3 +100,6 @@ test "R-364 a sentence is compared without accents, case or punctuation" {
     assert spoken("e\u{301}te\u{301}") == "ete"
     assert spoken("?!") == ""
 }
+test "R-283 a long first word is cut at the limit, the blank that opens it kept" {
+    assert shorten(" abcdefgh", 4).text == " abc"
+}

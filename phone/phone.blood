@@ -83,6 +83,10 @@ priv const NO_NEWS_MS: i64 = 180000
 priv const JUST_ANSWERED_MS: i64 = 15000
 /// Five minutes of PCM 16 bit mono at 24 kHz.
 priv const HELD_LIMIT: u64 = 5 * 60 * 48000
+/// The first and last seconds of the dates of the original, years -999999999 to 999999999.
+priv const FIRST_DATE_S: i64 = -31557014135596800
+priv const LAST_DATE_S: i64 = 31556889832780799
+priv const ZONE_LIMIT_S: i64 = 9000000000
 /// The numbers of the jobs and delays: below `OWN` those of the call, then of the phone, then of the alerts.
 /// The conversation numbers its own delays above those.
 priv const OWN: u64 = 1u64 << 60
@@ -671,8 +675,10 @@ fn Phone.start(mut p: Phone, number: u32, move dictation: Option<Dictation>, now
 
 fn Phone.begin(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
     let effects: Vec<call.talk.Effect> = []
-    p.talk.interrupt(now, mut effects)
+    // The take is under way before the voice is cancelled, so that no response which waits is asked: in the
+    // original the take reaches the call first.
     p.started_after = p.talk.start_take(now, mut effects)
+    p.talk.interrupt(now, mut effects)
     p.absorb(move effects, mut out)
 }
 
@@ -707,6 +713,17 @@ fn Phone.silence(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
     let effects: Vec<call.talk.Effect> = []
     p.talk.mute(now, mut effects)
     p.absorb(move effects, mut out)
+}
+
+/// Mutes the voice of a call about to close: in the original the call closes first, so that the server is
+/// told nothing and no response which waits is asked.
+fn Phone.silence_closing(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+    let said: Vec<Effect> = []
+    p.silence(now, mut said)
+    for effect in said {
+        if effect is .Send { .. } { continue }
+        out.push(effect.clone())
+    }
 }
 
 fn Phone.end_take(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>) needs { Around } {
@@ -992,9 +1009,10 @@ fn Phone.report(mut p: Phone, silenced: bool, now: net.Now, mut out: Vec<Effect>
 }
 
 /// The badge leaves the conversation: a question already sent goes on there, without sound.
-fn Phone.leave(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
+/// `closing` when the call is closed right after.
+fn Phone.leave(mut p: Phone, closing: bool, now: net.Now, mut out: Vec<Effect>) needs { Around } {
     p.stop_replay(mut out)
-    p.silence(now, mut out)
+    if closing { p.silence_closing(now, mut out) } else { p.silence(now, mut out) }
     p.voice = .None
     p.sync_voice(mut out)
     let asking = false
@@ -1023,7 +1041,7 @@ fn Phone.leave(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around 
 }
 
 fn Phone.select(mut p: Phone, move id: Option<str>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
-    p.leave(now, mut out)
+    p.leave(false, now, mut out)
     p.current_id = id.clone()
     p.title = NEW_CONVERSATION.clone()
     for item in p.list {
@@ -1126,10 +1144,11 @@ fn Phone.leave_if_old(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { 
 
 /// Nothing of the turns under way is said any more, and the conversation chosen is taken at once.
 fn Phone.abandon(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around } {
-    p.leave(now, mut out)
+    p.leave(true, now, mut out)
     p.mic = .None
     for uid in p.turns { p.store[p.at(uid)].dropped = true }
-    // The call closes before the conversation cancels its voice: the server is told nothing more.
+    // The call closes before the conversation cancels its voice: the server is told nothing more,
+    // and no response which waits is asked.
     let effects: Vec<call.talk.Effect> = []
     p.talk.close_call(now, mut effects)
     p.talk.interrupt(now, mut effects)
@@ -1272,15 +1291,17 @@ fn Phone.refresh(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
 fn Phone.refreshed(mut p: Phone, read: u64, move chats: Option<Vec<webui.ChatSummary>>, move chat: Option<std.json.Value>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
     // Only the last read started counts.
     if read != p.reads { return }
-    if chats is .Some(found) {
+    // A date that cannot be written fails the whole list: the old one stays.
+    if chats is .Some(found) && found.all({ s => s.updated_at >= FIRST_DATE_S && s.updated_at <= LAST_DATE_S }) {
         let items: Vec<link.Conversation> = []
         let offset = net.Time.offset_s(now.wall_ms)
         for summary in found {
-            let updated_ms = summary.updated_at * 1000
+            // The zone is only asked about dates that its clock can hold.
+            let zoned_ms = std.num.min(std.num.max(summary.updated_at, -ZONE_LIMIT_S), ZONE_LIMIT_S) * 1000
             items.push(link.Conversation {
                 id: summary.id.clone(),
                 title: titled(.Some(summary.title.clone())),
-                when: when_label(updated_ms, net.Time.offset_s(updated_ms), now.wall_ms, offset),
+                when: when_label_s(summary.updated_at, net.Time.offset_s(zoned_ms), now.wall_ms, offset),
             })
         }
         p.list = move items
