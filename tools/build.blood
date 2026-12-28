@@ -91,6 +91,22 @@ pub fn write_classes(dir: str, list: Vec<Class>) needs { Machine } fails { Faile
     }
 }
 
+/// The manifest and the resources, as an APK without code.
+fn resources(apk: str) needs { Machine } fails { Failed } {
+    let step = "Ressources"
+    let dir = "$OUT/resources"
+    let _ = run(step, "rm", ["-rf", dir.clone()])?
+    // `ui` reads its font from an asset.
+    let _ = run(step, "mkdir", ["-p", "$dir/assets/fonts"])?
+    let _ = run(step, "cp", ["app/res/font/figtree_variable.ttf", "$dir/assets/fonts/"])?
+    let _ = run(step, build_tool("aapt2"), ["compile", "--dir", "app/res", "-o", "$dir/res.zip"])?
+    let _ = run(step, build_tool("aapt2"), [
+        "link", "-I", android_jar(), "--manifest", "app/AndroidManifest.xml", "-o", apk.clone(),
+        "--min-sdk-version", "31", "--target-sdk-version", "35", "--version-code", "8", "--version-name", "2.3.0",
+        "--debug-mode", "-0", "pcm", "-0", "ttf", "-A", "$dir/assets", "$dir/res.zip",
+    ])?
+}
+
 /// The APK, without its signature.
 pub fn assemble() needs { Machine } fails { Failed } {
     vendor()?
@@ -109,15 +125,7 @@ pub fn assemble() needs { Machine } fails { Failed } {
         "build", "host.main", "--emit", "cdylib", "--target", "android-arm64", "-o", "$OUT/apk/lib/arm64-v8a/libapp.so",
     ])?
 
-    // `ui` reads its font from an asset.
-    let _ = run("Ressources", "mkdir", ["-p", "$OUT/apk/assets/fonts"])?
-    let _ = run("Ressources", "cp", ["app/res/font/figtree_variable.ttf", "$OUT/apk/assets/fonts/"])?
-    let _ = run("Ressources", build_tool("aapt2"), ["compile", "--dir", "app/res", "-o", "$OUT/apk/res.zip"])?
-    let _ = run("Ressources", build_tool("aapt2"), [
-        "link", "-I", android_jar(), "--manifest", "app/AndroidManifest.xml", "-o", "$OUT/apk/base.apk",
-        "--min-sdk-version", "31", "--target-sdk-version", "35", "--version-code", "8", "--version-name", "2.3.0",
-        "--debug-mode", "-0", "pcm", "-0", "ttf", "-A", "$OUT/apk/assets", "$OUT/apk/res.zip",
-    ])?
+    resources("$OUT/apk/base.apk")?
     let _ = run("Assemblage", "zip", ["-q", "-X", "../base.apk", "classes.dex"], "$OUT/apk/dex")?
     // Loaded from the APK itself: neither compressed nor extracted.
     let _ = run("Assemblage", "zip", ["-q", "-X", "-0", "base.apk", "lib/arm64-v8a/libapp.so"], "$OUT/apk")?

@@ -1,0 +1,22 @@
+/// The preferences over the `SharedPreferences` of Android.
+namespace robo
+
+/// A-033 A-034 what is written is read again, with the types of version 2.3
+@export("Java_top_supergeoff_relais_RoboStore_preferencesKeepTheirTypes")
+pub fn preferences_keep_their_types(env: u64, _this: u64) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let engine = droid.static_long(env, "engine")
+        provide { droid.Java.Live(app.context(engine)) } { provide { droid.Prefs.Live } {
+            assert core.Prefs.text("a") is .None
+            core.Prefs.write([.Text { key: "a", value: "é 🙂" }, .Int { key: "b", value: -3 }, .Long { key: "c", value: 5000000000 }, .Flag { key: "d", value: true }])
+            assert core.Prefs.text("a") == .Some("é 🙂")
+            assert core.Prefs.int("b") == .Some(-3)
+            assert core.Prefs.long("c") == .Some(5000000000)
+            assert core.Prefs.flag("d") == .Some(true)
+            // Another type reads as absent.
+            assert core.Prefs.int("a") is .None
+            core.Prefs.write([.Remove { key: "a" }])
+            assert core.Prefs.text("a") is .None
+        } }
+    } }
+}

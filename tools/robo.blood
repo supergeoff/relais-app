@@ -1,0 +1,113 @@
+/// The tests of the Android side, on this machine: Robolectric plays Android, and the same classes and exports as
+/// in the APK run over it. Each file of `robo/` is one JUnit class, whose methods are exported functions.
+namespace tools
+
+priv const DIR: str = "build/robo"
+priv const CENTRAL: str = "https://maven-central.storage-download.googleapis.com/maven2/"
+priv const GOOGLE: str = "https://dl.google.com/dl/android/maven2/"
+priv const PACKAGE: str = "Java_top_supergeoff_relais_"
+
+/// The jars, fetched once and checked each time; those that are Android libraries give their `classes.jar`.
+fn jars() -> Vec<str> needs { Machine } fails { Failed } {
+    let step = "Outils de Robolectric"
+    let cache = home("/.cache/relais-blood/jars")
+    let _ = run(step, "mkdir", ["-p", cache.clone()])?
+    let out: Vec<str> = []
+    for (sum, path) in JARS {
+        let file = "$cache/${path[(path.rfind("/") ?? 0) + 1..]}"
+        let there = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError {} => false }
+        if !there {
+            let site = if path.starts_with("androidx/") { GOOGLE } else { CENTRAL }
+            let _ = run(step, "curl", ["-fsS", "--retry", "3", "-o", "$file.part", "$site$path"])?
+            let _ = run(step, "mv", ["$file.part", file.clone()])?
+        }
+        let seen = run(step, "openssl", ["dgst", "-sha1", "-r", file.clone()])?
+        if !seen.starts_with(sum) {
+            complain("$file n'a pas l'empreinte attendue.")
+            fail Failed { step: step.clone() }
+        }
+        if !file.ends_with(".aar") {
+            out.push(file)
+            continue
+        }
+        let jar = "${file[0..file.len() - 4]}.classes.jar"
+        let _ = run(step, "sh", ["-c", "unzip -p \"$$1\" classes.jar > \"$$2\"", "sh", file.clone(), jar.clone()])?
+        out.push(jar)
+    }
+    out
+}
+
+/// The JUnit class of one file of `robo/`, from the functions that it exports.
+fn suite(source: str) -> Option<Class> {
+    let name: Option<str> = .None
+    let methods: Vec<Method> = []
+    for line in source.lines() {
+        let prefix = "@export(\"$PACKAGE"
+        if !line.starts_with(prefix) { continue }
+        let rest = line[prefix.len()..]
+        let full = rest[0..rest.find("\"") ?? 0]
+        let cut = full.find("_") ?? 0
+        if !full.starts_with("Robo") { continue }
+        name = .Some(full[0..cut].clone())
+        methods.push(Method { name: full[cut + 1..].clone(), descriptor: "()V" })
+    }
+    let .Some(class) = name else { return .None }
+    .Some(Class {
+        name: "$HOME/$class"
+        methods
+        method_annotation: .Some("Lorg/junit/Test;")
+        annotations: [
+            Annotation { kind: "Lorg/junit/runner/RunWith;", members: [("value", .Class { descriptor: "Lorg/robolectric/RobolectricTestRunner;" })] }
+            Annotation { kind: "Lorg/robolectric/annotation/Config;", members: [("sdk", .Ints { values: [35] })] }
+        ]
+    })
+}
+
+/// Runs the files of `robo/` whose name starts with `only`.
+pub fn robolectric(only: str) needs { Machine } fails { Failed } {
+    let step = "Robolectric"
+    vendor()?
+    let _ = run(step, "rm", ["-rf", DIR])?
+    let _ = run(step, "mkdir", ["-p", "$DIR/classes/com/android/tools", "$DIR/lib", "$DIR/deps"])?
+    let libraries = jars()?
+
+    // Only the package at the root of a library exports: the exports of the APK are copied into it.
+    write(step, "robo/exports.blood", std.bytes.of_str(read(step, "host/exports.blood")?.replace("\nnamespace host\n", "\nnamespace robo\n")))?
+    let list = classes()
+    let suites: Vec<str> = []
+    for file in run(step, "find", ["robo", "-name", "$only*.blood"])?.lines() {
+        if suite(read(step, file)?) is .Some(class) {
+            suites.push(class.name.replace("/", "."))
+            list.push(class.clone())
+        }
+    }
+    if suites.is_empty() {
+        complain("Aucun test Robolectric ne commence par « $only ».")
+        fail Failed { step }
+    }
+    write_classes("$DIR/classes", list)?
+    let sources = run(step, "find", ["host/vendor/android/java", "-name", "*.java"])?
+    let javac: Vec<str> = ["-nowarn", "-Xlint:none", "-cp", android_jar(), "-d", "$DIR/classes"]
+    for s in sources.lines() { javac.push(s.clone()) }
+    let _ = run(step, java("javac"), javac)?
+    let _ = run(step, "blood", ["build", "robo.main", "--emit", "cdylib", "-o", "$DIR/lib/libapp.so"])?
+
+    resources("$DIR/base.apk")?
+    let here = run(step, "pwd", [])?.trim().clone()
+    let config = "android_merged_manifest=$here/app/AndroidManifest.xml\nandroid_resource_apk=$here/$DIR/base.apk\nandroid_custom_package=top.supergeoff.relais\n"
+    write(step, "$DIR/classes/com/android/tools/test_config.properties", std.bytes.of_str(config))?
+
+    let path = "$DIR/classes"
+    for jar in libraries {
+        if jar.contains("android-all") { let _ = run(step, "ln", ["-sf", jar.clone(), "$DIR/deps/"])? }
+        else { path.push(":$jar") }
+    }
+    path.push(":${android_jar()}")
+    let args: Vec<str> = [
+        "-cp", path, "-Djava.library.path=$DIR/lib", "-Drobolectric.offline=true", "-Drobolectric.dependency.dir=$here/$DIR/deps",
+        "-Drobolectric.logging=stderr", "-XX:+EnableDynamicAgentLoading", "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "org.junit.runner.JUnitCore",
+    ]
+    for s in suites { args.push(s.clone()) }
+    let _ = run(step, java("java"), args, "", true)?
+}

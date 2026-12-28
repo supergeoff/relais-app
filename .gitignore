@@ -5,3 +5,4 @@ local.properties
 /build/
 /.blood/
 /host/vendor/
+/robo/exports.blood

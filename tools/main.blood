@@ -1,6 +1,6 @@
 namespace tools
 
-priv const USAGE: str = "Usage : blood run tools.main -- assemble | sign | apk | remote <commande>..."
+priv const USAGE: str = "Usage : blood run tools.main -- assemble | sign | apk | robolectric [module] | remote <commande>..."
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
@@ -12,6 +12,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
         if args[0] == "assemble" { assemble()? }
         else if args[0] == "sign" { sign()? }
         else if args[0] == "apk" { apk()? }
+        else if args[0] == "robolectric" { robolectric(if args.len() > 1 { args[1] } else { "" })? }
         else {
             complain(USAGE)
             return 2
