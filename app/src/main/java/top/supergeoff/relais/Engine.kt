@@ -28,6 +28,7 @@ import relay.Cue
 import relay.Host
 import relay.Phone
 import relay.Seen
+import relay.Told
 import relay.account.ServerError
 import relay.account.ServerUnreachable
 import relay.account.Session
@@ -74,12 +75,13 @@ sealed interface Account {
 
 /** What the user is to be told, even with the app closed. */
 sealed interface Notice {
-    data class Approve(val url: String) : Notice
+    /** [told] is null for an approval that a call asked for, whose content is not known. */
+    data class Alert(val url: String, val told: Told?) : Notice
 
     /** The notice of [url] is not needed any more. */
-    data class Approved(val url: String) : Notice
+    data class Gone(val url: String) : Notice
 
-    /** No approval notice of before is needed any more: their account was left. */
+    /** No notice of a chat is needed any more: their account was left. */
     data object Cleared : Notice
 }
 
@@ -164,9 +166,11 @@ class Engine(
             onCue = onCue,
             seen = seen(of),
             audible = audible,
-            unreached = { chat, on -> post { notice(of, chat, on) } },
+            notify = { chat, told ->
+                post { notice(of, chat) { url -> if (told == null) Notice.Gone(url) else Notice.Alert(url, told) } }
+            },
             // Once joined, the alerts tell what waits.
-            onApproval = { chat -> post { if (!joined) notice(of, chat, true) } },
+            onApproval = { chat -> post { if (!joined) notice(of, chat) { Notice.Alert(it, null) } } },
             onCall = ::onCall,
         )
 
@@ -215,7 +219,7 @@ class Engine(
     private val state = MutableStateFlow(stored())
     private val serverVersion = MutableStateFlow<String?>(null)
     private val called = MutableStateFlow(settings.calledVersion)
-    private val notices = MutableSharedFlow<Notice>(extraBufferCapacity = 8)
+    private val notices = MutableSharedFlow<Notice>(extraBufferCapacity = 64)
     private val failure = MutableStateFlow<String?>(null)
 
     val account: StateFlow<Account> = state
@@ -428,12 +432,11 @@ class Engine(
     }
 
     /** The chats of an account that was left are not notified. */
-    private fun notice(of: Int, chat: String, on: Boolean) {
+    private fun notice(of: Int, chat: String, build: (url: String) -> Notice) {
         val server = synchronized(lock) {
             if (of == generation) runCatching { store.load()?.server }.getOrNull() else null
         } ?: return
-        val url = "$server/c/$chat"
-        notices.tryEmit(if (on) Notice.Approve(url) else Notice.Approved(url))
+        notices.tryEmit(build("$server/c/$chat"))
     }
 
     /** Told once: afterwards the account is no longer [Account.In]. */

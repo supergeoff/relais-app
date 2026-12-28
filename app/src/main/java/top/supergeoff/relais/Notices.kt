@@ -7,13 +7,24 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import relay.Told
+import relay.link.AlertKind
 
 private const val CHANNEL = "alerts"
-private const val APPROVAL = 2
+private const val BLOCKED = 2
 private const val SIGN_IN = 3
+private const val ANSWER = 4
 
-/** The chat of an approval, which names its notification. */
+/** The chat of an alert, which names its notification. */
 internal fun chatOf(url: String) = url.substringAfterLast('/')
+
+/** The title and the text of an alert. */
+internal fun wording(told: Told?): Pair<String, String?> = when (told?.kind) {
+    null -> "À valider dans Open WebUI" to null
+    AlertKind.Permission -> told.title to "Autorisation demandée : ${told.text}"
+    AlertKind.Question -> told.title to "Question : ${told.text}"
+    AlertKind.Message -> told.title to told.text.ifEmpty { "Réponse terminée" }
+}
 
 /** Whether the account has just expired: a restart or a cancelled sign-in does not say it again. */
 internal fun signInRings(last: Account?, now: Account) = now == Account.Expired && last is Account.In
@@ -27,19 +38,22 @@ class Notices(private val context: Context) {
     /** The last state of the account that was not a sign-in under way. */
     private var settled: Account? = null
 
-    /** The same approval may be told twice: it rings once. */
-    fun approve(url: String) {
+    /** The same alert may be told twice: it rings once. */
+    fun alert(url: String, told: Told?) {
         val open = PendingIntent.getActivity(
             context, 0, Intent(Intent.ACTION_VIEW, Uri.parse(url)), PendingIntent.FLAG_IMMUTABLE,
         )
-        manager.notify(chatOf(url), APPROVAL, notification("À valider dans Open WebUI", "Ouvrir la conversation", open))
+        val (title, text) = wording(told)
+        val id = if (told?.kind == AlertKind.Message) ANSWER else BLOCKED
+        manager.notify(chatOf(url), id, notification(title, "Ouvrir la conversation", open, text))
     }
 
-    fun approved(url: String) = manager.cancel(chatOf(url), APPROVAL)
+    fun gone(url: String) = listOf(BLOCKED, ANSWER).forEach { manager.cancel(chatOf(url), it) }
 
-    /** Also those posted by an earlier run of the app. */
-    fun clear() = manager.activeNotifications.filter { it.id == APPROVAL }
-        .forEach { manager.cancel(it.tag, APPROVAL) }
+    /** Also those posted by an earlier run of the app; only the requests if [blocked]. */
+    fun clear(blocked: Boolean = false) = manager.activeNotifications
+        .filter { it.id == BLOCKED || (!blocked && it.id == ANSWER) }
+        .forEach { manager.cancel(it.tag, it.id) }
 
     fun account(account: Account) {
         // The notice stays while a new sign-in waits.
@@ -55,10 +69,12 @@ class Notices(private val context: Context) {
         manager.notify(SIGN_IN, notification("Reconnecte-toi à Open WebUI", "Ouvrir RELAIS", open))
     }
 
-    private fun notification(title: String, action: String, open: PendingIntent) =
+    private fun notification(title: String, action: String, open: PendingIntent, text: String? = null) =
         Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(text?.let { Notification.BigTextStyle().bigText(it) })
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, action, open).build())
             .setAutoCancel(true)

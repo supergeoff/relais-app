@@ -422,6 +422,10 @@ class Pages(private val ui: Ui, private val context: android.content.Context, pr
                     "Il annonce les questions, les demandes d'autorisation et les réponses d'Open WebUI, " +
                         "même au repos.",
                 ),
+                line(
+                    "Sur le téléphone",
+                    "Une notification les annonce en même temps, avec ou sans badge. La toucher ouvre la conversation.",
+                ),
             ),
             ui.section(
                 "Vérifié par RELAIS",

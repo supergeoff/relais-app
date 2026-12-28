@@ -17,7 +17,7 @@ import kotlinx.coroutines.launch
 import relay.webui.Change
 import relay.webui.LiveEvent
 
-/** Long enough for the 10 s before an answer is read, and the 30 s before the phone notifies. */
+/** Long enough for the 10 s before an answer is read, the reading and its new try. */
 private const val EVENT_MS = 45_000L
 /** For what is only followed: an answer being written, or a chat read elsewhere. */
 private const val FOLLOWED_MS = 5_000L

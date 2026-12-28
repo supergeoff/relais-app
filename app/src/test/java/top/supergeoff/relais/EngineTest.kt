@@ -370,7 +370,7 @@ class EngineTest {
         until { fake.lives.isNotEmpty() }
         engine.askUntilAnApprovalWaits(Recorder())
         until { notices.isNotEmpty() }
-        assertEquals(listOf<Notice>(Notice.Approve("$address/c/chat1")), notices.toList())
+        assertEquals(listOf<Notice>(Notice.Alert("$address/c/chat1", null)), notices.toList())
     }
 
     @Test
@@ -399,22 +399,21 @@ class EngineTest {
     }
 
     @Test
-    fun an_unreached_request_notifies_then_goes() = runBlocking<Unit> {
+    fun a_request_notifies_at_once_then_goes() = runBlocking<Unit> {
         signedIn()
         val engine = engine()
         engine.watch(true)
-        val badge = Recorder()
-        val link = engine.take(badge, "s1")
         val side = live(0)
         pending("waits")
         side.blocked("waits")
-        val alert = badge.next<FromPhone.Alert>()
-        assertTrue(notices.isEmpty())
-        withTimeout(45_000) { while (notices.isEmpty()) delay(50) }
-        assertEquals(listOf<Notice>(Notice.Approve("$address/c/waits")), notices.toList())
-        engine.receive(link, ToPhone.AlertReceived(alert.id))
+        until { notices.isNotEmpty() }
+        val alert = notices.single() as Notice.Alert
+        assertEquals("$address/c/waits", alert.url)
+        assertTrue(alert.told != null)
+        web.block("waits")
+        side.blocked("waits")
         until { notices.size == 2 }
-        assertEquals(Notice.Approved("$address/c/waits"), notices[1])
+        assertEquals(Notice.Gone("$address/c/waits"), notices[1])
     }
 
     @Test
@@ -597,7 +596,7 @@ class EngineTest {
         web.tool(web.messages().last().getValue("id").toString().trim('"'), "pending")
         badge.next<FromPhone.Approval>()
         until { notices.isNotEmpty() }
-        assertEquals(listOf<Notice>(Notice.Approve("$address/c/chat1")), notices)
+        assertEquals(listOf<Notice>(Notice.Alert("$address/c/chat1", null)), notices)
     }
 
     @Test
@@ -755,7 +754,7 @@ class EngineTest {
         web.tool(web.messages().last().getValue("id").toString().trim('"'), "pending")
         until { notices.isNotEmpty() }
         delay(1_500)
-        assertEquals(listOf<Notice>(Notice.Approve("$address/c/chat1")), notices)
+        assertEquals(listOf<Notice>(Notice.Alert("$address/c/chat1", null)), notices)
     }
 
     @Test

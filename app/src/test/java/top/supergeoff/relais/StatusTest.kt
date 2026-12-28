@@ -4,6 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import relay.Told
+import relay.link.AlertKind
 import top.supergeoff.relais.ui.Tone
 
 class StatusTest {
@@ -159,5 +161,14 @@ class StatusTest {
     @Test
     fun anApprovalIsKnownByItsChat() {
         assertEquals("chat1", chatOf("https://webui.example.test/c/chat1"))
+    }
+
+    @Test
+    fun anAlertSaysWhatItWaitsFor() {
+        assertEquals("À valider dans Open WebUI" to null, wording(null))
+        assertEquals("Trip" to "Autorisation demandée : mail", wording(Told(AlertKind.Permission, "Trip", "mail")))
+        assertEquals("Trip" to "Question : How?", wording(Told(AlertKind.Question, "Trip", "How?")))
+        assertEquals("Trip" to "Done", wording(Told(AlertKind.Message, "Trip", "Done")))
+        assertEquals("Trip" to "Réponse terminée", wording(Told(AlertKind.Message, "Trip", "")))
     }
 }

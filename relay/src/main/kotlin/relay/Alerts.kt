@@ -55,7 +55,6 @@ import relay.webui.visibleText
 
 /** The novelties of this long are announced by one alert. */
 private val GROUP = 1.seconds
-private val UNREACHED = 30.seconds
 private val RETRY = 5.seconds
 /** How long a chat stays quiet before its answer is taken as finished. */
 private val SETTLE = 10.seconds
@@ -79,6 +78,12 @@ interface Seen {
     var at: Long?
 }
 
+/** What the phone notifies of a chat. */
+data class Told(val kind: AlertKind, val title: String, val text: String) {
+    // Neither ends up in a log.
+    override fun toString() = "Told(kind=$kind)"
+}
+
 /**
  * What waits for the user in Open WebUI, what the badge is told of it, and the answers sent back.
  * One coroutine owns the state: every method goes through its queue. The events only say which chat
@@ -94,8 +99,8 @@ class Alerts(
     private val talking: (chatId: String) -> Boolean,
     /** False when the phone must not be disturbed. */
     private val audible: () -> Boolean = { true },
-    /** True when the badge has not received a blocked chat within 30 s, then false once it is settled or received. */
-    private val unreached: (chatId: String, on: Boolean) -> Unit = { _, _ -> },
+    /** What the phone notifies of a chat, with or without the badge; null once nothing is left to see. */
+    private val notify: (chatId: String, told: Told?) -> Unit = { _, _ -> },
     private val onAlert: () -> Unit = {},
     private val seen: Seen,
     private val run: String = newRun(),
@@ -114,8 +119,6 @@ class Alerts(
         Entry(id, number, request.chatId, title, updatedAt) {
         /** To the first questions, in order. */
         val answers = mutableListOf<Answer>()
-        var reported = false
-        var timer: Job? = null
     }
 
     /** A finished answer. */
@@ -268,7 +271,7 @@ class Alerts(
                 }
                 Change.READ -> {
                     if (catching || event.chatId in answering) readMeanwhile += event.chatId
-                    (entries[event.chatId] as? Finished)?.let(::drop)
+                    forgetAnswer(event.chatId)
                 }
             }
         }
@@ -284,18 +287,14 @@ class Alerts(
             pause(SETTLE)
             post {
                 settling -= chatId
-                // What ends while the badge is away is caught up on its return.
-                if (linked) {
-                    due += chatId
-                    read(chatId)
-                }
+                due += chatId
+                read(chatId)
             }
         }
     }
 
     /** The unread answers that ended since the last time they were looked at. */
     private fun catchUp(retry: Boolean = true) {
-        if (!linked) return
         val since = seen.at ?: run {
             seen.at = clock.instant().epochSecond
             return
@@ -323,14 +322,12 @@ class Alerts(
             post {
                 catching = false
                 recent?.forEach(::dropIfRead)
-                if (linked) {
-                    chats.forEach { (summary, chat) ->
-                        look(chat, summary, read = summary.id in readMeanwhile, missed = true)
-                    }
+                chats.forEach { (summary, chat) ->
+                    look(chat, summary, read = summary.id in readMeanwhile, missed = true)
                 }
                 if (recent == null || !complete) {
                     lost(retry)
-                } else if (linked && failures == failedBefore) {
+                } else if (failures == failedBefore) {
                     behind = false
                     recent.maxOfOrNull { it.updatedAt }?.let { advance(recent, it) }
                 }
@@ -344,8 +341,19 @@ class Alerts(
 
     /** Read elsewhere since it was announced, maybe while the server could not say so. */
     private fun dropIfRead(chat: ChatSummary) {
-        val known = entries[chat.id] as? Finished ?: return
+        val known = entries[chat.id]
+        if (known == null && chat.lastReadAt >= chat.updatedAt) return forgetAnswer(chat.id)
+        if (known !is Finished) return
         if (chat.lastReadAt > known.lastReadAt && chat.lastReadAt >= known.updatedAt) drop(known)
+    }
+
+    /** The answer of this chat was read. An earlier run of the app may have notified it. */
+    private fun forgetAnswer(chatId: String) {
+        when (val known = entries[chatId]) {
+            is Finished -> drop(known)
+            null -> notify(chatId, null)
+            is Blocked -> Unit
+        }
     }
 
     /** Something could not be read: it is caught up once, shortly after. */
@@ -468,7 +476,7 @@ class Alerts(
                 if (chat != null) {
                     apply(chatId, chat)
                     val summary = list?.firstOrNull { it.id == chatId }
-                    if (summary != null && linked) {
+                    if (summary != null) {
                         look(chat, summary, readNow, missed = false)
                         // Unless the answer is still being written.
                         if (!behind && !catching && finished(chat) != null) advance(list, summary.updatedAt)
@@ -530,18 +538,6 @@ class Alerts(
     private fun add(entry: Entry) {
         entries[entry.chatId] = entry
         fresh += entry
-        // Only a blocked chat is worth a notification on the phone.
-        if (entry is Blocked) {
-            entry.timer = own.launch {
-                pause(UNREACHED)
-                post {
-                    if (current(entry) && !entry.received) {
-                        entry.reported = true
-                        unreached(entry.chatId, true)
-                    }
-                }
-            }
-        }
         if (grouping) return
         grouping = true
         own.launch {
@@ -568,20 +564,28 @@ class Alerts(
         tell(alert(first, sound))
         tellWaiting()
         if (sound) onAlert()
+        group.forEach(::notifyPhone)
+    }
+
+    private fun notifyPhone(entry: Entry) {
+        val (kind, text) = summary(entry)
+        notify(entry.chatId, Told(kind, entry.title, shorten(text, BEGINNING).first))
     }
 
     private fun tellWaiting() {
         val items = entries.values.sortedWith(newestFirst()).take(LISTED).map { entry ->
-            val (kind, text) = when (entry) {
-                is Finished -> AlertKind.Message to entry.text
-                is Blocked -> when (val ask = entry.request.ask) {
-                    is Ask.Permission -> AlertKind.Permission to ask.tool
-                    is Ask.Questions -> AlertKind.Question to plain(asked(entry, ask).text)
-                }
-            }
+            val (kind, text) = summary(entry)
             WaitingItem(entry.id, kind, entry.title, shorten(text, DETAIL_LIMIT).first)
         }
         tell(FromPhone.Waiting(items, entries.size))
+    }
+
+    private fun summary(entry: Entry): Pair<AlertKind, String> = when (entry) {
+        is Finished -> AlertKind.Message to entry.text
+        is Blocked -> when (val ask = entry.request.ask) {
+            is Ask.Permission -> AlertKind.Permission to ask.tool
+            is Ask.Questions -> AlertKind.Question to plain(asked(entry, ask).text)
+        }
     }
 
     private fun asked(entry: Blocked, ask: Ask.Questions): Question = ask.list[entry.answers.size.coerceAtMost(ask.list.lastIndex)]
@@ -623,26 +627,12 @@ class Alerts(
 
     /** The badge has this request, and what was listed to it with it. */
     private fun received(entry: Entry) {
-        (entry.group + entry).filter(::current).forEach {
-            it.received = true
-            if (it is Blocked) {
-                it.timer?.cancel()
-                reached(it)
-            }
-        }
-    }
-
-    private fun reached(entry: Blocked) {
-        if (!entry.reported) return
-        entry.reported = false
-        unreached(entry.chatId, false)
+        (entry.group + entry).filter(::current).forEach { it.received = true }
     }
 
     private fun remove(entry: Entry) {
         entries.remove(entry.chatId)
-        if (entry !is Blocked) return
-        entry.timer?.cancel()
-        reached(entry)
+        notify(entry.chatId, null)
     }
 
     private fun result(id: String, outcome: Outcome) = tell(FromPhone.AlertResult(id, outcome))
@@ -717,6 +707,7 @@ class Alerts(
         if (entry.answers.size < ask.list.size) {
             tell(alert(entry, false))
             tellWaiting()
+            notifyPhone(entry)
             done(null)
             return
         }

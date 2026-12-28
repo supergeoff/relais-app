@@ -91,7 +91,7 @@ class AlertsTest {
         }
         val job = Job(test.backgroundScope.coroutineContext.job)
         val heard = mutableListOf<FromPhone>()
-        val unreached = mutableListOf<Pair<String, Boolean>>()
+        val told = mutableListOf<Pair<String, Told?>>()
         var beeps = 0
         val talking = mutableSetOf<String>()
         val seen = object : Seen {
@@ -110,7 +110,7 @@ class AlertsTest {
             tell = { if (broken) error("broken") else heard += it },
             talking = { it in talking },
             audible = { audible },
-            unreached = { chat, on -> unreached += chat to on },
+            notify = { chat, what -> told += chat to what },
             onAlert = { beeps++ },
             seen = seen,
             run = run,
@@ -471,46 +471,69 @@ class AlertsTest {
     }
 
     @Test
-    fun an_unreached_badge_is_told_after_30_seconds() = test {
-        web.block("c1", permission())
-        signal("c1")
-        pass(29_999)
-        assertEquals(emptyList(), unreached)
-        pass(1)
-        assertEquals(listOf("c1" to true), unreached)
+    fun the_phone_is_told_without_the_badge() = test {
+        web.block("c1", permission(), title = "Trip")
+        blocked()
+        assertEquals(listOf<Pair<String, Told?>>("c1" to Told(AlertKind.Permission, "Trip", "send_mail")), told)
+        // What the badge does of it does not repeat it.
+        link()
         send(ToPhone.AlertReceived("a1"))
-        assertEquals("c1" to false, unreached.last())
-        web.block("c2", permission())
-        blocked("c2")
-        send(ToPhone.AlertReceived("a2"))
         pass(60_000)
-        assertEquals(2, unreached.size)
+        assertEquals(1, told.size)
+        web.block("c1")
+        blocked()
+        assertEquals("c1" to null, told.last())
+        assertEquals(2, told.size)
     }
 
     @Test
-    fun a_group_is_received_with_its_alert() = test {
+    fun the_phone_is_told_each_chat_of_a_group() = test {
         web.block("c1", permission())
         web.block("c2", permission())
         join()
-        send(ToPhone.AlertReceived(shown.single().id))
-        pass(60_000)
-        assertEquals(emptyList(), unreached)
+        assertEquals(1, shown.size)
+        assertEquals(setOf("c1", "c2"), told.map { it.first }.toSet())
     }
 
     @Test
-    fun a_settled_request_is_no_longer_unreached() = test {
-        web.block("c1", permission())
+    fun the_phone_follows_the_questions() = test {
+        web.block("c1", THREE)
         blocked()
-        linked()
-        pass(30_000)
-        web.block("c1")
-        blocked()
-        assertEquals(listOf("c1" to true, "c1" to false), unreached)
+        send(ToPhone.Choose("a1", 0, 0))
+        assertEquals(listOf("How?", "When?"), told.map { it.second?.text })
+        send(ToPhone.Choose("a1", 1, 0))
+        dictate("a1", 2, "me")
+        assertEquals("c1" to null, told.last())
     }
 
-    private fun Rig.linked() {
-        alerts.linked(false)
-        test.runCurrent()
+    @Test
+    fun an_answer_reaches_the_phone_without_the_badge_and_goes_once_read() = test {
+        seen.at = NOW
+        web.answered("c1", "**Done**", NOW + 10, title = "Trip")
+        finished()
+        assertEquals(listOf<Pair<String, Told?>>("c1" to Told(AlertKind.Message, "Trip", "Done")), told)
+        signal("c1", Change.READ)
+        pass()
+        assertEquals("c1" to null, told.last())
+    }
+
+    @Test
+    fun an_answer_told_by_an_earlier_run_goes_once_read() = test {
+        seen.at = NOW
+        signal("c1", Change.READ)
+        pass()
+        assertEquals(listOf<Pair<String, Told?>>("c1" to null), told)
+        told.clear()
+        web.answered("c2", "Read", NOW - 10, lastReadAt = NOW - 5)
+        web.answered("c3", "Unread", NOW - 10)
+        web.block("c4", permission())
+        join()
+        assertEquals(listOf("c2"), told.filter { it.second == null }.map { it.first })
+        // A request is not settled by a reading.
+        signal("c4", Change.READ)
+        pass()
+        assertEquals("c4", told.last().first)
+        assertTrue(told.last().second != null)
     }
 
     @Test
@@ -571,7 +594,6 @@ class AlertsTest {
         link()
         assertEquals(listOf("a2"), shown.map { it.id })
         send(ToPhone.AlertReceived("a2"))
-        assertEquals(setOf("c1" to false, "c2" to false), unreached.takeLast(2).toSet())
         heard.clear()
         link()
         assertEquals(emptyList(), shown)
@@ -592,8 +614,6 @@ class AlertsTest {
         link()
         val resent = shown.single().id
         send(ToPhone.AlertReceived(resent))
-        pass(60_000)
-        assertEquals(emptyList(), unreached)
         heard.clear()
         link()
         assertEquals(emptyList(), shown)
@@ -768,8 +788,6 @@ class AlertsTest {
         assertEquals(AlertKind.Message to "Done", waiting.items.single().let { it.kind to it.text })
         assertEquals(1, beeps)
         assertEquals(NOW + 10, seen.at)
-        pass(60_000)
-        assertEquals(emptyList(), unreached)
     }
 
     @Test
@@ -940,14 +958,16 @@ class AlertsTest {
     }
 
     @Test
-    fun nothing_is_read_while_the_badge_is_away() = test {
+    fun an_answer_told_while_the_badge_is_away_reaches_it_on_its_return() = test {
         back()
         away()
         web.answered("c1", "Done", NOW + 10)
         finished()
-        join()
-        assertEquals(0, gets("c1"))
-        assertEquals(NOW, seen.at)
+        assertEquals(NOW + 10, seen.at)
+        heard.clear()
+        back()
+        assertEquals(listOf("a1"), shown.map { it.id })
+        assertEquals(1, told.size)
     }
 
     @Test
