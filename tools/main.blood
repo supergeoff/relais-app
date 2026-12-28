@@ -12,6 +12,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
         if args[0] == "assemble" { assemble()? }
         else if args[0] == "sign" { sign()? }
         else if args[0] == "apk" { apk()? }
+        else if args[0] == "remote" && args.len() > 1 { remote(args[1..].to_vec())? }
         else if args[0] == "robolectric" { robolectric(if args.len() > 1 { args[1] } else { "" })? }
         else {
             complain(USAGE)

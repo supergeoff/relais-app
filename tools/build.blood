@@ -138,6 +138,7 @@ pub fn sign() needs { Machine } fails { Failed } {
     let _ = run("Signature", build_tool("apksigner"), [
         "sign", "--ks", key, "--ks-pass", "pass:android", "--out", APK, UNSIGNED,
     ])?
-    let here = run("Signature", "pwd", [])?
-    say("APK : ${here.trim()}/$APK")
+    shown_apk()?
 }
+
+pub fn shown_apk() needs { Machine } fails { Failed } { say("APK : ${run("APK", "pwd", [])?.trim()}/$APK") }
