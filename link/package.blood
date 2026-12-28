@@ -1,7 +1,4 @@
 /// The messages and the sound frames exchanged with the badge.
 Package {
     name: "link"
-    deps: [
-        Dep { name: "net" }
-    ]
 }

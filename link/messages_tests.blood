@@ -1,0 +1,254 @@
+namespace link
+
+priv fn select_text(id: str) -> str { "{\"type\":\"select\",\"id\":\"$id\"}" }
+
+priv fn repeated_text(part: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+priv fn expect_refused(texts: Vec<str>) {
+    for text in texts {
+        let got = decode(text)
+        assert got is .None
+    }
+}
+
+priv fn expect_encoded(message: FromPhone, want: str) {
+    assert encode(message) == want
+}
+
+test "R-032 R-033 R-034 R-035 R-036 R-037 R-038 every message for the phone" {
+    assert decode("{\"type\":\"hello\",\"version\":1,\"session\":\"3f0c\"}") == .Some(.Hello { version: 1, session: "3f0c" })
+    assert decode("{\"type\":\"start\",\"turn\":3}") == .Some(.Start { turn: 3u32 })
+    assert decode("{\"type\":\"send\",\"turn\":3}") == .Some(.Send { turn: 3u32 })
+    assert decode("{\"type\":\"discard\",\"turn\":3}") == .Some(.Discard { turn: 3u32 })
+    assert decode("{\"type\":\"mute\",\"turn\":3}") == .Some(.Mute { turn: 3u32 })
+    assert decode("{\"type\":\"replay\"}") == .Some(.Replay)
+    assert decode("{\"type\":\"select\",\"id\":\"a\"}") == .Some(.Select { id: "a" })
+    assert decode("{\"type\":\"new_conversation\"}") == .Some(.NewConversation)
+    assert decode("{\"type\":\"ask_messages\"}") == .Some(.AskMessages)
+    assert decode("{\"type\":\"forget_phone\"}") == .Some(.ForgetPhone)
+    assert decode("{\"type\":\"output\",\"ear\":true,\"speaker\":false}") == .Some(.Output { ear: true, speaker: false })
+    assert decode("{\"type\":\"battery\",\"percent\":82}") == .Some(.Battery { percent: 82 })
+    assert decode("{\"type\":\"select\",\"id\":\"\"}") == .Some(.Select { id: "" })
+    assert decode("{\"type\":\"battery\",\"percent\":0}") == .Some(.Battery { percent: 0 })
+    assert decode("{\"type\":\"battery\",\"percent\":100}") == .Some(.Battery { percent: 100 })
+}
+
+test "R-034 the whole turn range and nothing beyond" {
+    assert decode("{\"type\":\"start\",\"turn\":4294967295}") == .Some(.Start { turn: 4294967295u32 })
+    expect_refused([
+        "{\"type\":\"start\",\"turn\":4294967296}",
+        "{\"type\":\"start\",\"turn\":-1}",
+        "{\"type\":\"start\",\"turn\":-0}",
+        "{\"type\":\"start\",\"turn\":1.0}",
+        "{\"type\":\"start\",\"turn\":1e3}",
+    ])
+}
+
+test "R-032 unknown fields are ignored and the last of a repeated key wins" {
+    assert decode("{\"type\":\"replay\",\"extra\":{\"a\":1}}") == .Some(.Replay)
+    assert decode("{\"type\":\"dance\",\"type\":\"start\",\"turn\":1,\"turn\":2}") == .Some(.Start { turn: 2u32 })
+}
+
+test "R-033 R-034 R-036 R-037 R-038 R-043 missing or mistyped fields are refused" {
+    expect_refused([
+        "{}",
+        "{\"turn\":3}",
+        "{\"type\":\"hello\",\"session\":\"a\"}",
+        "{\"type\":\"hello\",\"version\":1}",
+        "{\"type\":\"hello\",\"version\":-1,\"session\":\"a\"}",
+        "{\"type\":\"hello\",\"version\":2147483648,\"session\":\"a\"}",
+        "{\"type\":\"start\"}",
+        "{\"type\":\"send\"}",
+        "{\"type\":\"discard\"}",
+        "{\"type\":\"mute\"}",
+        "{\"type\":\"select\"}",
+        "{\"type\":\"output\",\"ear\":true}",
+        "{\"type\":\"output\",\"speaker\":true}",
+        "{\"type\":\"start\",\"turn\":\"3\"}",
+        "{\"type\":\"start\",\"turn\":null}",
+        "{\"type\":\"start\",\"turn\":1.5}",
+        "{\"type\":\"select\",\"id\":3}",
+        "{\"type\":\"select\",\"id\":null}",
+        "{\"type\":\"output\",\"ear\":\"true\",\"speaker\":false}",
+        "{\"type\":\"output\",\"ear\":1,\"speaker\":false}",
+        "{\"type\":\"awake\",\"on\":TRUE}",
+        "{\"type\":3}",
+        "{\"type\":\"battery\"}",
+        "{\"type\":\"battery\",\"percent\":101}",
+        "{\"type\":\"battery\",\"percent\":-1}",
+        "{\"type\":\"battery\",\"percent\":\"82\"}",
+    ])
+}
+
+test "R-032 unknown types and broken JSON are refused" {
+    expect_refused([
+        "{\"type\":\"dance\"}", "", "[]", "3", "{", "{\"type\":\"replay\"} x",
+        "{\"type\":\"replay\",}", "\u{FEFF}{\"type\":\"replay\"}",
+    ])
+}
+
+test "R-031 sixteen levels pass and seventeen do not" {
+    let open = repeated_text("[", 15)
+    let close = repeated_text("]", 15)
+    assert decode("{\"type\":\"replay\",\"x\":$open$close}") == .Some(.Replay)
+    assert decode("{\"type\":\"replay\",\"x\":[$open$close]}") is .None
+    assert decode(repeated_text("[", 60000)) is .None
+    // Brackets inside a string do not count, even after an escaped quote.
+    let many = repeated_text("[", 40)
+    assert decode(select_text("\\\"$many")) == .Some(.Select { id: "\"$many" })
+}
+
+test "R-030 text over 64 KiB is refused" {
+    let room = 65536 - select_text("").len()
+    let full = repeated_text("a", room)
+    assert decode(select_text(full)) == .Some(.Select { id: full.clone() })
+    assert decode(select_text("${full}a")) is .None
+    // The limit counts bytes, not characters.
+    assert decode(select_text(repeated_text("é", room / 2 + 1))) is .None
+}
+
+test "R-039 R-040 R-041 R-042 an incomplete alert answer is refused" {
+    expect_refused([
+        "{\"type\":\"alert_received\"}",
+        "{\"type\":\"open_alert\"}",
+        "{\"type\":\"choose\",\"question\":0,\"choice\":0}",
+        "{\"type\":\"choose\",\"id\":\"a\",\"choice\":0}",
+        "{\"type\":\"choose\",\"id\":\"a\",\"question\":0}",
+        "{\"type\":\"choose\",\"id\":\"a\",\"question\":-1,\"choice\":0}",
+        "{\"type\":\"choose\",\"id\":\"a\",\"question\":0,\"choice\":-1}",
+        "{\"type\":\"decide\",\"allow\":true}",
+        "{\"type\":\"decide\",\"id\":\"a\"}",
+        "{\"type\":\"decide\",\"id\":\"a\",\"allow\":\"true\"}",
+        "{\"type\":\"dictate\",\"id\":\"a\",\"question\":0}",
+        "{\"type\":\"dictate\",\"turn\":1,\"question\":0}",
+        "{\"type\":\"dictate\",\"turn\":1,\"id\":\"a\"}",
+        "{\"type\":\"dictate\",\"turn\":1,\"id\":\"a\",\"question\":-1}",
+        "{\"type\":\"awake\"}",
+        // An alert only goes to the badge, whatever its kind.
+        "{\"type\":\"alert\",\"id\":\"a\",\"title\":\"T\",\"sound\":true,\"ask\":{\"kind\":\"dance\"}}",
+    ])
+}
+
+test "R-044 R-045 R-046 R-047 R-048 R-052 every message from the phone" {
+    expect_encoded(.Hello { version: 1 }, "{\"type\":\"hello\",\"version\":1}")
+    expect_encoded(.Settings { beep: false }, "{\"type\":\"settings\",\"beep\":false}")
+    expect_encoded(.Link { on: true }, "{\"type\":\"link\",\"on\":true}")
+    expect_encoded(.Phone { name: "Mac", can_replay: false }, "{\"type\":\"phone\",\"name\":\"Mac\",\"can_replay\":false}")
+    expect_encoded(.Current { id: .Some("a"), title: "T" }, "{\"type\":\"current\",\"id\":\"a\",\"title\":\"T\"}")
+    expect_encoded(.Current { id: .None, title: "" }, "{\"type\":\"current\",\"id\":null,\"title\":\"\"}")
+    expect_encoded(
+        .Conversations { items: [Conversation { id: "a", title: "T", when: "Hier" }] },
+        "{\"type\":\"conversations\",\"items\":[{\"id\":\"a\",\"title\":\"T\",\"when\":\"Hier\"}]}",
+    )
+    expect_encoded(
+        .Messages { items: [Message { mine: true, text: "Q" }] },
+        "{\"type\":\"messages\",\"items\":[{\"mine\":true,\"text\":\"Q\"}]}",
+    )
+    expect_encoded(.Understood { turn: 3, text: "Q" }, "{\"type\":\"understood\",\"turn\":3,\"text\":\"Q\"}")
+    expect_encoded(
+        .Answer { turn: 3, text: "R \"x\"\n", cut: true },
+        "{\"type\":\"answer\",\"turn\":3,\"text\":\"R \\\"x\\\"\\n\",\"cut\":true}",
+    )
+    expect_encoded(.Speaking { turn: 3, on: false }, "{\"type\":\"speaking\",\"turn\":3,\"on\":false}")
+    expect_encoded(.Approval { turn: 3 }, "{\"type\":\"approval\",\"turn\":3}")
+    expect_encoded(.Failed { turn: 3, failure: .NoNetwork }, "{\"type\":\"failed\",\"turn\":3,\"failure\":\"no_network\"}")
+    expect_encoded(.CallClosed { turn: 4294967295 }, "{\"type\":\"call_closed\",\"turn\":4294967295}")
+    expect_encoded(.PairingCode { code: .Some(4294967295) }, "{\"type\":\"pairing_code\",\"code\":4294967295}")
+    expect_encoded(.PairingCode { code: .None }, "{\"type\":\"pairing_code\",\"code\":null}")
+}
+
+test "R-044 only quotes, backslashes and control characters are escaped" {
+    expect_encoded(
+        .Understood { turn: 0, text: "é/\\\u{8}\t\n\u{C}\r\u{B}\u{1F}\u{7F}\u{2028}" },
+        "{\"type\":\"understood\",\"turn\":0,\"text\":\"é/\\\\\\b\\t\\n\\f\\r\\u000b\\u001f\u{7F}\u{2028}\"}",
+    )
+}
+
+test "R-053 every failure has the name the badge knows" {
+    let failures: Vec<Failure> = [
+        .PhoneMissing, .NoNetwork, .LinkLost, .VoiceUnavailable, .NotUnderstood, .ModelFailed, .SessionExpired,
+    ]
+    let names = [
+        "phone_missing", "no_network", "link_lost", "voice_unavailable",
+        "not_understood", "model_failed", "session_expired",
+    ]
+    for i in 0..failures.len() {
+        expect_encoded(.Failed { turn: 1, failure: failures[i] }, "{\"type\":\"failed\",\"turn\":1,\"failure\":\"${names[i]}\"}")
+    }
+}
+
+priv fn to_badge() -> Vec<FromPhone> {
+    [
+        .Alert {
+            id: "a1",
+            title: "Voyage à Lyon",
+            sound: true,
+            ask: .Question {
+                index: 0,
+                count: 2,
+                text: "Quel jour ?",
+                choices: [AlertChoice { label: "Lundi", detail: "Départ à 8 h" }, AlertChoice { label: "Mardi", detail: "" }],
+                other: true,
+            },
+        },
+        .Alert {
+            id: "a2",
+            title: "Serveur",
+            sound: false,
+            ask: .Permission { tool: "run_command", text: "command : echo **essai**\ndelay : 5", cut: false },
+        },
+        .Alert { id: "a3", title: "Recette", sound: true, ask: .Message { chat: "c-3", text: "Voici la recette." } },
+        .AlertGone { id: "a1" },
+        .Waiting {
+            items: [
+                WaitingItem { id: "a1", kind: .Question, title: "Voyage à Lyon", text: "Quel jour ?" },
+                WaitingItem { id: "a2", kind: .Permission, title: "Serveur", text: "run_command" },
+                WaitingItem { id: "a3", kind: .Message, title: "Recette", text: "Voici la recette." },
+            ],
+            count: 12,
+        },
+        .Waiting { items: [], count: 0 },
+        .AlertResult { id: "a1", outcome: .Sent },
+        .AlertResult { id: "a2", outcome: .Allowed },
+        .AlertResult { id: "a2", outcome: .Refused },
+        .AlertResult { id: "a2", outcome: .AlreadyHandled },
+        .AlertResult { id: "a1", outcome: .Choose },
+        .AlertResult { id: "a1", outcome: .NotUnderstood },
+        .AlertResult { id: "a1", outcome: .NoNetwork },
+        .AlertResult { id: "a1", outcome: .SessionExpired },
+        .AlertResult { id: "a1", outcome: .Failed },
+    ]
+}
+
+test "R-039 R-040 R-041 R-042 R-044 R-049 R-050 R-051 R-055 the shared alert messages" {
+    provide { std.sys.Host } {
+        let lines: Vec<str> = []
+        for line in std.sys.Fs.read_text("link/testdata/alert-messages.txt")?.lines() {
+            if !line.is_empty() && !line.starts_with("#") { lines.push(line.clone()) }
+        }
+        let sent = to_badge()
+        let received: Vec<ToPhone> = [
+            .AlertReceived { id: "a1" },
+            .OpenAlert { id: "a1" },
+            .Choose { id: "a1", question: 1, choice: 2 },
+            .Decide { id: "a2", allow: true },
+            .Decide { id: "a2", allow: false },
+            .Dictate { turn: 7, id: "a1", question: 0 },
+            .Awake { on: true },
+            .Awake { on: false },
+        ]
+        assert lines.len() == sent.len() + received.len()
+        for i in 0..sent.len() {
+            assert encode(sent[i]) == lines[i]
+        }
+        for i in 0..received.len() {
+            let got = decode(lines[sent.len() + i])
+            let .Some(message) = got else { assert false; return }
+            assert message == received[i]
+        }
+    }
+}

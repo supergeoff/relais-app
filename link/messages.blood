@@ -73,8 +73,306 @@ pub enum Outcome { Sent, Allowed, Refused, AlreadyHandled, Choose, NotUnderstood
 @derive(Copy, Eq, Show)
 pub enum Failure { PhoneMissing, NoNetwork, LinkLost, VoiceUnavailable, NotUnderstood, ModelFailed, SessionExpired }
 
+const MAX_BYTES: u64 = 65536
+const MAX_DEPTH: i64 = 16
+
 /// The message in this JSON text, or nothing when it is not one.
-pub fn decode(text: str) -> Option<ToPhone> { .None } // STUB
+pub fn decode(text: str) -> Option<ToPhone> {
+    if text.len() > MAX_BYTES || too_deep(text) { return .None }
+    let .Ok(json) = try std.json.Value.parse(text) else { return .None }
+    let .Some(kind) = string(json, "type") else { return .None }
+    match kind {
+        "hello" => {
+            let version = count(json, "version")
+            let session = string(json, "session")
+            if version is .Some(v) && session is .Some(s) { .Some(.Hello { version: v, session: s.clone() }) } else { .None }
+        }
+        "start" => turn(json).map { move t => .Start { turn: t } },
+        "send" => turn(json).map { move t => .Send { turn: t } },
+        "discard" => turn(json).map { move t => .Discard { turn: t } },
+        "mute" => turn(json).map { move t => .Mute { turn: t } },
+        "replay" => .Some(.Replay),
+        "select" => string(json, "id").map { move id => .Select { id: id } },
+        "new_conversation" => .Some(.NewConversation),
+        "ask_messages" => .Some(.AskMessages),
+        "forget_phone" => .Some(.ForgetPhone),
+        "battery" => {
+            let .Some(percent) = count(json, "percent") else { return .None }
+            if percent <= 100 { .Some(.Battery { percent: percent }) } else { .None }
+        }
+        "output" => {
+            let .Some(ear) = boolean(json, "ear") else { return .None }
+            let .Some(speaker) = boolean(json, "speaker") else { return .None }
+            .Some(.Output { ear: ear, speaker: speaker })
+        }
+        "alert_received" => string(json, "id").map { move id => .AlertReceived { id: id } },
+        "open_alert" => string(json, "id").map { move id => .OpenAlert { id: id } },
+        "choose" => {
+            let .Some(id) = string(json, "id") else { return .None }
+            let .Some(question) = count(json, "question") else { return .None }
+            let .Some(choice) = count(json, "choice") else { return .None }
+            .Some(.Choose { id: id, question: question, choice: choice })
+        }
+        "decide" => {
+            let .Some(id) = string(json, "id") else { return .None }
+            let .Some(allow) = boolean(json, "allow") else { return .None }
+            .Some(.Decide { id: id, allow: allow })
+        }
+        "dictate" => {
+            let .Some(t) = turn(json) else { return .None }
+            let .Some(id) = string(json, "id") else { return .None }
+            let .Some(question) = count(json, "question") else { return .None }
+            .Some(.Dictate { turn: t, id: id, question: question })
+        }
+        "awake" => boolean(json, "on").map { move on => .Awake { on: on } },
+        _ => .None,
+    }
+}
+
+/// Whether more than 16 brackets are open at once, outside strings.
+priv fn too_deep(text: str) -> bool {
+    let depth: i64 = 0
+    let in_string = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_string && c == '\\' {
+            escaped = true
+        } else if c == '"' {
+            in_string = !in_string
+        } else if in_string {
+        } else if c == '[' || c == '{' {
+            depth += 1
+            if depth > MAX_DEPTH { return true }
+        } else if c == ']' || c == '}' {
+            depth -= 1
+        }
+    }
+    false
+}
+
+// A repeated key counts once, with its last value: `get` looks from the end.
+
+priv fn string(json: std.json.Value, key: str) -> Option<str> {
+    let .Ok(value) = try json.get(key) else { return .None }
+    if value is .Str { value: s } { .Some(s.clone()) } else { .None }
+}
+
+priv fn boolean(json: std.json.Value, key: str) -> Option<bool> {
+    let .Ok(value) = try json.get(key) else { return .None }
+    if value is .Bool { value: b } { .Some(b) } else { .None }
+}
+
+/// The exact text of a number.
+priv fn number(json: std.json.Value, key: str) -> Option<str> {
+    let .Ok(value) = try json.get(key) else { return .None }
+    if value is .Number { value: n } { .Some(n.text.clone()) } else { .None }
+}
+
+/// An unsigned 32 bit number; `-0` is not one.
+priv fn turn(json: std.json.Value) -> Option<u32> {
+    let .Some(text) = number(json, "turn") else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = n else { return .None }
+    if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// A number from 0 to the largest signed 32 bit one.
+priv fn count(json: std.json.Value, key: str) -> Option<i64> {
+    let .Some(text) = number(json, key) else { return .None }
+    let n: Option<i64> = try std.num.parse_i64(text)
+    let .Some(n) = n else { return .None }
+    if n >= 0 && n <= std.i32.MAX.to_i64() { .Some(n) } else { .None }
+}
 
 /// Compact JSON, its keys in the order of the protocol.
-pub fn encode(message: FromPhone) -> str { "" } // STUB
+pub fn encode(message: FromPhone) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match message {
+        .Hello { version } => {
+            w.field_str("type", "hello")
+            w.field_i64("version", version)
+        }
+        .Link { on } => {
+            w.field_str("type", "link")
+            w.field_bool("on", on)
+        }
+        .Phone { name, can_replay } => {
+            w.field_str("type", "phone")
+            w.field_str("name", name)
+            w.field_bool("can_replay", can_replay)
+        }
+        .Current { id, title } => {
+            w.field_str("type", "current")
+            if id is .Some(known) { w.field_str("id", known) } else { w.field_null("id") }
+            w.field_str("title", title)
+        }
+        .Conversations { items } => {
+            w.field_str("type", "conversations")
+            w.key("items")
+            w.begin_array()
+            for item in items {
+                w.begin_object()
+                w.field_str("id", item.id)
+                w.field_str("title", item.title)
+                w.field_str("when", item.when)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .Messages { items } => {
+            w.field_str("type", "messages")
+            w.key("items")
+            w.begin_array()
+            for item in items {
+                w.begin_object()
+                w.field_bool("mine", item.mine)
+                w.field_str("text", item.text)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .Understood { turn, text } => {
+            w.field_str("type", "understood")
+            w.field_u64("turn", turn.to_u64())
+            w.field_str("text", text)
+        }
+        .Answer { turn, text, cut } => {
+            w.field_str("type", "answer")
+            w.field_u64("turn", turn.to_u64())
+            w.field_str("text", text)
+            w.field_bool("cut", cut)
+        }
+        .Speaking { turn, on } => {
+            w.field_str("type", "speaking")
+            w.field_u64("turn", turn.to_u64())
+            w.field_bool("on", on)
+        }
+        .Approval { turn } => {
+            w.field_str("type", "approval")
+            w.field_u64("turn", turn.to_u64())
+        }
+        .Failed { turn, failure } => {
+            w.field_str("type", "failed")
+            w.field_u64("turn", turn.to_u64())
+            w.field_str("failure", failure_name(failure))
+        }
+        .CallClosed { turn } => {
+            w.field_str("type", "call_closed")
+            w.field_u64("turn", turn.to_u64())
+        }
+        .PairingCode { code } => {
+            w.field_str("type", "pairing_code")
+            if code is .Some(c) { w.field_u64("code", c.to_u64()) } else { w.field_null("code") }
+        }
+        .Settings { beep } => {
+            w.field_str("type", "settings")
+            w.field_bool("beep", beep)
+        }
+        .Alert { id, title, sound, ask } => {
+            w.field_str("type", "alert")
+            w.field_str("id", id)
+            w.field_str("title", title)
+            w.field_bool("sound", sound)
+            w.key("ask")
+            write_ask(mut w, ask)
+        }
+        .AlertGone { id } => {
+            w.field_str("type", "alert_gone")
+            w.field_str("id", id)
+        }
+        .Waiting { items, count } => {
+            w.field_str("type", "waiting")
+            w.key("items")
+            w.begin_array()
+            for item in items {
+                w.begin_object()
+                w.field_str("id", item.id)
+                w.field_str("kind", kind_name(item.kind))
+                w.field_str("title", item.title)
+                w.field_str("text", item.text)
+                w.end_object()
+            }
+            w.end_array()
+            w.field_i64("count", count)
+        }
+        .AlertResult { id, outcome } => {
+            w.field_str("type", "alert_result")
+            w.field_str("id", id)
+            w.field_str("outcome", outcome_name(outcome))
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_ask(mut w: std.json.Writer, ask: AlertAsk) {
+    w.begin_object()
+    match ask {
+        .Question { index, count, text, choices, other } => {
+            w.field_str("kind", kind_name(.Question))
+            w.field_i64("index", index)
+            w.field_i64("count", count)
+            w.field_str("text", text)
+            w.key("choices")
+            w.begin_array()
+            for choice in choices {
+                w.begin_object()
+                w.field_str("label", choice.label)
+                w.field_str("detail", choice.detail)
+                w.end_object()
+            }
+            w.end_array()
+            w.field_bool("other", other)
+        }
+        .Permission { tool, text, cut } => {
+            w.field_str("kind", kind_name(.Permission))
+            w.field_str("tool", tool)
+            w.field_str("text", text)
+            w.field_bool("cut", cut)
+        }
+        .Message { chat, text } => {
+            w.field_str("kind", kind_name(.Message))
+            w.field_str("chat", chat)
+            w.field_str("text", text)
+        }
+    }
+    w.end_object()
+}
+
+priv fn kind_name(kind: AlertKind) -> str {
+    match kind {
+        .Question => "question",
+        .Permission => "permission",
+        .Message => "message",
+    }
+}
+
+priv fn outcome_name(outcome: Outcome) -> str {
+    match outcome {
+        .Sent => "sent",
+        .Allowed => "allowed",
+        .Refused => "refused",
+        .AlreadyHandled => "already_handled",
+        .Choose => "choose",
+        .NotUnderstood => "not_understood",
+        .NoNetwork => "no_network",
+        .SessionExpired => "session_expired",
+        .Failed => "failed",
+    }
+}
+
+priv fn failure_name(failure: Failure) -> str {
+    match failure {
+        .PhoneMissing => "phone_missing",
+        .NoNetwork => "no_network",
+        .LinkLost => "link_lost",
+        .VoiceUnavailable => "voice_unavailable",
+        .NotUnderstood => "not_understood",
+        .ModelFailed => "model_failed",
+        .SessionExpired => "session_expired",
+    }
+}
