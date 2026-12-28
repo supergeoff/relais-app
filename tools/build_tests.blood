@@ -65,3 +65,84 @@ test "O-002 a step that fails stops what follows" {
         assert failed
     }
 }
+
+/// Keeps each command instead of running it. `git` knows one file, and every other program succeeds, except `broken`.
+priv layer Commands(ran: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = "${cmd.program} ${std.text.join(cmd.args, " ")}"
+        std.sync.Shared.with_mutex(ran, { mut all => all.push(line.clone()) })
+        let known = if line.contains("ls-files -coz") { "link/uplink.blood\0" } else { "" }
+        std.sys.Output { status: .Code(if !broken.is_empty() && line.contains(broken) { 1 } else { 0 }), stdout: known, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// The status of these words and the commands that they run, in order.
+priv fn ran(words: Vec<str>, broken: str) -> (u8, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let status = provide { std.sys.Process = Commands(log, broken) } { command(words) }
+    let all = std.sync.Shared.with_mutex(log, { all => all.clone() })
+    std.sync.Shared.release_mutex(move log)
+    (status, all)
+}
+
+priv fn place(all: Vec<str>, what: str) -> i64 {
+    for i in 0..all.len() { if all[i].contains(what) { return i.to_i64() } }
+    -1
+}
+
+test "O-005 words that say nothing show the usage and give 2" {
+    provide { std.sys.Host } {
+        let cases: Vec<Vec<str>> = [[], ["remote"], ["autre"]]
+        for words in cases {
+            let (status, all) = ran(words, "")
+            assert status == 2
+            assert all.is_empty()
+        }
+    }
+}
+
+test "O-001 O-002 the APK comes after the tests and the static check, and is shown" {
+    provide { std.sys.Host } {
+        let (status, all) = ran(["apk"], "")
+        assert status == 0
+        assert all[0] == "blood test"
+        assert all[1] == "blood lint"
+        assert place(all, "aapt2 link") > 1
+        assert place(all, "apksigner sign") > place(all, "aapt2 link")
+        assert all[all.len() - 1] == "pwd "
+
+        let (stopped, few) = ran(["apk"], "blood lint")
+        assert stopped == 1
+        assert few == ["blood test", "blood lint"]
+    }
+}
+
+test "O-006 what the APK is" {
+    provide { std.sys.Host } {
+        let (_, all) = ran(["apk"], "")
+        let link = all[place(all, "aapt2 link").to_u64()].clone()
+        assert has(link, [
+            "--manifest app/AndroidManifest.xml", "--min-sdk-version 31 ", "--target-sdk-version 35 ", "--version-code 8 ", "--version-name 2.3.0 ", "--debug-mode ",
+        ])
+        assert read("Test", "app/AndroidManifest.xml")?.contains("package=\"top.supergeoff.relais\"")
+    }
+}
+
+test "O-003 O-004 the distant folder gets these files and keeps its caches, then the APK comes back" {
+    provide { std.sys.Host } {
+        let (status, all) = ran(["remote", "apk"], "")
+        assert status == 0
+        let clean = all[place(all, "-delete").to_u64()].clone()
+        assert clean.starts_with("ssh devbox cd ~/.cache/relais-app-build && find . -type f ")
+        assert has(clean, ["-not -path './build/*'", "-not -path './.blood/*'", "tar -xf .sources.tar"])
+        assert place(all, "scp -q build/sources.tar devbox:.cache/relais-app-build/.sources.tar") < place(all, "-delete")
+        assert place(all, "tools.main -- 'apk'") > place(all, "-delete")
+        assert place(all, "scp -q devbox:.cache/relais-app-build/build/relais.apk build/relais.apk") > place(all, "tools.main -- 'apk'")
+        assert std.sys.Fs.read_text("build/sources.txt")? == "link/uplink.blood"
+    }
+}
