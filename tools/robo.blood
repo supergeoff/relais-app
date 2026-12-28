@@ -10,7 +10,7 @@ priv const PACKAGE: str = "Java_top_supergeoff_relais_"
 /// The jars, fetched once and checked each time; those that are Android libraries give their `classes.jar`.
 fn jars() -> Vec<str> needs { Machine } fails { Failed } {
     let step = "Outils de Robolectric"
-    let cache = home("/.cache/relais-blood/jars")
+    let cache = env("RELAIS_JARS", home("/.cache/relais-blood/jars"))
     let _ = run(step, "mkdir", ["-p", cache.clone()])?
     let out: Vec<str> = []
     for (sum, path) in JARS {
@@ -118,6 +118,8 @@ pub fn robolectric(only: str) needs { Machine } fails { Failed } {
     for s in sources.lines() { javac.push(s.clone()) }
     let _ = run(step, java("javac"), javac)?
     let _ = run(step, "blood", ["build", "robo.main", "--emit", "cdylib", "-o", "$DIR/lib/libapp.so"])?
+    // The name that Java looks for on a Mac.
+    let _ = run(step, "cp", ["$DIR/lib/libapp.so", "$DIR/lib/libapp.dylib"])?
 
     resources("$DIR/base.apk")?
     let here = run(step, "pwd", [])?.trim().clone()
