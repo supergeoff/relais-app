@@ -39,9 +39,6 @@ pub struct Site {
     pub events: Vec<str> = []
     /// What the voice server is to hear.
     pub utterance: Option<str> = .None
-    /// Ping the voice link at each tick. Only the bench's own test sets it: `call/socket.blood` gives TLS a
-    /// blocking socket, so its reads end only when the server says something and its commands wait until then.
-    pub voice_pings: bool = false
     priv renewals: u64 = 0
 }
 

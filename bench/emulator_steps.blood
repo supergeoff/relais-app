@@ -72,7 +72,9 @@ priv fn sign_in(run: Run, site: std.sync.Mutex<Site>)
     fill_field(server_address(run))?
     tap("Se connecter")?
     approve(site)?
-    // The browser may still be in front.
+    // The browser is in front, in the task of the app.
+    let _ = shell("am force-stop org.chromium.webview_shell")?
+    pause(1000)
     open_page("ACCOUNT")?
     let _ = wait_for("Se déconnecter")?
 }

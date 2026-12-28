@@ -157,7 +157,6 @@ pub fn serve_voice(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { st
             heard += 1
             r.hear("item-$heard", .Some(said.clone()))
         }
-        if opened && site.with({ mut s => s.voice_pings }) { send_frame(mut sock, 9, std.bytes.of_str(""))? }
         // The received commands are not read again.
         r.received.clear()
         if flush(mut sock, mut r)? || got.over { return }

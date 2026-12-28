@@ -138,7 +138,7 @@ fn tried(dir: str)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let site = std.sync.Mutex.new(Site { voice_pings: true })
+    let site = std.sync.Mutex.new(Site {})
     scope {
         let serving = fork { serve_site(listener, certs, site) }
         let outcome: Option<()> = try account_part("https://127.0.0.1:$port", site)
@@ -148,7 +148,7 @@ fn tried(dir: str)
     let _ = std.sync.Mutex.into_inner(move site)
 }
 
-test "the app's clients sign in, receive a signal and hold a call over TLS" {
+test "the app's clients sign in, receive a signal, and hold over TLS a call that speaks while the server is silent" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.SystemFs,
         std.sys.SystemProcess, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.TlsRoots.Test, http.DnsLookup,
