@@ -29,7 +29,7 @@ pub fn remote(args: Vec<str>) needs { Machine } fails { Failed } {
     let _ = run(step, "ssh", [HOST, "cd ~/$FAR && $clean && tar -xf .sources.tar && rm .sources.tar"])?
 
     let words = std.text.join(args.map({ a => quoted(a) }), " ")
-    let tools = "export ANDROID_HOME=\"$$HOME/Android/Sdk\" PATH=\"$$HOME/.blood/bin:$$PATH\""
+    let tools = "export ANDROID_HOME=\"$$HOME/Android/Sdk\" ANDROID_NDK_HOME=\"$$HOME/Android/Sdk/ndk/27.2.12479018\" PATH=\"$$HOME/.blood/bin:$$PATH\""
     let _ = run(step, "ssh", [HOST, "cd ~/$FAR && $tools && ~/.local/bin/mise exec -- blood run tools.main -- $words"], "", true)?
     if args[0] == "apk" {
         let _ = run(step, "scp", ["-q", "$HOST:$FAR/$APK", APK])?
