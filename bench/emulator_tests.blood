@@ -40,6 +40,15 @@ test "the tree of Compose and the tree of `ui` give the same entries" {
     assert screen[1].x == 100 && screen[1].y == 200
 }
 
+test "a text drawn twice is seen, and a switch is not its title" {
+    let twice = dumped([node("Button", "", "", "clickable=\"true\"", "${plain("Corriger")}${plain("Corriger")}")])
+    assert lines_of(screen_of(twice, APP)) == ["[ ] Corriger / Corriger"]
+    let page = dumped([plain("Garder la liaison"), node("Switch", "", "Garder la liaison", "checkable=\"true\" checked=\"true\" clickable=\"true\"", "")])
+    let screen = screen_of(page, APP)
+    assert find_element(screen, "Garder la liaison") == .Some(0)
+    assert find_switch(screen, "Garder la liaison") == .Some((1, true))
+}
+
 test "an empty field is the same in both trees" {
     let compose = dumped([node("EditText", "https://chat.exemple.fr", "", "clickable=\"true\"", plain("Adresse d'Open WebUI"))])
     let drawn = dumped([node("EditText", "Adresse d'Open WebUI", "", "clickable=\"true\"", "")])

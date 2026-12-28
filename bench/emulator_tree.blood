@@ -181,9 +181,10 @@ priv fn texts_of(t: Tag, mut into: Vec<str>) {
     }
 }
 
-/// Without a first text that only says again the following ones.
-priv fn without_name(move texts: Vec<str>) -> Vec<str> {
-    if texts.len() < 2 { return texts }
+/// Without the name of the element itself, the first text, when it only says again the texts under it. A text drawn
+/// twice stays twice.
+priv fn without_name(t: Tag, move texts: Vec<str>) -> Vec<str> {
+    if texts.len() < 2 || !attr(t, "text").is_empty() || attr(t, "content-desc").is_empty() { return texts }
     let rest = texts[1..].to_vec()
     if std.text.join(rest, " ") == texts[0] { rest } else { texts }
 }
@@ -210,7 +211,7 @@ priv fn walk(t: Tag, package: str, group: str, mut out: Vec<Element>) {
     if ours && touchable(t) {
         let texts: Vec<str> = []
         texts_of(t, mut texts)
-        let label = std.text.join(without_name(move texts), " / ")
+        let label = std.text.join(without_name(t, move texts), " / ")
         if attr(t, "checkable") == "true" && !group.is_empty() && !label.starts_with("$group, ") { label = "$group, $label" }
         let state = if attr(t, "checkable") != "true" { "[ ]" } else if attr(t, "checked") == "true" { "(x)" } else { "( )" }
         let off = if attr(t, "enabled") == "false" { " (inactif)" } else { "" }
@@ -256,6 +257,15 @@ pub fn screen_of(dump: str, package: str) -> Vec<Element> {
         kept.push(Element { label: all[i].label.clone(), line: all[i].line.clone(), field: all[i].field, x: all[i].x, y: all[i].y })
     }
     kept
+}
+
+/// The switch named `wanted`, and whether it is on. Its title, which has the same name, is not it.
+pub fn find_switch(screen: Vec<Element>, wanted: str) -> Option<(u64, bool)> {
+    for i in 0..screen.len() {
+        if screen[i].line == "(x) $wanted" { return .Some((i, true)) }
+        if screen[i].line == "( ) $wanted" { return .Some((i, false)) }
+    }
+    .None
 }
 
 /// The element named `wanted`: the whole label, then its first text, then a part of it.

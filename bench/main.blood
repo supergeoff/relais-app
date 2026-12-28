@@ -157,6 +157,14 @@ fn scenario_files(prefix: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.
 fn replay(w: Wires, prefix: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let tally = Tally {}
     for file in scenario_files(prefix)? { replay_file(w, file, mut tally)? }
+    for entry in std.sys.Fs.list("$DIR/recordings")? {
+        if !entry.name.ends_with(".txt") || !entry.name.starts_with(prefix) { continue }
+        if !std.sys.Fs.exists("$DIR/scenarios/${entry.name[0..entry.name.len() - 4]}.jsonl")? {
+            tally.files += 1
+            tally.bad_files += 1
+            say("échec ${entry.name} : enregistrement sans scénario")?
+        }
+    }
     say("total : ${tally.cases - tally.bad_cases} cas sur ${tally.cases}, ${tally.files - tally.bad_files} fichiers sur ${tally.files}")?
     if tally.files > 0 && tally.bad_cases == 0 && tally.bad_files == 0 { 0 } else { 1 }
 }

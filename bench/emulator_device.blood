@@ -141,6 +141,16 @@ pub fn tap(wanted: str) needs { std.sys.Process, std.sys.Clock } fails { Broken 
     tap_at(screen[at].x, screen[at].y)?
 }
 
+/// Touches the switch `wanted`, which must change.
+pub fn flip(wanted: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
+    let _ = wait_for(wanted)?
+    let screen = settled()?
+    let .Some((at, before)) = find_switch(screen, wanted) else { fail Broken { what: "pas d'interrupteur « $wanted »" } }
+    tap_at(screen[at].x, screen[at].y)?
+    let .Some((_, after)) = find_switch(settled()?, wanted) else { fail Broken { what: "l'interrupteur « $wanted » a disparu" } }
+    if after == before { fail Broken { what: "l'interrupteur « $wanted » n'a pas changé" } }
+}
+
 /// Types `text` in the only field of the screen. `text` has no space nor quote.
 pub fn fill_field(text: str) needs { std.sys.Process, std.sys.Clock } fails { Broken } {
     for e in settled()? {

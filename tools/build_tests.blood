@@ -84,10 +84,19 @@ priv layer Commands(ran: std.sync.Shared<std.sync.Mutex<Vec<str>>>, broken: str)
 /// The status of these words and the commands that they run, in order.
 priv fn ran(words: Vec<str>, broken: str) -> (u8, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    // The folders that `mkdir`, which does not run here, would have made.
+    for dir in ["build", "build/apk", "build/apk/classes", "build/apk/classes/top", "build/apk/classes/top/supergeoff", "build/apk/classes/top/supergeoff/relais"] { assert made(dir) }
     let status = provide { std.sys.Process = Commands(log, broken) } { command(words) }
     let all = std.sync.Shared.with_mutex(log, { all => all.clone() })
     std.sync.Shared.release_mutex(move log)
     (status, all)
+}
+
+priv fn made(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir(dir)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn place(all: Vec<str>, what: str) -> i64 {
@@ -122,7 +131,7 @@ test "O-001 O-002 the APK comes after the tests and the static check, and is sho
     }
 }
 
-test "O-006 what the APK is" {
+test "A-001 O-006 what the APK is" {
     provide { std.sys.Host } {
         let (_, all) = ran(["apk"], "")
         let link = all[place(all, "aapt2 link").to_u64()].clone()

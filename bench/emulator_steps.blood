@@ -129,7 +129,7 @@ pub fn screens_step(mut run: Run, apk: str, site: std.sync.Mutex<Site>)
     visit(mut run, "Diagnostic", "diagnostic")?
     visit(mut run, "Aide", "aide")?
     visit(mut run, "Badge", "badge")?
-    tap("Garder la liaison")?
+    flip("Garder la liaison")?
     capture(mut run, "badge, liaison coupée")?
     run.lines.push("== préférences ==")
     for line in pref_lines(read_prefs()?) { run.lines.push(line.clone()) }

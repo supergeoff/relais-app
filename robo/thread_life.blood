@@ -9,7 +9,9 @@ pub fn thread_alarm(env: u64, _this: u64) {
         provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live } { try {
             until("moteur") { => droid.scoped() { app.context(engine).app != droid.NULL } }
             std.sys.Clock.sleep(std.time.millis(1500))
-            alarm_rang(env, 0, 0, 0)
+            let alarm = droid.Java.make("top/supergeoff/relais/AlarmReceiver()", [])?
+            droid.unit(alarm, "android/content/BroadcastReceiver.onReceive(Landroid/content/Context;Landroid/content/Intent;)V",
+                [.Obj { o: droid.Java.app() }, .Obj { o: droid.NULL }])?
             let lock = droid.Java.static_call("org/robolectric/shadows/ShadowPowerManager.getLatestWakeLock()Landroid/os/PowerManager$$WakeLock;", [])?.as_obj()
             assert !lock.is_null()
             assert held(lock)?
