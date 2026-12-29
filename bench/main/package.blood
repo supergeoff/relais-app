@@ -1,0 +1,8 @@
+/// The program that replays the scenarios of `bench`.
+Package {
+    name: "bench.main"
+    entry: "bench.main.main"
+    deps: [
+        Dep { name: "bench", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

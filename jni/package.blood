@@ -1,4 +1,4 @@
-/// The official package `jni` of Blood 0.0.25, completed.
+/// The official package `jni` of Blood 0.0.26, completed.
 Package {
     name: "jni"
     deps: []
