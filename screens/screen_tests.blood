@@ -385,6 +385,31 @@ test "A-276 the screen reader gets the page, and writes in the field" {
     }
 }
 
+/// `BloodView` holds the reader while the page moves, then asks for the page without a frame in between.
+test "A-276 the screen reader gets the page again as soon as a motion ends" {
+    provide { ui.WindowHost } {
+        let s = started(signed_out())
+        let none: [u8; 0] = []
+        let _ = send(mut s, event(ui.android.EV_ACCESS, 1))
+        let _ = tick(mut s)
+        let _ = send(mut s, event(ui.android.EV_ACCESS, 1, 1, 1u32))
+        s.show(sample(.Help), false)
+        let _ = tick(mut s)
+        assert s.reader(mut none) == 0u64
+        let _ = send(mut s, event(ui.android.EV_ACCESS, 1, 0, 1u32))
+        let seen = Vec.filled(s.reader(mut none), 0u8)
+        assert seen.len() > 0u64
+        let _ = s.reader(mut seen)
+        let _ = tick(mut s)
+        let drawn = Vec.filled(s.reader(mut none), 0u8)
+        let _ = s.reader(mut drawn)
+        assert seen == drawn
+        let _ = send(mut s, event(ui.android.EV_ACCESS))
+        let _ = tick(mut s)
+        assert s.reader(mut none) == 0u64
+    }
+}
+
 test "A-233 the messages of a page are listed in order, the state of the trial too" {
     assert screens.said(sample(.Home)) == []
     assert screens.said(sample(.Help)) == []
