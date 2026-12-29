@@ -24,3 +24,14 @@ pub fn view_editor(_env: u64, _class: u64, _token: i64) -> u64 { 0 }
 
 @export("Java_org_bloodlang_ui_BloodView_save")
 pub fn view_save(_env: u64, _class: u64, _token: i64) -> u64 { 0 }
+
+/// No frame drawn yet.
+@export("Java_org_bloodlang_ui_BloodView_lastFrameWaitNs")
+pub fn view_wait(_env: u64, _class: u64, _token: i64) -> i64 { -1 }
+
+/// Nothing reported, as for an app that answers with `Surface.requests`.
+@export("Java_org_bloodlang_ui_BloodView_nextWakeDelayNs")
+pub fn view_wake(_env: u64, _class: u64, _token: i64) -> i64 { -2 }
+
+@export("Java_org_bloodlang_ui_BloodView_frameRateHint")
+pub fn view_rate(_env: u64, _class: u64, _token: i64) -> i64 { -1 }
