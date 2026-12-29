@@ -12,6 +12,9 @@ Package {
         Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "droid", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
     ]
+    test_deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
     ffi: Ffi {
         symbols: ["@indirect"]
     }

@@ -202,10 +202,3 @@ fn run_command(w: Wires, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         }
     }
 }
-
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let args = std.os.args()
-    provide { std.tasks.PoolTasks } {
-        if args.len() > 0 && args[0] == "emulator" { emulator_command(args.slice(1, args.len())) } else { with_workers(args) }
-    }
-}

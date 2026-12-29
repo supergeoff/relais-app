@@ -177,8 +177,10 @@ pub fn Screen.event(mut s: screens.Screen, handle: u64, ev: ui.engine.HostEvent,
         restyle(mut s.shown)
         s.surface.inner.window.invalidate()
     } else if ev.kind == ui.android.EV_ACCESS {
-        s.reading = s.surface.reader_enabled(ev)
+        // `b` holds the reader while the page moves. When the hold ends, the view asks for the page before any frame.
+        s.reading = s.surface.reader_enabled(ev) && ev.b == 0
         s.reader.clear()
+        if s.reading && ev.mods != 0u32 { s.reader = s.surface.project_reader([]) }
     } else if ev.kind == ui.android.EV_ACCESS_ACTION {
         reader_action(mut s, ev, text)
     } else if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_SUBMIT {

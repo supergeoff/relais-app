@@ -1,0 +1,10 @@
+/// The program of the bench. It has its own package because `robo` depends on `bench`, and Blood gives its services
+/// only to the `main` of a package that no other one depends on.
+namespace bench.main
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        if args.len() > 0 && args[0] == "emulator" { bench.emulator_command(args.slice(1, args.len())) } else { bench.with_workers(args) }
+    }
+}

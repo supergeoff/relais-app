@@ -148,5 +148,10 @@ pub fn robolectric(only: str) needs { Machine } fails { Failed } {
             failed = true
         }
     }
+    // Nor does JUnit see a thread that dies on its own, such as the one of the view.
+    if said.contains("Exception in thread ") {
+        complain("Un fil s'est arrêté sur une exception.")
+        failed = true
+    }
     if failed { fail Failed { step } }
 }

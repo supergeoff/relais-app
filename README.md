@@ -16,7 +16,7 @@ Le badge doit avoir le firmware de son firmware en version 1.0.0 ou plus récent
 
 ## Contenu du dépôt
 
-L'application est écrite en [Blood](https://github.com/anomalyco/blood), version 0.0.25.
+L'application est écrite en [Blood](https://github.com/anomalyco/blood), version 0.0.26.
 
 | Dossier | Contenu |
 | --- | --- |
@@ -53,7 +53,7 @@ Télécharger `relais-<version>.apk` depuis la [page des releases](../../release
 
 ## Compiler
 
-Il faut Blood 0.0.25, un JDK 17, le SDK Android 35 (`ANDROID_HOME`), le NDK 27.2.12479018 (`ANDROID_NDK_HOME`), et les commandes `git`, `zip`, `curl` et `openssl`.
+Il faut Blood 0.0.26, un JDK 17, le SDK Android 35 (`ANDROID_HOME`), le NDK 27.2.12479018 (`ANDROID_NDK_HOME`), et les commandes `git`, `zip`, `curl` et `openssl`. `tools.main` lance le `blood` par défaut de la machine, sans lire la version du dépôt : `blood toolchain default 0.0.26` le règle.
 
 ```sh
 blood test                            # tests
