@@ -1,0 +1,823 @@
+/// The Bluetooth link with one badge: associations, cancellations, forget, service stops and the callbacks of
+/// Android, late or doubled, explored in every order against the real [Link.step].
+///
+/// Assumed: each started operation ends, time advances, the pairing table of Android changes as soon as it is
+/// asked (only the broadcast is late), and a broadcast can still arrive after the service was started again.
+namespace droid.ble
+
+// The rules, as bits.
+const ONE: u8 = 1
+const OLD: u8 = 2
+const ATTEMPT: u8 = 4
+const FORGOTTEN: u8 = 8
+const CANCELLED: u8 = 16
+
+/// A broadcast on its way: 0 none, 1 of the attempt under way, 2 of an ended one, 3 a second copy.
+@derive(Copy, Eq, Hash)
+struct Ble {
+    // What is seen of the phone.
+    alive: bool = false
+    opened: u8 = 0
+    open: u8 = 0
+    live: u8 = 0
+    connected: bool = false
+    setup: bool = false
+    ready: bool = false
+    scanning: bool = false
+    unbonding: bool = false
+    associating: bool = false
+    retry: bool = false
+    saved: bool = true
+    repair: bool = false
+    // Android: 0 no pairing, 1 pairing, 2 paired, and what it still has to say.
+    pairing: u8 = 2
+    pairing_old: bool = false
+    none_old: u8 = 0
+    none_new: u8 = 0
+    bonded: u8 = 0
+    key: u8 = 0
+    // What the user did.
+    assocs: u8 = 0
+    stops: u8 = 0
+    keyed: bool = false
+    cancelled: bool = false
+    forgotten: bool = false
+    broken: u8 = 0
+}
+
+@derive(Copy, Eq)
+enum Kind { Up, Down, Written }
+
+@derive(Copy, Eq)
+enum Act {
+    Start
+    Stop
+    Associate
+    Cancel
+    Forget
+    Found
+    /// Android reports the current link connected.
+    Up
+    /// The services are found and both subscriptions written.
+    Subscribed
+    Down
+    Retry
+    /// The delay of the association expires.
+    Expire
+    PairingEnds { ok: bool }
+    LosesKey
+    /// `again`: Android will say it a second time.
+    Unbonded { again: bool }
+    Bonded { again: bool }
+    KeyGone { again: bool }
+    /// A callback of a link that is closed.
+    Old { number: u8, kind: Kind }
+}
+
+@derive(Copy, Eq)
+enum Slip { None, KeepsOldLink, NoNumberCheck, KeepsBadge, CancelKeepsAttempt }
+
+@derive(Copy)
+struct BleModel {
+    rules: u8 = 31
+    slip: Slip = Slip.None
+    links: u8 = 3
+    assocs: u8 = 2
+    /// False when Android says nothing of an attempt once it has ended.
+    stale: bool = true
+    /// False when Android says each broadcast once.
+    doubles: bool = true
+    /// False to compare a wrong model with the phone past its first broken rule.
+    judged: bool = true
+}
+
+fn shut(mut s: Ble) {
+    if s.live != 0 { s.open -= 1 }
+    s.live = 0
+    s.connected = false
+    s.setup = false
+    s.ready = false
+}
+
+fn join(mut s: Ble) {
+    s.opened += 1
+    s.open += 1
+    s.live = s.opened
+}
+
+/// What Android still has to say now belongs to an ended attempt.
+fn ended(mut s: Ble) {
+    if s.none_new != 0 {
+        s.none_old = 2
+        s.none_new = 0
+    }
+    if s.bonded == 1 { s.bonded = 2 }
+    if s.key == 1 { s.key = 2 }
+    if s.pairing == 1 { s.pairing_old = true }
+}
+
+fn waits_badge(mut s: Ble) {
+    if s.associating || s.live != 0 { return }
+    s.retry = false
+    if s.saved && !s.repair { join(mut s) }
+}
+
+fn halt(mut s: Ble) {
+    s.associating = false
+    s.unbonding = false
+    s.scanning = false
+    s.retry = false
+    shut(mut s)
+    ended(mut s)
+}
+
+fn gives_up(mut s: Ble) {
+    s.scanning = false
+    s.associating = false
+    s.unbonding = false
+    shut(mut s)
+    ended(mut s)
+    if s.saved && !s.repair { s.retry = true }
+}
+
+/// The pairing is refused or lost.
+fn lost(mut s: Ble) {
+    if s.live == 0 { return }
+    if s.associating {
+        gives_up(mut s)
+    } else {
+        s.repair = true
+        s.unbonding = false
+        s.retry = false
+        shut(mut s)
+        ended(mut s)
+    }
+}
+
+fn spare(state: u8, again: bool) -> bool { state != 0 && (!again || state != 3) }
+
+fn current_none(s: Ble) -> u8 { if s.none_old != 0 { s.none_old } else { s.none_new } }
+
+fn said(m: BleModel, state: u8) -> bool { m.stale || state == 1 }
+
+fn enabled(m: BleModel, s: Ble, a: Act) -> bool {
+    match a {
+        .Start => !s.alive && s.stops < 2
+        .Stop => s.alive && s.stops < 1
+        .Associate => !s.associating && s.assocs < m.assocs
+        .Cancel => s.associating
+        .Forget => s.saved
+        .Found => s.scanning
+        .Up => s.live != 0 && !s.connected
+        .Subscribed => s.setup && !s.ready
+        .Down => s.live != 0
+        .Retry => s.retry
+        .Expire => s.associating
+        .PairingEnds { .. } => s.pairing == 1
+        .LosesKey => s.connected && s.pairing == 2 && !s.keyed
+        .Unbonded { again } => (m.doubles || !again) && spare(current_none(s), again) && said(m, current_none(s))
+        .Bonded { again } => (m.doubles || !again) && spare(s.bonded, again) && said(m, s.bonded)
+        .KeyGone { again } => (m.doubles || !again) && spare(s.key, again) && said(m, s.key)
+        .Old { number, .. } => number <= s.opened && number != s.live
+    }
+}
+
+fn plays(m: BleModel, before: Ble, a: Act) -> Ble {
+    let s = before
+    match a {
+        .Start => {
+            s.alive = true
+            waits_badge(mut s)
+        }
+        .Stop => {
+            s.stops += 1
+            s.alive = false
+            halt(mut s)
+        }
+        .Associate => {
+            s.alive = true
+            s.assocs += 1
+            if m.slip is .KeepsOldLink { s.live = 0 }
+            halt(mut s)
+            s.associating = true
+            s.scanning = true
+            s.cancelled = false
+            s.forgotten = false
+        }
+        .Cancel => {
+            s.cancelled = true
+            if !(m.slip is .CancelKeepsAttempt) {
+                halt(mut s)
+                waits_badge(mut s)
+            }
+        }
+        .Forget => {
+            if !(m.slip is .KeepsBadge) {
+                s.saved = false
+                s.repair = false
+            }
+            s.forgotten = true
+            if s.alive { halt(mut s) }
+            ended(mut s)
+            if s.pairing == 2 {
+                s.pairing = 0
+                s.none_old = 2
+            }
+            if m.slip is .KeepsBadge && s.alive { waits_badge(mut s) }
+        }
+        .Found => {
+            s.scanning = false
+            if s.pairing == 2 {
+                s.unbonding = true
+                s.pairing = 0
+                s.none_new = 1
+            } else {
+                join(mut s)
+            }
+        }
+        .Up => {
+            s.connected = true
+            s.retry = false
+            if s.pairing == 2 {
+                s.setup = true
+            } else if !s.associating {
+                lost(mut s)
+            } else if s.pairing == 0 {
+                s.pairing = 1
+                s.pairing_old = false
+            }
+        }
+        .Subscribed => {
+            s.ready = true
+            if s.associating {
+                s.saved = true
+                s.repair = false
+                s.associating = false
+            }
+        }
+        .Down => {
+            if s.associating {
+                gives_up(mut s)
+            } else {
+                shut(mut s)
+                s.retry = true
+            }
+        }
+        .Retry => {
+            s.retry = false
+            waits_badge(mut s)
+        }
+        .Expire => gives_up(mut s)
+        .PairingEnds { ok } => {
+            s.pairing = if ok { 2 } else { 0 }
+            let state: u8 = if s.pairing_old { 2 } else { 1 }
+            if ok {
+                s.bonded = state
+            } else if s.pairing_old {
+                s.none_old = 2
+            } else {
+                s.none_new = 1
+            }
+            s.pairing_old = false
+        }
+        .LosesKey => {
+            s.keyed = true
+            s.key = 1
+        }
+        .Unbonded { again } => {
+            if s.none_old != 0 {
+                s.none_old = if again { 3 } else { 0 }
+            } else {
+                s.none_new = 0
+                if again { s.none_old = 3 }
+            }
+            if s.unbonding {
+                s.unbonding = false
+                join(mut s)
+            } else {
+                lost(mut s)
+            }
+        }
+        .Bonded { again } => {
+            s.bonded = if again { 3 } else { 0 }
+            if !s.unbonding && s.connected { s.setup = true }
+        }
+        .KeyGone { again } => {
+            s.key = if again { 3 } else { 0 }
+            if !s.unbonding { lost(mut s) }
+        }
+        .Old { kind, .. } => {
+            if m.slip is .NoNumberCheck && kind == .Down && s.live != 0 {
+                shut(mut s)
+                s.retry = true
+            }
+        }
+    }
+    s
+}
+
+/// The callback that `a` delivers belongs to a closed link or to an ended attempt.
+fn is_old(s: Ble, a: Act) -> bool {
+    match a {
+        .Old { .. } => true
+        .Unbonded { .. } => current_none(s) >= 2
+        .Bonded { .. } => s.bonded >= 2
+        .KeyGone { .. } => s.key >= 2
+        _ => false
+    }
+}
+
+fn changed(b: Ble, s: Ble) -> bool {
+    b.live != s.live || b.opened != s.opened || b.connected != s.connected || b.setup != s.setup || b.ready != s.ready
+        || b.scanning != s.scanning || b.unbonding != s.unbonding || b.associating != s.associating
+        || b.retry != s.retry || b.saved != s.saved || b.repair != s.repair
+}
+
+/// The rules, judged on what is seen and on what the user did.
+fn judge(before: Ble, a: Act, s: Ble) -> u8 {
+    let broken: u8 = 0
+    if s.open > 1 { broken |= ONE }
+    if is_old(before, a) && changed(before, s) { broken |= OLD }
+    if is_old(before, a) && before.associating && !s.associating { broken |= ATTEMPT }
+    if s.forgotten && (s.saved || s.opened > before.opened) { broken |= FORGOTTEN }
+    if s.cancelled && ((!before.saved && s.saved) || (before.repair && !s.repair && s.saved)) { broken |= CANCELLED }
+    broken
+}
+
+fn all_acts(s: Ble) -> Vec<Act> {
+    let all: Vec<Act> = [
+        .Start, .Stop, .Associate, .Cancel, .Forget, .Found, .Up, .Subscribed, .Down, .Retry, .Expire,
+        .PairingEnds { ok: true }, .PairingEnds { ok: false }, .LosesKey,
+    ]
+    for again in [false, true] {
+        all.push(.Unbonded { again })
+        all.push(.Bonded { again })
+        all.push(.KeyGone { again })
+    }
+    for number in 1u8..s.opened + 1 {
+        for kind in [Kind.Up, Kind.Down, Kind.Written] {
+            all.push(.Old { number, kind })
+        }
+    }
+    all
+}
+
+impl verify.Model<Ble, Act> for BleModel {
+    fn init(_m: Self, mut out: Vec<Ble>) { out.push(Ble {}) }
+    fn actions(m: Self, s: Ble, mut out: Vec<Act>) {
+        if s.broken != 0 { return }
+        for a in all_acts(s) {
+            if enabled(m, s, a) && plays(m, s, a).opened <= m.links { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Ble, a: Act) -> Option<Ble> {
+        if !enabled(m, s, a) { return .None }
+        let after = plays(m, s, a)
+        if after.opened > m.links { return .None }
+        after.broken = if m.judged { judge(s, a, after) & m.rules } else { 0 }
+        .Some(after)
+    }
+    fn check(_m: Self, s: Ble, mut broken: Vec<verify.FailureId>) {
+        let names: Vec<(u8, str)> = [
+            (ONE, "4a-one"), (OLD, "4a-old"), (ATTEMPT, "4a-attempt"), (FORGOTTEN, "4b"), (CANCELLED, "4c"),
+        ]
+        for rule in names {
+            if (s.broken & rule.0) != 0 { broken.push(verify.FailureId.invariant(rule.1, .Custom("rule"))) }
+        }
+    }
+}
+
+impl verify.Named<Act> for BleModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Start => "service start"
+            .Stop => "service stop"
+            .Associate => "associate"
+            .Cancel => "cancel"
+            .Forget => "forget"
+            .Found => "badge found"
+            .Up => "connected"
+            .Subscribed => "subscribed"
+            .Down => "disconnected"
+            .Retry => "retry"
+            .Expire => "delay expired"
+            .PairingEnds { ok } => if ok { "paired" } else { "pairing refused" }
+            .LosesKey => "key lost"
+            .Unbonded { again } => if again { "BOND_NONE, twice" } else { "BOND_NONE" }
+            .Bonded { again } => if again { "BOND_BONDED, twice" } else { "BOND_BONDED" }
+            .KeyGone { again } => if again { "KEY_MISSING, twice" } else { "KEY_MISSING" }
+            .Old { number, kind } => "old link $number ${match kind { .Up => "connected", .Down => "disconnected", .Written => "written" }}"
+        }
+    }
+}
+
+fn ble(m: BleModel) -> verify.Spec<BleModel, Ble, Act, verify.Exact<BleModel, Ble>> {
+    verify.spec<BleModel, Ble, Act>(m)
+}
+
+// The real code.
+
+service Air {
+    fn seed(pairing: u8, connects: u64);
+    fn pairing() -> u8;
+    fn calls() -> Vec<str>;
+}
+
+struct Sky {
+    pairing: u8 = 0
+    connects: u64 = 0
+    scans: u64 = 0
+    calls: Vec<str> = []
+}
+
+priv layer ModelRadio: Radio, Air {
+    let state: std.sync.Mutex<Sky> = std.sync.Mutex.new(Sky {})
+
+    fn allowed() -> bool { true }
+    fn may_scan() -> bool { true }
+    fn enabled() -> bool { true }
+    fn watch() {}
+    fn unwatch() {}
+    fn start_scan() -> Option<u64> {
+        state.with({ (mut w: Sky) -> Option<u64> =>
+            w.scans += 1
+            .Some(100 + w.scans)
+        })
+    }
+    fn stop_scan(scan: u64) {}
+    fn drop_scan(scan: u64) {}
+    fn connect(address: str, device: u64, auto: bool) -> Option<u64> {
+        state.with({ (mut w: Sky) -> Option<u64> =>
+            w.connects += 1
+            w.calls.push("connect")
+            .Some(w.connects)
+        })
+    }
+    fn close(connection: u64) { state.with({ (mut w: Sky) -> () => w.calls.push("close") }) }
+    fn release_device(device: u64) {}
+    fn bonded(address: str) -> bool { state.with({ (mut w: Sky) -> bool => w.pairing == 2 }) }
+    fn bond_state(address: str, device: u64) -> i32 { state.with({ (mut w: Sky) -> i32 => 10 + w.pairing.to_i32() }) }
+    fn create_bond(address: str, device: u64) -> bool {
+        state.with({ (mut w: Sky) -> bool =>
+            w.pairing = 1
+            true
+        })
+    }
+    fn remove_bond(address: str) -> bool {
+        state.with({ (mut w: Sky) -> bool =>
+            w.pairing = 0
+            true
+        })
+    }
+    fn request_mtu(connection: u64, mtu: i32) -> bool { true }
+    fn fast(connection: u64) {}
+    fn discover(connection: u64) -> bool { true }
+    fn has(connection: u64, uuid: str) -> bool { true }
+    fn subscribe(connection: u64, uuid: str) -> bool { true }
+    fn write(connection: u64, uuid: str, bytes: Vec<u8>, response: bool) -> bool { true }
+    fn hold(lock: Lock, ms: i64) {}
+    fn release(lock: Lock) {}
+    fn log(line: str) {}
+
+    fn seed(pairing: u8, connects: u64) {
+        state.with({ (mut w: Sky) -> () =>
+            w.pairing = pairing
+            w.connects = connects
+        })
+    }
+    fn pairing() -> u8 { state.with({ (mut w: Sky) -> u8 => w.pairing }) }
+    fn calls() -> Vec<str> { state.with({ (mut w: Sky) -> Vec<str> => std.mem.take(mut w.calls) }) }
+}
+
+struct BlePhone {
+    l: Link
+    seen: Ble = Ble {}
+    model: BleModel = BleModel {}
+    /// False to leave the badge in the settings on forget, as a service that would not clear it.
+    clears: bool = true
+}
+
+fn send(mut l: Link, move event: Event) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    l.step(move event, 1000, mut out)
+    for item in out {
+        if item is .Post { id } { send(mut l, .Posted { id }) }
+    }
+}
+
+fn act_ble(mut p: BlePhone, a: Act, before: Ble) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    let now: i64 = 1000
+    let live = before.live.to_u64()
+    match a {
+        .Start => {
+            p.l = Link.new(p.l.last_number())
+            p.l.open(now, mut out)
+        }
+        .Stop => p.l.destroy(now, mut out)
+        .Associate => {
+            if !before.alive { p.l = Link.new(p.l.last_number()) }
+            p.l.request_association(now, mut out)
+        }
+        .Cancel => p.l.cancel_association(now, mut out)
+        .Forget => {
+            // As `forget` of app/service.blood: the settings first, then the link, or Android without a service.
+            if p.clears {
+                core.set(.Badge { address: .None })
+                core.set(.NeedsRepair { needed: false })
+            }
+            if before.alive {
+                p.l.forget(BADGE, now, mut out)
+            } else {
+                let _ = unpair(BADGE)
+            }
+        }
+        .Found => {
+            let scan = p.l.scan ?? 0
+            send(mut p.l, .Found { scan, address: BADGE, device: 7 })
+        }
+        .Up => send(mut p.l, .Connection { connection: live, status: 0, state: 2 })
+        .Subscribed => {
+            send(mut p.l, .Mtu { connection: live, mtu: 247, status: 0 })
+            send(mut p.l, .Services { connection: live, status: 0 })
+            send(mut p.l, .Written { connection: live, status: 0 })
+            send(mut p.l, .Written { connection: live, status: 0 })
+        }
+        .Down => send(mut p.l, .Connection { connection: live, status: 8, state: 0 })
+        .Retry => {
+            let id = p.l.retry ?? 0
+            send(mut p.l, .Timer { id })
+        }
+        .Expire => {
+            let id = p.l.scan_timer ?? (p.l.bond_timer ?? 0)
+            send(mut p.l, .Timer { id })
+        }
+        // Android alone: the phone hears of it by a broadcast.
+        .PairingEnds { .. } | .LosesKey => ()
+        .Unbonded { .. } => send(mut p.l, .BondState { address: BADGE, state: 10 })
+        .Bonded { .. } => send(mut p.l, .BondState { address: BADGE, state: 12 })
+        .KeyGone { .. } => send(mut p.l, .KeyMissing { address: BADGE })
+        .Old { number, kind } => {
+            let connection = number.to_u64()
+            match kind {
+                .Up => send(mut p.l, .Connection { connection, status: 0, state: 2 })
+                .Down => send(mut p.l, .Connection { connection, status: 8, state: 0 })
+                .Written => {
+                    send(mut p.l, .Mtu { connection, mtu: 247, status: 0 })
+                    send(mut p.l, .Services { connection, status: 0 })
+                    send(mut p.l, .Written { connection, status: 0 })
+                }
+            }
+        }
+    }
+    for item in out {
+        if item is .Post { id } { send(mut p.l, .Posted { id }) }
+    }
+}
+
+impl verify.Sut<Ble, Act> for BlePhone {
+    fn reset(mut sut: Self) {
+        provide { ModelRadio, MemoryPrefs } { sut.l = Link.new() }
+        sut.seen = Ble {}
+    }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        let before = sut.seen
+        // What Android still has to say and what the user did come from the model, the rest from the link.
+        let after = plays(sut.model, before, a)
+        provide { ModelRadio, MemoryPrefs } {
+            // Android's own moves change its pairing before the link hears of them.
+            let pairing = if a is .PairingEnds { .. } { after.pairing } else { before.pairing }
+            Air.seed(pairing, before.opened.to_u64())
+            if before.saved { saved() }
+            core.set(.NeedsRepair { needed: before.repair })
+            act_ble(mut sut, a, before)
+            let open = before.open
+            let opened = before.opened
+            for call in Air.calls() {
+                if call == "connect" {
+                    open += 1
+                    opened += 1
+                } else {
+                    open -= 1
+                }
+            }
+            let settings = core.Settings.read()
+            after.open = open
+            after.opened = opened
+            after.saved = settings.badge.is_some()
+            after.repair = settings.needs_repair
+            after.pairing = Air.pairing()
+        }
+        after.alive = !sut.l.destroyed && (before.alive || a is .Start || a is .Associate)
+        after.live = if sut.l.gatt is .Some(g) { g.id.to_u8() } else { 0 }
+        after.connected = sut.l.connected
+        after.setup = sut.l.setup_started
+        after.ready = sut.l.setup_started && sut.l.current.is_none() && sut.l.waiting.is_empty()
+        after.scanning = sut.l.scan.is_some()
+        after.unbonding = sut.l.unbonding.is_some()
+        after.associating = sut.l.associating()
+        after.retry = sut.l.retry.is_some()
+        after.broken = if sut.model.judged { judge(before, a, after) & sut.model.rules } else { 0 }
+        sut.seen = after
+    }
+    fn observe(sut: Self) -> Ble { sut.seen }
+}
+
+fn ble_phone(m: BleModel) -> BlePhone {
+    provide { ModelRadio, MemoryPrefs } {
+        BlePhone { l: Link.new(), model: m }
+    }
+}
+
+fn tried(m: BleModel) -> verify.Proof<Act> { ble(m).try_explore(.{ name: "link" }).verdict.clone() }
+
+/// The size of a proof, or the shortest way to break a rule.
+fn told_of(m: BleModel, p: verify.Proof<Act>) -> str {
+    match p {
+        .Proved { stats } => if stats is .Graph { states, edges, .. } { "proved $states states $edges edges" } else { "proved" }
+        .Violated { id, witness, .. } => {
+            let steps: Vec<str> = []
+            if witness is .Trace { steps: found, .. } {
+                for a in found { steps.push(verify.Named.action_name(m, a)) }
+            }
+            if witness is .Edge { steps: found, .. } {
+                for a in found { steps.push(verify.Named.action_name(m, a)) }
+            }
+            "${id.op}: ${std.text.join(steps, "; ")}"
+        }
+        _ => "undecided"
+    }
+}
+
+fn found_by(m: BleModel) -> str { told_of(m, tried(m)) }
+
+// The rules.
+
+@timeout(ms: 600000)
+test "4a one link, 4b and 4c hold in the whole world" {
+    let m = BleModel { rules: ONE | FORGOTTEN | CANCELLED }
+    assert found_by(m) == "proved 19734 states 227036 edges"
+}
+
+@timeout(ms: 600000)
+test "the link follows the model in the whole world" {
+    let m = BleModel { judged: false }
+    assert found_by(m) == "proved 19734 states 227036 edges"
+    let spec = ble(m)
+    let space = spec.explore(.{ name: "link" })
+    let phone = ble_phone(m)
+    spec.conform(space, mut phone, .{ name: "link" })
+}
+
+@timeout(ms: 600000)
+test "4a 4b 4c hold when Android says nothing of an ended attempt" {
+    assert found_by(BleModel { stale: false }) == "proved 12273 states 114394 edges"
+}
+
+@timeout(ms: 600000)
+test "known: 4a the shortest ways a late broadcast changes the link" {
+    assert found_by(BleModel { rules: OLD }) == "4a-old: associate; badge found; cancel; BOND_NONE"
+    assert found_by(BleModel { rules: ATTEMPT }) == "4a-attempt: associate; badge found; BOND_NONE, twice; BOND_NONE"
+    assert found_by(BleModel { rules: ATTEMPT, doubles: false }) == "4a-attempt: forget; associate; badge found; BOND_NONE"
+}
+
+@timeout(ms: 600000)
+test "the situations that matter are reached by the link" {
+    let m = BleModel { judged: false }
+    let space = ble(m).explore(.{ name: "link" })
+    let reached = verify.ReachTracker.new()
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let acts: Vec<Act> = []
+        verify.Model.actions(m, s, mut acts)
+        for a in acts {
+            let _ = reached.sometimes("an old link calls back after a new one", s.live == 2 && a is .Old { number: 1, .. })
+            let _ = reached.sometimes("a doubled broadcast arrives", (a is .Unbonded { .. } && s.none_old == 3) || (a is .KeyGone { .. } && s.key == 3))
+            let _ = reached.sometimes("cancel during pairing", a is .Cancel && s.pairing == 1)
+            let _ = reached.sometimes("forget while connected", a is .Forget && s.connected)
+            let _ = reached.sometimes("forget while connecting", a is .Forget && s.live != 0 && !s.connected)
+            let _ = reached.sometimes("the badge is associated again after forget", a is .Subscribed && s.associating && s.assocs > 0 && !s.saved && s.opened > 1)
+            let _ = reached.sometimes("an association after forget", a is .Associate && s.forgotten)
+            let _ = reached.sometimes("the service stops with a link up", a is .Stop && s.connected)
+        }
+    }
+    reached.assert_all()
+}
+
+fn slipped(name: str, m: BleModel, rule: str) -> verify.BreakVerdict {
+    verify.breaks(name, tried(m), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
+}
+
+@timeout(ms: 600000)
+test "each planted error about the link is caught" {
+    verify.assert_all_break([
+        slipped("the association keeps the old link", BleModel { rules: ONE, slip: .KeepsOldLink }, "4a-one"),
+        slipped("an old callback closes the link", BleModel { rules: OLD, slip: .NoNumberCheck, stale: false }, "4a-old"),
+        slipped("forget leaves the badge in the settings", BleModel { rules: FORGOTTEN, slip: .KeepsBadge }, "4b"),
+        slipped("a cancel keeps the association", BleModel { rules: CANCELLED, slip: .CancelKeepsAttempt }, "4c"),
+    ])
+}
+
+@timeout(ms: 600000)
+test "the link does not follow a wrong model" {
+    for slip in [Slip.KeepsOldLink, Slip.NoNumberCheck, Slip.KeepsBadge, Slip.CancelKeepsAttempt] {
+        let m = BleModel { judged: false, slip }
+        let spec = ble(m)
+        let phone = ble_phone(m)
+        assert spec.try_conform(spec.try_explore(.{ name: "wrong" }).space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+    }
+    // The right model, and a service that would leave the badge in the settings.
+    let m = BleModel { judged: false }
+    let spec = ble(m)
+    let phone = ble_phone(m)
+    phone.clears = false
+    assert spec.try_conform(spec.try_explore(.{ name: "kept" }).space, mut phone, .{ name: "kept" }) is .Violated { .. }
+}
+
+// The same on the real code.
+
+/// A badge associated again while Android still has its pairing: the link removes it and waits.
+fn found_again(mut r: Run) needs { Radio, core.Prefs } {
+    associate_link(mut r)
+    step(mut r, .Found { scan: r.l.scan ?? 0, address: BADGE, device: 7 })
+    let _ = told(mut r)
+}
+
+test "known: 4a the late BOND_NONE of a forget ends the next association of the same badge" {
+    provide { FakeRadio, MemoryPrefs } {
+        let r = new_run()
+        ready(mut r)
+        core.set(.Badge { address: .None })
+        let out: Vec<Out> = []
+        r.l.forget(BADGE, r.now, mut out)
+        tell(mut r, move out)
+        // Android has removed the pairing, and has not said it yet.
+        Rig.set_bond(10)
+        Rig.set("paired", false)
+        found_again(mut r)
+        assert r.l.associating()
+        step(mut r, .BondState { address: BADGE, state: 10 })
+        assert !r.l.associating()
+        assert told(mut r).contains("failed")
+        assert core.Settings.read().badge.is_none()
+    }
+}
+
+test "known: 4a a BOND_NONE said twice ends the association of the same badge" {
+    provide { FakeRadio, MemoryPrefs } {
+        let r = new_run()
+        saved()
+        found_again(mut r)
+        Rig.set_bond(10)
+        Rig.set("paired", false)
+        step(mut r, .BondState { address: BADGE, state: 10 })
+        assert r.l.associating()
+        step(mut r, .BondState { address: BADGE, state: 10 })
+        assert !r.l.associating()
+        assert told(mut r).contains("failed")
+    }
+}
+
+test "known: 4a a late KEY_MISSING ends the next association of the same badge" {
+    provide { FakeRadio, MemoryPrefs } {
+        let r = new_run()
+        ready(mut r)
+        step(mut r, .KeyMissing { address: BADGE })
+        Rig.set_bond(10)
+        Rig.set("paired", false)
+        found_again(mut r)
+        step(mut r, .KeyMissing { address: BADGE })
+        assert !r.l.associating()
+        assert told(mut r).contains("failed")
+    }
+}
+
+/// Allowed by the documentation (A-152, A-160): the pairing really is gone.
+test "known: a cancelled association of the saved badge leaves it to be associated again" {
+    provide { FakeRadio, MemoryPrefs } {
+        let r = new_run()
+        saved()
+        found_again(mut r)
+        Rig.set_bond(10)
+        Rig.set("paired", false)
+        cancel(mut r)
+        assert !core.Settings.read().needs_repair
+        step(mut r, .BondState { address: BADGE, state: 10 })
+        assert core.Settings.read().needs_repair
+        assert core.Settings.read().badge == .Some(BADGE)
+    }
+}
+
+test "known: 4b holds only because the service clears the badge before the link forgets it" {
+    provide { FakeRadio, MemoryPrefs } {
+        let r = new_run()
+        ready(mut r)
+        let out: Vec<Out> = []
+        r.l.forget(BADGE, r.now, mut out)
+        tell(mut r, move out)
+        let _ = Rig.calls()
+        // The badge is left in the settings: the link waits for it again.
+        open_link(mut r)
+        assert count(Rig.calls(), "connect $BADGE 0 auto") == 1
+    }
+}

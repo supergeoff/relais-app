@@ -1,0 +1,245 @@
+/// Two messages of two fragments each, with the link cut once anywhere and the callbacks of the old link coming
+/// late or twice, explored in every order against the real [Link.step] and the real reassembly.
+///
+/// Assumed: Android delivers the fragments of one link in order and without loss. A loss of exactly 64 fragments
+/// would not be seen, as their number is modulo 64: this is outside the model.
+namespace droid.ble
+
+/// Fragments 0 and 1 are the first message, 2 and 3 the second one.
+@derive(Copy, Eq, Hash)
+struct Cut {
+    link: u8 = 1
+    /// The fragment in flight when the link was cut.
+    cut_at: u8 = 0
+    next: u8 = 0
+    /// The message whose first fragment the current link holds, 0 for none.
+    held: u8 = 0
+    first: u8 = 0
+    second: u8 = 0
+    mixed: u8 = 0
+}
+
+@derive(Copy, Eq)
+enum Move {
+    Fragment
+    CutLink
+    /// A callback of the closed link: late, or said twice.
+    Late { fragment: u8 }
+}
+
+@derive(Copy)
+struct CutModel {
+    /// Planted: the fragments of a closed link are still taken.
+    takes_old: bool = false
+    judged: bool = true
+}
+
+fn bump(n: u8) -> u8 { if n < 3 { n + 1 } else { n } }
+
+fn absorb(mut s: Cut, fragment: u8) {
+    let message = fragment / 2 + 1
+    if fragment % 2 == 0 {
+        s.held = message
+    } else if s.held == message {
+        if message == 1 { s.first = bump(s.first) } else { s.second = bump(s.second) }
+        s.held = 0
+    } else if s.held != 0 {
+        s.mixed = bump(s.mixed)
+        s.held = 0
+    }
+}
+
+fn can(s: Cut, a: Move) -> bool {
+    match a {
+        .Fragment => s.next < 4
+        .CutLink => s.link == 1
+        .Late { fragment } => s.link == 2 && fragment <= s.cut_at && fragment < 4
+    }
+}
+
+fn moves(m: CutModel, before: Cut, a: Move) -> Cut {
+    let s = before
+    match a {
+        .Fragment => {
+            absorb(mut s, s.next)
+            s.next += 1
+        }
+        .CutLink => {
+            s.link = 2
+            s.cut_at = s.next
+            s.held = 0
+            // The rest of a message that was cut is not sent again.
+            if s.next % 2 == 1 { s.next += 1 }
+        }
+        .Late { fragment } => if m.takes_old { absorb(mut s, fragment) }
+    }
+    s
+}
+
+fn mixes(s: Cut) -> bool { s.mixed != 0 || s.first > 1 || s.second > 1 }
+
+impl verify.Model<Cut, Move> for CutModel {
+    fn init(_m: Self, mut out: Vec<Cut>) { out.push(Cut {}) }
+    fn actions(m: Self, s: Cut, mut out: Vec<Move>) {
+        if m.judged && mixes(s) { return }
+        let all: Vec<Move> = [.Fragment, .CutLink]
+        for fragment in 0u8..4 { all.push(.Late { fragment }) }
+        for a in all {
+            if can(s, a) { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Cut, a: Move) -> Option<Cut> {
+        if !can(s, a) { return .None }
+        .Some(moves(m, s, a))
+    }
+    fn check(m: Self, s: Cut, mut broken: Vec<verify.FailureId>) {
+        if m.judged && mixes(s) { broken.push(verify.FailureId.invariant("4d", .Custom("rule"))) }
+    }
+}
+
+impl verify.Named<Move> for CutModel {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Fragment => "fragment"
+            .CutLink => "link cut"
+            .Late { fragment } => "late fragment $fragment"
+        }
+    }
+}
+
+fn cuts(m: CutModel) -> verify.Spec<CutModel, Cut, Move, verify.Exact<CutModel, Cut>> {
+    verify.spec<CutModel, Cut, Move>(m)
+}
+
+// The real code.
+
+priv const LETTERS_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const LETTERS_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+/// Fragment `n`, each message cut inside its identifier.
+fn piece(n: u8) -> Vec<u8> {
+    let letters = if n < 2 { LETTERS_A } else { LETTERS_B }
+    let cut = link.fragments("{\"type\":\"select\",\"id\":\"$letters\"}", 33)
+    assert cut.len() == 2
+    cut[(n % 2).to_u64()].clone()
+}
+
+struct CutPhone {
+    l: Link
+    seen: Cut = Cut {}
+}
+
+fn heard(mut l: Link, move event: Event, mut ids: Vec<str>) needs { Radio, core.Prefs } {
+    let out: Vec<Out> = []
+    l.step(move event, 1000, mut out)
+    for item in out {
+        if item is .Post { id } { heard(mut l, .Posted { id }, mut ids) }
+        if item is .Receive { message, .. } && message is .Select { id: chosen } { ids.push(chosen.clone()) }
+    }
+}
+
+/// Takes the link of this number to its hello.
+fn welcome(mut l: Link, connection: u64) needs { Radio, core.Prefs } {
+    let ids: Vec<str> = []
+    heard(mut l, .Connection { connection, status: 0, state: 2 }, mut ids)
+    heard(mut l, .Mtu { connection, mtu: 247, status: 0 }, mut ids)
+    heard(mut l, .Services { connection, status: 0 }, mut ids)
+    heard(mut l, .Written { connection, status: 0 }, mut ids)
+    heard(mut l, .Written { connection, status: 0 }, mut ids)
+    for fragment in link.fragments("{\"type\":\"hello\",\"version\":1,\"session\":\"s\"}", 247) {
+        heard(mut l, .Changed { connection, uuid: link.TO_PHONE, value: fragment.clone() }, mut ids)
+    }
+}
+
+fn linked_link() -> Link needs { Radio, Air, core.Prefs } {
+    Air.seed(2, 0)
+    saved()
+    let l = Link.new()
+    let out: Vec<Out> = []
+    l.open(1000, mut out)
+    welcome(mut l, 1)
+    l
+}
+
+fn cut_link(mut l: Link) needs { Radio, core.Prefs } {
+    let ids: Vec<str> = []
+    heard(mut l, .Connection { connection: 1, status: 8, state: 0 }, mut ids)
+    let id = l.retry ?? 0
+    heard(mut l, .Timer { id }, mut ids)
+    welcome(mut l, 2)
+}
+
+fn count_id(mut s: Cut, id: str) {
+    if id == LETTERS_A { s.first = bump(s.first) } else if id == LETTERS_B { s.second = bump(s.second) } else { s.mixed = bump(s.mixed) }
+}
+
+impl verify.Sut<Cut, Move> for CutPhone {
+    fn reset(mut sut: Self) {
+        provide { ModelRadio, MemoryPrefs } { sut.l = linked_link() }
+        sut.seen = Cut {}
+    }
+    fn apply(mut sut: Self, a: Move) fails { verify.Refused } {
+        let before = sut.seen
+        // Where the badge is in its messages comes from the model, what the phone received from the link.
+        let after = moves(CutModel {}, before, a)
+        after.first = before.first
+        after.second = before.second
+        after.mixed = before.mixed
+        // Not observable: kept from the model, a wrong value shows at the next fragment.
+        let ids: Vec<str> = []
+        provide { ModelRadio, MemoryPrefs } {
+            Air.seed(2, 1)
+            saved()
+            let current = before.link.to_u64()
+            match a {
+                .Fragment => heard(mut sut.l, .Changed { connection: current, uuid: link.TO_PHONE, value: piece(before.next) }, mut ids)
+                .CutLink => cut_link(mut sut.l)
+                .Late { fragment } => heard(mut sut.l, .Changed { connection: 1, uuid: link.TO_PHONE, value: piece(fragment) }, mut ids)
+            }
+        }
+        for id in ids { count_id(mut after, id) }
+        after.link = if sut.l.gatt is .Some(g) { g.id.to_u8() } else { 0 }
+        sut.seen = after
+    }
+    fn observe(sut: Self) -> Cut { sut.seen }
+}
+
+fn cut_phone() -> CutPhone {
+    provide { ModelRadio, MemoryPrefs } {
+        CutPhone { l: Link.new() }
+    }
+}
+
+// The rule.
+
+test "4d the fragments of two messages do not mix, and the link follows" {
+    let spec = cuts(CutModel {})
+    let proof = spec.try_explore(.{ name: "cut" }).verdict.clone()
+    let told = if proof is .Proved { stats } && stats is .Graph { states, edges, .. } { "proved $states states $edges edges" } else { "not proved" }
+    assert told == "proved 18 states 45 edges"
+    let phone = cut_phone()
+    spec.conform(spec.explore(.{ name: "cut" }), mut phone, .{ name: "cut" })
+}
+
+test "the situations that matter are reached by the fragments" {
+    let space = cuts(CutModel {}).explore(.{ name: "cut" })
+    let reached = verify.ReachTracker.new()
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let _ = reached.sometimes("a link is cut between two fragments", s.link == 2 && s.cut_at == 1)
+        let _ = reached.sometimes("the next message passes on the new link", s.cut_at == 1 && s.second == 1)
+        let _ = reached.sometimes("a late fragment can arrive while one is held", s.link == 2 && s.cut_at == 1 && s.held == 2)
+        let _ = reached.sometimes("both messages pass on one link", s.link == 1 && s.first == 1 && s.second == 1)
+    }
+    reached.assert_all()
+}
+
+test "a late fragment taken from the closed link is caught, and the link does not do it" {
+    let wrong = CutModel { takes_old: true }
+    verify.assert_all_break([
+        verify.breaks("takes the closed link", cuts(wrong).try_explore(.{ name: "wrong" }).verdict.clone(), op: .Some("4d"), kind: .Some(.Custom("rule"))),
+    ])
+    let spec = cuts(CutModel { takes_old: true, judged: false })
+    let phone = cut_phone()
+    assert spec.try_conform(spec.try_explore(.{ name: "wrong" }).space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+}
