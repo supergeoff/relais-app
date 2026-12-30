@@ -75,10 +75,10 @@ pub fn make_certs(dir: str) -> SiteCerts needs { std.sys.Fs, std.sys.Process } f
     }
 }
 
-pub fn tls_server(certs: SiteCerts) -> tls.TlsServer fails { Broken } {
+pub fn tls_server(certs: SiteCerts) -> tls.Server needs { tls.Tls } fails { Broken } {
     try {
         let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(certs.chain_pem).view_of(), std.bytes.of_str(certs.key_pem).view_of(), ["relais.test"])?
-        tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })?
+        tls.Tls.open_server(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })?
     } catch {
         _ => fail Broken { what: "the TLS server refused its certificate" }
     }

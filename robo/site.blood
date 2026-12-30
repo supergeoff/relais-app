@@ -365,21 +365,21 @@ fn greet(mut p: Phone, mut b: Badge, old: bool) needs { droid.Java, std.sys.Cloc
 // --- The false Open WebUI ---
 
 priv fn serve_one(move fd: std.os.Fd, site: std.sync.Mutex<bench.Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     try {
         let sock = http.Socket.from_fd(move fd)?
         defer sock.close_before(bench.after_ms(1000))
         answer(mut sock, site)?
     } catch {
         std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
-            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | std.io.TooLong { .. } | std.Malformed { .. } =>
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled | std.io.TooLong { .. } | std.Malformed { .. } =>
             // The app closes its connections as it wishes: the test judges by what reached it.
             site.with { mut s => s.log.push("connexion coupée") }
     }
 }
 
 /// The next line of a request, without keeping a worker of the pool while nothing comes.
-priv fn line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+priv fn line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     loop {
         try {
@@ -392,7 +392,7 @@ priv fn line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.
     }
 }
 
-priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<bench.Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<bench.Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     loop {
         let .Some(first) = line(mut sock)? else { return }
@@ -434,7 +434,7 @@ priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<bench.Site>) needs { 
 
 /// Serves until its task is cancelled.
 fn serve_plain(listener: std.os.Fd, site: std.sync.Mutex<bench.Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     scope {
         let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..16 {

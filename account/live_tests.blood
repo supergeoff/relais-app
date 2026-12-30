@@ -152,7 +152,7 @@ fn slow_server(listener: std.os.Fd, received: std.sync.WaitFlag) needs { std.sys
 }
 
 test "R-079 a cancellation does not lose the renewed token" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live, Disk.Fake, Hands.Fake, FakeIds, account.Session.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live, Disk.Fake, Hands.Fake, FakeIds, account.Session.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let value = stored(0)
@@ -184,7 +184,7 @@ fn drop_two(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError }
 }
 
 test "R-059 R-062 a lost GET leaves twice through `send`" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"

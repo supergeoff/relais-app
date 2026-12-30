@@ -9,21 +9,21 @@ priv const MAX_FRAME: u64 = 16 * 1024 * 1024
 /// What one reading gave: the texts received, and whether the client is gone.
 priv struct Received { texts: Vec<str> = [], over: bool = false }
 
-priv fn send_frame(mut sock: http.Socket, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn send_frame(mut sock: http.Socket, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let out = std.bytes.Bytes.new()
     http.ws_encode_frame_into(mut out, true, opcode, payload, .None)
     sock.write_all(out.view_of(), after_ms(10000))?
 }
 
-priv fn send_text(mut sock: http.Socket, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn send_text(mut sock: http.Socket, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     send_frame(mut sock, 1, std.bytes.of_str(text))?
 }
 
 /// Reads the frames that came, or waits one tick; answers pings and the closing, and gives the texts.
 priv fn receive(mut sock: http.Socket, mut rx: std.bytes.Bytes) -> Received
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, tls.Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, tls.Error } {
     let out = Received {}
     try {
         if sock.read(mut rx, 65536u64, after_ms(1))? == 0 { out.over = true }
@@ -33,7 +33,7 @@ priv fn receive(mut sock: http.Socket, mut rx: std.bytes.Bytes) -> Received
             if !nap(TICK_MS) { out.over = true }
         }
         tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => { out.over = true }
+            | tls.Error.Io { .. } | tls.Error.Disabled => { out.over = true }
     }
     loop {
         let .Frame { frame, consumed } = http.ws_decode_frame(rx.view_of(), MAX_FRAME) else { break }
@@ -58,7 +58,7 @@ priv fn live_reply(text: str) -> Option<str> {
     .Some("43${text[2..at]}[{\"id\":\"u\",\"name\":\"$SITE_ACCOUNT\"}]")
 }
 
-pub fn serve_live(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+pub fn serve_live(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     send_text(mut sock, "0{\"sid\":\"banc\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000}")?
     let rx = std.bytes.Bytes.new()
@@ -115,7 +115,7 @@ priv fn voice_script(mut r: FakeRealtime, command: std.json.Value, mut responses
     responses += 1
 }
 
-priv fn flush(mut sock: http.Socket, mut r: FakeRealtime) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn flush(mut sock: http.Socket, mut r: FakeRealtime) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let closes = false
     for said in r.out {
@@ -132,7 +132,7 @@ priv fn flush(mut sock: http.Socket, mut r: FakeRealtime) -> bool needs { std.sy
     closes
 }
 
-pub fn serve_voice(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+pub fn serve_voice(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let r = FakeRealtime {}
     let rx = std.bytes.Bytes.new()

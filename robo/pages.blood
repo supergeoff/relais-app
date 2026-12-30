@@ -335,7 +335,7 @@ priv fn trial(engine: u64) needs { droid.Java, std.sys.Clock } fails { droid.Thr
 pub fn pages_microphone(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let first = droid.static_long(env, "engine")
-        provide { droid.Java.Live(app.context(first)), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } { try {
+        provide { droid.Java.Live(app.context(first)), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, tls.Unaudited } { try {
             try {
                 let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
                 defer std.sys.Net.close_quiet(move listener)
