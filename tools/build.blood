@@ -78,7 +78,7 @@ fn vendor() needs { Machine } fails { Failed } {
     let _ = run(step, "rm", ["-rf", "host/vendor"])?
     let _ = run(step, "mkdir", ["-p", "host/vendor/android", "host/vendor/mac"])?
     let _ = run(step, "cp", ["-R", "$android/AndroidApp.h", "$android/host", "$android/java", "host/vendor/android/"])?
-    let _ = run(step, "cp", ["$ui/ui_host_abi.h", "$ui/ui_host_abi_gen.h", "$ui/ui_clips.h", "$ui/ui_icons.h", "host/vendor/"])?
+    let _ = run(step, "cp", ["$ui/ui_host_abi.h", "$ui/ui_host_abi_gen.h", "$ui/ui_clips.h", "$ui/ui_icons.h", "$ui/ui_ime.h", "host/vendor/"])?
     let _ = run(step, "cp", ["$ui/mac/ui_types.h", "host/vendor/mac/"])?
 }
 
