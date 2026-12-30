@@ -167,6 +167,10 @@ fn shown_to_phone(m: Option<link.ToPhone>) -> str {
         .Decide { id, allow } => "decide ${q(id)} $allow"
         .Dictate { turn, id, question } => "dictate $turn ${q(id)} $question"
         .Awake { on } => "awake $on"
+        // No recorded badge numbers its answers.
+        .NumberedChoose { answer, id, question, choice } => "choose ${q(id)} $question $choice $answer"
+        .NumberedDecide { answer, id, allow } => "decide ${q(id)} $allow $answer"
+        .NumberedDictate { answer, turn, id, question } => "dictate $turn ${q(id)} $question $answer"
     }
 }
 

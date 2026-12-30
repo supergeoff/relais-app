@@ -1,0 +1,44 @@
+/// The number of a dictated answer, up to its result.
+namespace phone
+
+test "answer number: two answers under one id, each result has its own, in the order they end" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 1u32, turn: 1u32, id: "a-1", question: 0 })
+        ready(mut r)
+        receive(mut r, .Send { turn: 1 })
+        r.badge.clear()
+        receive(mut r, .NumberedChoose { answer: 2u32, id: "a-1", question: 0, choice: 0 })
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"already_handled\",\"answer\":2}"]
+        lose(mut r, .Net { problem: .Unreachable { unsent: true } })
+        pass(mut r, 200)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"no_network\",\"answer\":1}"]
+    }
+}
+
+test "answer number: a dictated sentence that is heard is concluded with its number" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 7u32, turn: 1u32, id: "a-1", question: 0 })
+        give(mut r, .Audio { link: 1, turn: 1, pcm16k: Vec.filled(3200, 0u8) })
+        ready(mut r)
+        receive(mut r, .Send { turn: 1 })
+        r.badge.clear()
+        transcribed(mut r, "i1", "Train")
+        // No alert of this id is held: the alerts answer at once.
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"already_handled\",\"answer\":7}"]
+    }
+}
+
+test "answer number: a dictated sentence whose call breaks fails with its number" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 9u32, turn: 1u32, id: "a-1", question: 0 })
+        ready(mut r)
+        r.badge.clear()
+        receive(mut r, .Send { turn: 1 })
+        lose(mut r, .Broken)
+        pass(mut r, 200)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":9}"]
+    }
+}
