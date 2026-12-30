@@ -1,0 +1,44 @@
+/// The number of an answer of the badge, up to the result that concludes it.
+namespace phone.alerts
+
+/// The results told to the badge, each with its number.
+fn numbered(r: Rig) -> str {
+    let out: Vec<str> = []
+    for m in r.heard {
+        if m is .NumberedResult { answer, id, outcome } { out.push("$id ${outcome_name(outcome)} $answer") }
+    }
+    std.text.join(out, ", ")
+}
+
+test "answer number: the result of a choice, from the server, has that of the choice" {
+    provide { Server.Fake } {
+        waits("c1", ask_user([question("t", "Which one?", false, ["Train", "Car"])], false))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        send(mut r, .NumberedChoose { answer: 4u32, id: "a1", question: 0, choice: 0 })
+        // Ignored while the first is under way: the result is that of the first.
+        send(mut r, .NumberedChoose { answer: 5u32, id: "a1", question: 0, choice: 1 })
+        release(mut r)
+        assert numbered(r) == "a1 Sent 4"
+        assert results(r) == ""
+        send(mut r, .NumberedChoose { answer: 6u32, id: "a1", question: 0, choice: 0 })
+        assert numbered(r) == "a1 Sent 4, a1 AlreadyHandled 6"
+    }
+}
+
+test "answer number: a decision that fails on the network keeps its number" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        send(mut r, .NumberedDecide { answer: 2u32, id: "a1", allow: false })
+        Server.cut(true)
+        release(mut r)
+        assert numbered(r) == "a1 NoNetwork 2"
+        Server.cut(false)
+        send(mut r, .NumberedDecide { answer: 3u32, id: "a1", allow: false })
+        assert numbered(r) == "a1 NoNetwork 2, a1 Refused 3"
+    }
+}

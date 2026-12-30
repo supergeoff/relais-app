@@ -21,6 +21,11 @@ pub enum ToPhone {
     Decide { id: str, allow: bool }
     Dictate { turn: u32, id: str, question: i64 }
     Awake { on: bool }
+    /// `Choose`, `Decide` and `Dictate` of a badge that numbers its answers: the result of one gives
+    /// its number back.
+    NumberedChoose { answer: u32, id: str, question: i64, choice: i64 }
+    NumberedDecide { answer: u32, id: str, allow: bool }
+    NumberedDictate { answer: u32, turn: u32, id: str, question: i64 }
 }
 
 @derive(Eq)
@@ -43,6 +48,16 @@ pub enum FromPhone {
     AlertGone { id: str }
     Waiting { items: Vec<WaitingItem>, count: i64 }
     AlertResult { id: str, outcome: Outcome }
+    /// The result of an answer that had a number.
+    NumberedResult { answer: u32, id: str, outcome: Outcome }
+}
+
+/// The result of an answer, with its number when it had one.
+pub fn alert_result(id: str, outcome: Outcome, answer: Option<u32>) -> FromPhone {
+    match answer {
+        .Some(number) => .NumberedResult { answer: number, id: id.clone(), outcome }
+        .None => .AlertResult { id: id.clone(), outcome }
+    }
 }
 
 @derive(Eq)
@@ -163,17 +178,23 @@ pub fn decode(text: str) -> Option<ToPhone> {
             let .Some(id) = string(json, "id") else { return .None }
             let .Some(question) = count(json, "question") else { return .None }
             let .Some(choice) = count(json, "choice") else { return .None }
+            let .Some(answer) = answer_number(json) else { return .None }
+            if answer is .Some(n) { return .Some(.NumberedChoose { answer: n, id: id, question: question, choice: choice }) }
             .Some(.Choose { id: id, question: question, choice: choice })
         }
         "decide" => {
             let .Some(id) = string(json, "id") else { return .None }
             let .Some(allow) = boolean(json, "allow") else { return .None }
+            let .Some(answer) = answer_number(json) else { return .None }
+            if answer is .Some(n) { return .Some(.NumberedDecide { answer: n, id: id, allow: allow }) }
             .Some(.Decide { id: id, allow: allow })
         }
         "dictate" => {
             let .Some(t) = turn(json) else { return .None }
             let .Some(id) = string(json, "id") else { return .None }
             let .Some(question) = count(json, "question") else { return .None }
+            let .Some(answer) = answer_number(json) else { return .None }
+            if answer is .Some(n) { return .Some(.NumberedDictate { answer: n, turn: t, id: id, question: question }) }
             .Some(.Dictate { turn: t, id: id, question: question })
         }
         "awake" => boolean(json, "on").map { move on => .Awake { on: on } },
@@ -224,8 +245,18 @@ priv fn number(json: std.json.Value, key: str) -> Option<str> {
 }
 
 /// An unsigned 32 bit number; `-0` is not one.
-priv fn turn(json: std.json.Value) -> Option<u32> {
-    let .Some(text) = number(json, "turn") else { return .None }
+priv fn turn(json: std.json.Value) -> Option<u32> { unsigned(json, "turn") }
+
+/// The number of an answer: none when the key is absent or null, nothing at all when it is not one.
+priv fn answer_number(json: std.json.Value) -> Option<Option<u32>> {
+    let .Ok(value) = try json.get("answer") else { return .Some(.None) }
+    if value is .Null { return .Some(.None) }
+    let .Some(n) = unsigned(json, "answer") else { return .None }
+    .Some(.Some(n))
+}
+
+priv fn unsigned(json: std.json.Value, key: str) -> Option<u32> {
+    let .Some(text) = number(json, key) else { return .None }
     let n: Option<u64> = try std.num.parse_u64(text)
     let .Some(n) = n else { return .None }
     if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
@@ -355,6 +386,12 @@ pub fn encode(message: FromPhone) -> str {
             w.field_str("type", "alert_result")
             w.field_str("id", id)
             w.field_str("outcome", outcome_name(outcome))
+        }
+        .NumberedResult { answer, id, outcome } => {
+            w.field_str("type", "alert_result")
+            w.field_str("id", id)
+            w.field_str("outcome", outcome_name(outcome))
+            w.field_u64("answer", answer.to_u64())
         }
     }
     w.end_object()

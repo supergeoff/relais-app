@@ -125,7 +125,16 @@ priv enum Pending {
     Read { chat_id: str, retry: bool, answered: bool }
     /// Whether the chat of a request still waits, after it answered as a deleted one.
     Forget { number: i64 }
-    Resolve { number: i64, chat_id: str, id: str, key: str, success: link.Outcome, ticket: Option<u64> }
+    Resolve {
+        number: i64
+        chat_id: str
+        id: str
+        key: str
+        success: link.Outcome
+        ticket: Option<u64>
+        /// That of the badge, for the result of a choice or a decision.
+        answer: Option<u32>
+    }
 }
 
 priv enum Delay {
@@ -235,8 +244,10 @@ pub fn Alerts.receive(mut a: Alerts, message: link.ToPhone, now: net.Now, mut ou
             if by_id(a, id) is .Some(i) { received(mut a, i) }
         }
         .OpenAlert { id } => open(mut a, id, mut out)
-        .Choose { id, question, choice } => choose(mut a, id, question, choice, mut out)
-        .Decide { id, allow } => decide(mut a, id, allow, mut out)
+        .Choose { id, question, choice } => choose(mut a, id, question, choice, .None, mut out)
+        .Decide { id, allow } => decide(mut a, id, allow, .None, mut out)
+        .NumberedChoose { answer, id, question, choice } => choose(mut a, id, question, choice, .Some(answer), mut out)
+        .NumberedDecide { answer, id, allow } => decide(mut a, id, allow, .Some(answer), mut out)
         .Select { id } => {
             if by_chat(a, id) is .Some(i) {
                 if a.entries[i].kind is .Finished { .. } { drop_entry(mut a, i, mut out) }
@@ -426,7 +437,7 @@ priv fn finish(mut a: Alerts, move pending: Pending, move done: Done, talking: T
                 }
             }
         }
-        .Resolve { number, chat_id, id, key, success, ticket } => {
+        .Resolve { number, chat_id, id, key, success, ticket, answer } => {
             if done is .Resolve { result } {
                 let gone = false
                 let outcome: link.Outcome = match result {
@@ -440,7 +451,7 @@ priv fn finish(mut a: Alerts, move pending: Pending, move done: Done, talking: T
                         }
                     }
                 }
-                resolved(mut a, number, chat_id, id, key, outcome, success, ticket, mut out)
+                resolved(mut a, number, chat_id, id, key, outcome, success, ticket, answer, mut out)
                 if gone && by_number(a, number).is_some() { forget_if_deleted(mut a, number, mut out) }
             }
         }
@@ -896,8 +907,8 @@ priv fn drop_entry(mut a: Alerts, at: u64, mut out: Vec<Effect>) {
     tell_waiting(a, mut out)
 }
 
-priv fn result(id: str, outcome: link.Outcome, mut out: Vec<Effect>) {
-    out.push(.Badge { message: .AlertResult { id: id.clone(), outcome } })
+priv fn result(id: str, outcome: link.Outcome, answer: Option<u32>, mut out: Vec<Effect>) {
+    out.push(.Badge { message: link.alert_result(id, outcome, answer) })
 }
 
 priv fn open(mut a: Alerts, id: str, mut out: Vec<Effect>) {
@@ -910,10 +921,10 @@ priv fn open(mut a: Alerts, id: str, mut out: Vec<Effect>) {
     out.push(.Badge { message: alert(a.entries[i], false) })
 }
 
-priv fn choose(mut a: Alerts, id: str, question: i64, choice: i64, mut out: Vec<Effect>) {
+priv fn choose(mut a: Alerts, id: str, question: i64, choice: i64, number: Option<u32>, mut out: Vec<Effect>) {
     if a.resolving.contains(id.clone()) { return }
     let .Some(i) = by_id(a, id) else {
-        result(id, .AlreadyHandled, mut out)
+        result(id, .AlreadyHandled, number, mut out)
         return
     }
     let .Some(list) = questions_of(a.entries[i]) else { return }
@@ -926,7 +937,7 @@ priv fn choose(mut a: Alerts, id: str, question: i64, choice: i64, mut out: Vec<
     if choice < 0 || choice.to_u64() >= std.num.min(options.len(), CHOICES) { return }
     received(mut a, i)
     let picked: webui.Answer = .Choice { index: choice, option: options[choice.to_u64()].clone() }
-    let _ = answer(mut a, i, list, move picked, .None, mut out)
+    let _ = answer(mut a, i, list, move picked, .None, number, mut out)
 }
 
 priv fn questions_of(entry: Entry) -> Option<Vec<webui.Question>> {
@@ -935,10 +946,10 @@ priv fn questions_of(entry: Entry) -> Option<Vec<webui.Question>> {
     .Some(list.clone())
 }
 
-priv fn decide(mut a: Alerts, id: str, allow: bool, mut out: Vec<Effect>) {
+priv fn decide(mut a: Alerts, id: str, allow: bool, number: Option<u32>, mut out: Vec<Effect>) {
     if a.resolving.contains(id.clone()) { return }
     let .Some(i) = by_id(a, id) else {
-        result(id, .AlreadyHandled, mut out)
+        result(id, .AlreadyHandled, number, mut out)
         return
     }
     let .Request { request } = a.entries[i].kind else { return }
@@ -947,11 +958,11 @@ priv fn decide(mut a: Alerts, id: str, allow: bool, mut out: Vec<Effect>) {
     received(mut a, i)
     // What was not shown whole cannot be allowed.
     if allow && request_ask(a.entries[i], asks) is .Permission { cut: true, .. } {
-        result(id, .Failed, mut out)
+        result(id, .Failed, number, mut out)
         return
     }
     let reply: webui.Reply = if allow { .Approve } else { .Reject }
-    resolve(mut a, i, move reply, if allow { .Allowed } else { .Refused }, .None, mut out)
+    resolve(mut a, i, move reply, if allow { .Allowed } else { .Refused }, .None, number, mut out)
 }
 
 /// What a dictation gets now, or once its request is resolved.
@@ -975,7 +986,7 @@ priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option
     let said = text.clone() ?? ""
     if phone.trim_blank(said).is_empty() { return .Said { outcome: .Some(.NotUnderstood) } }
     let .Some(picked) = heard(list[question.to_u64()], said) else { return .Said { outcome: .Some(.Choose) } }
-    answer(mut a, i, list, picked.clone(), .Some(ticket), mut out)
+    answer(mut a, i, list, picked.clone(), .Some(ticket), .None, mut out)
 }
 
 /// The choice that was said, else the sentence itself when the question takes it, else the only choice named
@@ -1012,6 +1023,7 @@ priv fn answer(
     list: Vec<webui.Question>,
     move given: webui.Answer,
     ticket: Option<u64>,
+    number: Option<u32>,
     mut out: Vec<Effect>,
 ) -> Reaction {
     a.entries[at].answers.push(move given)
@@ -1025,12 +1037,20 @@ priv fn answer(
     for i in 0..list.len() {
         values.push(webui.Answered { question: list[i].id.clone(), answer: a.entries[at].answers[i].clone() })
     }
-    resolve(mut a, at, .Answers { values }, .Sent, ticket, mut out)
+    resolve(mut a, at, .Answers { values }, .Sent, ticket, number, mut out)
     .Later
 }
 
 /// Sent once. When it fails the request goes on waiting, and nothing sends it again by itself.
-priv fn resolve(mut a: Alerts, at: u64, move reply: webui.Reply, success: link.Outcome, ticket: Option<u64>, mut out: Vec<Effect>) {
+priv fn resolve(
+    mut a: Alerts,
+    at: u64,
+    move reply: webui.Reply,
+    success: link.Outcome,
+    ticket: Option<u64>,
+    answer: Option<u32>,
+    mut out: Vec<Effect>,
+) {
     let .Request { request } = a.entries[at].kind else { return }
     let asked = request.clone()
     let id = a.entries[at].id.clone()
@@ -1042,6 +1062,7 @@ priv fn resolve(mut a: Alerts, at: u64, move reply: webui.Reply, success: link.O
         key: key_of(asked),
         success,
         ticket,
+        answer,
     }
     start(mut a, move pending, .Resolve { request: move asked, reply }, mut out)
 }
@@ -1055,10 +1076,11 @@ priv fn resolved(
     outcome: link.Outcome,
     success: link.Outcome,
     ticket: Option<u64>,
+    answer: Option<u32>,
     mut out: Vec<Effect>,
 ) {
     let _ = a.resolving.remove(id.clone())
-    if ticket.is_none() { result(id, outcome, mut out) }
+    if ticket.is_none() { result(id, outcome, answer, mut out) }
     if outcome != success && outcome != .AlreadyHandled {
         // The last question is asked again.
         if by_number(a, number) is .Some(i) {

@@ -1,0 +1,31 @@
+//! The number of an answer, read from the badge and given back. The firmware le firmware du badge checks
+//! the same texts.
+namespace link
+
+test "answer number: the texts of the badge are read with their number" {
+    assert decode("{\"answer\":1,\"choice\":1,\"id\":\"a\",\"question\":0,\"type\":\"choose\"}")
+        == .Some(.NumberedChoose { answer: 1u32, id: "a", question: 0, choice: 1 })
+    assert decode("{\"allow\":true,\"answer\":2,\"id\":\"p\",\"type\":\"decide\"}")
+        == .Some(.NumberedDecide { answer: 2u32, id: "p", allow: true })
+    assert decode("{\"answer\":3,\"id\":\"a\",\"question\":0,\"turn\":7,\"type\":\"dictate\"}")
+        == .Some(.NumberedDictate { answer: 3u32, turn: 7u32, id: "a", question: 0 })
+}
+
+test "answer number: the results carry it in the texts that the badge reads" {
+    assert encode(alert_result("a", .Sent, .Some(1u32))) == "{\"type\":\"alert_result\",\"id\":\"a\",\"outcome\":\"sent\",\"answer\":1}"
+    assert encode(alert_result("p", .Allowed, .Some(2u32))) == "{\"type\":\"alert_result\",\"id\":\"p\",\"outcome\":\"allowed\",\"answer\":2}"
+    assert encode(alert_result("a", .Sent, .Some(3u32))) == "{\"type\":\"alert_result\",\"id\":\"a\",\"outcome\":\"sent\",\"answer\":3}"
+    assert encode(alert_result("a", .Sent, .None)) == "{\"type\":\"alert_result\",\"id\":\"a\",\"outcome\":\"sent\"}"
+}
+
+test "answer number: an answer without one is read as before" {
+    assert decode("{\"choice\":1,\"id\":\"a\",\"question\":0,\"type\":\"choose\"}") == .Some(.Choose { id: "a", question: 0, choice: 1 })
+    assert decode("{\"allow\":true,\"answer\":null,\"id\":\"p\",\"type\":\"decide\"}") == .Some(.Decide { id: "p", allow: true })
+}
+
+test "answer number: a number that is not one makes the answer unreadable" {
+    for number in ["\"1\"", "-1", "1.5", "4294967296", "true"] {
+        let got = decode("{\"answer\":$number,\"allow\":true,\"id\":\"p\",\"type\":\"decide\"}")
+        assert got is .None
+    }
+}
