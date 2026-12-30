@@ -24,7 +24,7 @@ priv fn wanted(args: Vec<str>) -> Option<Wanted> {
 
 /// The status of the command: 0 when the step passed, 1 when it failed or differs, 2 for wrong words.
 pub fn emulator_command(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     let .Some(wanted) = wanted(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
@@ -42,10 +42,10 @@ pub fn emulator_command(args: Vec<str>) -> u8
 
 /// Serves the site, prepares the emulator and plays the step.
 priv fn played(wanted: Wanted) -> Vec<str>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls }
     fails { Broken } {
     let certs = make_certs(WORK_DIR)?
-    tls_server(certs)?.close()
+    tls.Tls.close_server(tls_server(certs)?)
     if wanted.record {
         try {
             if wanted.apk != OLD_APK { let _ = std.sys.Fs.copy_file(wanted.apk, OLD_APK)? }

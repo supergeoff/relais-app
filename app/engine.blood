@@ -29,7 +29,7 @@ pub enum Event {
 pub bundle Machine = {
     droid.Java, droid.Audio, droid.ble.Radio, core.Prefs, core.Zone, net.Http, net.Time, net.Ids, account.Store,
     account.Secrets, phone.alerts.Audible, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Dns
+    std.sys.TlsRoots, tls.Tls, std.sys.Dns
 }
 
 /// What waits for its time, on a clock that stops while the phone sleeps, as the timers of the original.

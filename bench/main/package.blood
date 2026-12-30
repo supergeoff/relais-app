@@ -4,5 +4,6 @@ Package {
     entry: "bench.main.main"
     deps: [
         Dep { name: "bench", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

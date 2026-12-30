@@ -88,7 +88,7 @@ fn route(method: str, path: str, body: str, fake: std.sync.Shared<std.sync.Mutex
     (404, "{}")
 }
 
-fn send_text(mut sock: http.Socket, text: str, dl: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn send_text(mut sock: http.Socket, text: str, dl: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let out = std.bytes.Bytes.new()
     http.ws_encode_frame_into(mut out, true, 1, std.bytes.of_str(text).view_of(), .None)
     // A client that left is found by the next read.
@@ -96,7 +96,7 @@ fn send_text(mut sock: http.Socket, text: str, dl: u64) needs { std.sys.Net, std
 }
 
 /// The signals: every join is accepted, unless the fake refuses them.
-fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let side = std.sync.Shared.with_mutex(fake, { mut f =>
         let previous_ended: Option<bool> = if f.lives.is_empty() { .None } else { .Some(f.lives[f.lives.len() - 1].ended) }
         f.lives.push(LiveSide { previous_ended })
@@ -131,7 +131,7 @@ fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) n
         } catch {
             std.sys.IoError { kind, .. } => quiet = kind is .TimedOut,
             tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
-                | tls.Error.Io { .. } => quiet = false,
+                | tls.Error.Io { .. } | tls.Error.Disabled => quiet = false,
         }
         if quiet { continue }
         if got == 0 { break }
@@ -161,7 +161,7 @@ fn signals(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) n
 }
 
 /// One call: ready at its first message unless muted, then each frame is noted.
-fn voice_link(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn voice_link(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let call = std.sync.Shared.with_mutex(fake, { mut f =>
         f.calls.push("")
         f.calls.len() - 1
@@ -178,7 +178,7 @@ fn voice_link(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>
         } catch {
             std.sys.IoError { .. } => got = 0,
             tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
-                | tls.Error.Io { .. } => got = 0,
+                | tls.Error.Io { .. } | tls.Error.Disabled => got = 0,
         }
         if got == 0 { break }
         rx.push_bytes(chunk.view_of())
@@ -205,7 +205,7 @@ fn voice_link(mut sock: http.Socket, fake: std.sync.Shared<std.sync.Mutex<Fake>>
 }
 
 fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, guard: std.sync.Shared<std.sync.Mutex<Guard>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let dl = http.read_deadline(std.sys.Clock.now(), 5000)
     let sock = http.Socket.from_fd(move fd)?
     defer sock.close_before(dl)
@@ -241,7 +241,7 @@ fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, gu
 }
 
 fn serve_fake(listener: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, guard: std.sync.Shared<std.sync.Mutex<Guard>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while !std.sync.Shared.with_mutex(fake, { mut f => f.stop }) {
         match move try std.sys.Net.accept_nonblocking(listener) {
             .Ok(fd) => {
@@ -289,7 +289,7 @@ struct Scene {
 
 fn run_orders(scene: Scene, tell: std.sync.Sink<RelayEvent>)
     needs { net.Http, net.Time, net.Ids, account.Secrets, account.Store, core.Prefs, std.tasks.Tasks, std.sys.Net,
-        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     loop {
         let order = try { scene.orders.recv()? } catch { std.sync.ChannelClosed {} => return }
         match move order {
@@ -463,7 +463,7 @@ fn port_of(redirect: str) -> u16 {
 /// Sets the server, the device and the runners around `body`. Inlined, so that `body` may assert.
 @inline
 fn play(body: |Scene| -> ()) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-    std.sys.TlsRoots, std.sys.Dns, net.Http, net.Time, net.Ids, account.Secrets, account.Store, core.Prefs } {
+    std.sys.TlsRoots, tls.Tls, std.sys.Dns, net.Http, net.Time, net.Ids, account.Secrets, account.Store, core.Prefs } {
     let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { _ => return assert false }
     defer std.sys.Net.close_quiet(move listener)
     let port = try {
@@ -498,7 +498,7 @@ fn play(body: |Scene| -> ()) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll,
 }
 
 test "A-064 A-066 A-079 A-086 signsInAndKeepsTheAccountName, theVersionThatAnswersACallIsKept" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()) } {
@@ -526,7 +526,7 @@ test "A-064 A-066 A-079 A-086 signsInAndKeepsTheAccountName, theVersionThatAnswe
 }
 
 test "A-068 A-069 A-073 anHttpAddressIsRefused, cancellingClosesTheLocalAddress, aSecondSignInReplacesTheOneThatWaits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()) } {
@@ -586,7 +586,7 @@ fn kept() -> Option<account.Stored> needs { account.Store } {
 }
 
 test "A-076 aSecondSignInRevokesTheFirstSession" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -608,7 +608,7 @@ test "A-076 aSecondSignInRevokesTheFirstSession" {
 }
 
 test "A-072 aSessionThatCannotBeSavedKeepsTheEarlierOne" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -634,7 +634,7 @@ test "A-072 aSessionThatCannotBeSavedKeepsTheEarlierOne" {
 }
 
 test "A-068 A-080 aSignOutJustBeforeTheApprovalOfASignInStaysSignedOut" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -661,7 +661,7 @@ test "A-068 A-080 aSignOutJustBeforeTheApprovalOfASignInStaysSignedOut" {
 }
 
 test "A-068 A-072 a sign-in cancelled while its session is made keeps nothing and revokes it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -685,7 +685,7 @@ test "A-068 A-072 a sign-in cancelled while its session is made keeps nothing an
 }
 
 test "A-080 signingOutDoesNotNotify" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -709,7 +709,7 @@ test "A-080 signingOutDoesNotNotify" {
 }
 
 test "A-080 signingOutDoesNotNotify, a take afterwards fails for an expired session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -734,7 +734,7 @@ test "A-080 signingOutDoesNotNotify, a take afterwards fails for an expired sess
 }
 
 test "A-074 A-081 anExpiredSessionTellsTheBadge, a restart still knows that the account is to be reconnected" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -757,7 +757,7 @@ test "A-074 A-081 anExpiredSessionTellsTheBadge, a restart still knows that the 
 }
 
 test "A-065 startsWithoutNetwork" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -777,7 +777,7 @@ test "A-065 startsWithoutNetwork" {
 }
 
 test "A-077 anotherServerForgetsTheChosenModel" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -799,7 +799,7 @@ test "A-077 anotherServerForgetsTheChosenModel" {
 }
 
 test "A-077 anotherAccountOfTheSameServerForgetsTheChosenModel, anotherAccountOfTheSameServerForgetsTheLastLook" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -822,7 +822,7 @@ test "A-077 anotherAccountOfTheSameServerForgetsTheChosenModel, anotherAccountOf
 }
 
 test "A-077 A-078 theSameAccountKeepsTheLastLook" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -850,7 +850,7 @@ fn ended(scene: Scene, connection: u64) -> bool { peek(scene) { mut f => f.lives
 fn connections(scene: Scene) -> u64 { peek(scene) { mut f => f.lives.len() } }
 
 test "A-084 R-192 live_runs_only_with_an_account_and_a_badge" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -882,7 +882,7 @@ test "A-084 R-192 live_runs_only_with_an_account_and_a_badge" {
 }
 
 test "R-192 a server that announces an endless silence is only waited for" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -903,7 +903,7 @@ test "R-192 a server that announces an endless silence is only waited for" {
 }
 
 test "A-085 R-192 the_network_back_starts_again, the next socket waits for the end of the one before" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -941,7 +941,7 @@ fn settled(scene: Scene) -> bool {
 }
 
 test "A-083 A-084 another_account_stops_the_old_connection, leaving_an_account_clears_the_approval_notices" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -967,7 +967,7 @@ test "A-083 A-084 another_account_stops_the_old_connection, leaving_an_account_c
 }
 
 test "A-082 theModelIsReadAtTheNextConversation, the models that a call can use" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -996,7 +996,7 @@ test "A-082 theModelIsReadAtTheNextConversation, the models that a call can use"
 }
 
 test "no_alert_sound_when_not_disturbed A-083" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -1021,7 +1021,7 @@ test "no_alert_sound_when_not_disturbed A-083" {
 }
 
 test "the_last_look_is_kept A-078" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -1092,7 +1092,7 @@ fn noted(scene: Scene, done: |Fake| -> bool) needs { net.Time, std.sys.Clock } {
 fn call_said(f: Fake, at: u64) -> str { if f.calls.len() > at { f.calls[at].clone() } else { "" } }
 
 test "A-083 R-192 a call: its chat, ready, a command, then a hang up and the end of the worker close it with 1000" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -1127,7 +1127,7 @@ test "A-083 R-192 a call: its chat, ready, a command, then a hang up and the end
 }
 
 test "A-083 R-192 a hang up before ready cuts the call, and nothing more is told" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -1155,7 +1155,7 @@ test "A-083 R-192 a hang up before ready cuts the call, and nothing more is told
 }
 
 test "A-083 a forgotten job tells nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -1183,7 +1183,7 @@ test "A-083 a forgotten job tells nothing" {
 }
 
 test "A-084 R-192 a signal of 1.1 MB does not close the connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),
@@ -1204,7 +1204,7 @@ test "A-084 R-192 a signal of 1.1 MB does not close the connection" {
 }
 
 test "A-085 R-192 one socket at a time: a following waits for its turn, and leaves the wait when it ends" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
         net.Time.Live("UTC"), net.Ids.Live, account.Secrets.Live } {
         let device = machine_device()
         provide { app.Kept(device.share()), KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()),

@@ -41,7 +41,7 @@ priv fn say(tell: std.sync.Sink<RelayEvent>, move event: RelayEvent) {
 /// Runs until `Work.End`. Releasing the sinks of the loop does not stop it: it holds one of `jobs` itself.
 pub fn run_worker(generation: u64, move jobs: std.sync.Channel<Work>, move wiring: Wiring)
     needs { net.Http, net.Time, net.Ids, account.Store, core.Prefs, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let back = jobs.sink()
     provide {
         app.Guarded(wiring.guard.share(), generation, wiring.tell.share()), account.Session.Live,
@@ -92,7 +92,7 @@ priv fn drop_handed(move item: Handed) {
 priv fn run_handed(generation: u64, handoff: std.sync.Channel<Handed>, back: std.sync.Sink<Work>, wiring: Wiring,
     idle: std.sync.Atomic<u64>, ready_links: std.sync.Atomic<u64>)
     needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Dns } {
+        std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     loop {
         let item = try { handoff.recv()? } catch { std.sync.ChannelClosed {} => return }
         match move item {
@@ -118,7 +118,7 @@ priv struct Line { at: u64, commands: std.sync.Sink<call.Command> }
 
 priv fn serve_jobs(generation: u64, jobs: std.sync.Channel<Work>, back: std.sync.Sink<Work>, wiring: Wiring)
     needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
-        std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let handoff: std.sync.Channel<Handed> = std.sync.Channel.unbounded()
     defer std.sync.Channel.close_drain(move handoff, { move left => drop_handed(move left) })
     let idle = std.sync.Atomic.new(0u64)
@@ -234,7 +234,7 @@ priv fn closed(channel: std.sync.Channel<()>) {
 priv fn run_call(generation: u64, at: u64, move chat_id: Option<str>, move commands: std.sync.Channel<call.Command>,
     tell: std.sync.Sink<RelayEvent>, ready_links: std.sync.Atomic<u64>)
     needs { webui.Web, call.talk.ModelChoice, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Dns } {
+        std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let ready = std.sync.Atomic.new(false)
     race {
         open_link(generation, at, chat_id, commands, ready, tell, ready_links),
@@ -253,7 +253,7 @@ priv fn run_call(generation: u64, at: u64, move chat_id: Option<str>, move comma
 priv fn open_link(generation: u64, at: u64, chat_id: Option<str>, commands: std.sync.Channel<call.Command>,
     ready: std.sync.Atomic<bool>, tell: std.sync.Sink<RelayEvent>, ready_links: std.sync.Atomic<u64>)
     needs { webui.Web, call.talk.ModelChoice, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Dns } {
+        std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let opened = try call.talk.open_auth(chat_id)
     match move opened {
         .Ok(opening) => {
@@ -344,7 +344,7 @@ priv fn read_models(generation: u64, ask: u64, tell: std.sync.Sink<RelayEvent>) 
 
 /// Follows the signals of the server until `control` closes. Each item of `control` checks the connection.
 priv fn run_follow(generation: u64, run: u64, move control: std.sync.Channel<()>, wiring: Wiring)
-    needs { webui.Web, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    needs { webui.Web, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     race {
         follow_in_turn(generation, run, control, wiring),
         {
@@ -355,7 +355,7 @@ priv fn run_follow(generation: u64, run: u64, move control: std.sync.Channel<()>
 }
 
 priv fn follow_in_turn(generation: u64, run: u64, control: std.sync.Channel<()>, wiring: Wiring)
-    needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     // The one before may still hold its socket.
     while !std.sync.Shared.with_mutex(wiring.turn, { mut busy => take_turn(mut busy) }) {
         if std.tasks.scope_cancelled() { return }
@@ -383,7 +383,7 @@ priv const WAIT_MS: i64 = 250
 priv const WRITE_MS: u64 = 10000
 
 priv fn follow_signals(generation: u64, run: u64, control: std.sync.Channel<()>, tell: std.sync.Sink<RelayEvent>)
-    needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    needs { webui.Web, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } {
     let state = webui.live.State.new()
     // At most one: the connection under way.
     let sockets: Vec<Socket> = Vec.new_linear<Socket>()
@@ -449,7 +449,7 @@ priv fn is_open(sockets: Vec<Socket>, id: u64) -> bool {
 }
 
 priv fn send_frame(mut sockets: Vec<Socket>, id: u64, text: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     for open in mut sockets {
         if open.id == id {
             // A connection that cannot be written is found lost by the next read.
@@ -461,7 +461,7 @@ priv fn send_frame(mut sockets: Vec<Socket>, id: u64, text: str)
 }
 
 priv fn read_socket(mut sockets: Vec<Socket>, wait_ms: i64, mut events: std.VecDeque<webui.live.Event>)
-    needs { net.Pause, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { net.Pause, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     if sockets.is_empty() {
         net.Pause.sleep(wait_ms)
         return
@@ -487,7 +487,7 @@ priv fn read_socket(mut sockets: Vec<Socket>, wait_ms: i64, mut events: std.VecD
 priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
 
 priv fn connect(id: u64) -> Socket
-    needs { account.Session, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { account.Session, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns }
     fails { net.Problem } {
     let server = account.Session.server()?
     let path = "/ws/socket.io/?EIO=4&transport=websocket"
@@ -506,14 +506,14 @@ priv fn connect(id: u64) -> Socket
     }
 }
 
-priv fn drop_socket(mut sockets: Vec<Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn drop_socket(mut sockets: Vec<Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while (try sockets.pop_linear()) is .Ok(open) {
         let Socket { conn, .. } = move open
         conn.abort()
     }
 }
 
-priv fn close_sockets(move sockets: Vec<Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn close_sockets(move sockets: Vec<Socket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     sockets.drain_with({ move open =>
         let Socket { conn, .. } = move open
         conn.abort()

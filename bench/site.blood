@@ -164,7 +164,7 @@ priv const SERVERS: u64 = 32
 
 /// Serves until its task is cancelled, which also ends the connections. `tls_server` must accept `certs`.
 pub fn serve_site(listener: std.os.Fd, certs: SiteCerts, site: std.sync.Mutex<Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     scope {
         let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..SERVERS { servers.push_linear(fork { accept(listener, certs, site) }) }
@@ -174,10 +174,10 @@ pub fn serve_site(listener: std.os.Fd, certs: SiteCerts, site: std.sync.Mutex<Si
 
 /// A TLS server cannot be shared between tasks, so each has its own.
 priv fn accept(listener: std.os.Fd, certs: SiteCerts, site: std.sync.Mutex<Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     // The caller has already made a server of these certificates.
     let .Ok(server) = try tls_server(certs) else { return }
-    defer server.close()
+    defer tls.Tls.close_server(move server)
     while !std.tasks.scope_cancelled() {
         match move try std.sys.Net.accept_nonblocking(listener) {
             .Ok(fd) => connection(move fd, server, site)
@@ -187,8 +187,8 @@ priv fn accept(listener: std.os.Fd, certs: SiteCerts, site: std.sync.Mutex<Site>
 }
 
 /// A connection that the client drops, or that the end of the run cuts, is only noted.
-priv fn connection(move fd: std.os.Fd, server: tls.TlsServer, site: std.sync.Mutex<Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn connection(move fd: std.os.Fd, server: tls.Server, site: std.sync.Mutex<Site>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
     let seed: [u8; 32] = [0; 32]
     match try std.sys.Random.bytes(32) {
         .Ok(drawn) => for i in 0..32 { seed[i] = drawn[i] }
@@ -198,13 +198,13 @@ priv fn connection(move fd: std.os.Fd, server: tls.TlsServer, site: std.sync.Mut
         }
     }
     try {
-        let hello = tls.io.Handshake.server_manual(server, move fd, seed)
+        let hello = tls.io.Handshake.server_manual(server, move fd, seed)?
         let sock = http.Socket.handshake(move hello, after_ms(WRITE_MS))?
         defer sock.close_before(after_ms(1000))
         requests(mut sock, site)?
     } catch {
         std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
-            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | std.io.TooLong { .. } | std.Malformed { .. } =>
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled | std.io.TooLong { .. } | std.Malformed { .. } =>
             site.with { mut s => s.log.push("connexion coupée") }
     }
 }
@@ -225,7 +225,7 @@ pub fn Head.of(method: str, target: str, bearer: str) -> Head { Head { method: m
 pub fn nap(ms: u64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.millis(ms.to_i64()))) is .Ok(_) }
 
 /// The next line, or nothing once the connection is closed or has said nothing for long.
-priv fn next_line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+priv fn next_line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let deadline = after_ms(IDLE_MS)
     loop {
@@ -240,7 +240,7 @@ priv fn next_line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std
     }
 }
 
-priv fn head(mut sock: http.Socket) -> Option<Head> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+priv fn head(mut sock: http.Socket) -> Option<Head> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     let .Some(first) = next_line(mut sock)? else { return .None }
     let words = first.split(" ")
@@ -260,7 +260,7 @@ priv fn head(mut sock: http.Socket) -> Option<Head> needs { std.sys.Net, std.sys
 }
 
 /// The requests of one connection, until it is closed or becomes a WebSocket.
-priv fn requests(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+priv fn requests(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     loop {
         let .Some(h) = head(mut sock)? else { return }
@@ -288,7 +288,7 @@ priv fn requests(mut sock: http.Socket, site: std.sync.Mutex<Site>) needs { std.
     }
 }
 
-priv fn upgrade(mut sock: http.Socket, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn upgrade(mut sock: http.Socket, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { std.sys.IoError, tls.Error } {
     let out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
     sock.write_all(std.bytes.of_str(out).view_of(), after_ms(WRITE_MS))?

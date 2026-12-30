@@ -94,7 +94,7 @@ fn exchange(replies: [str], requests: [Request]) -> (Vec<Result<Reply, Problem>>
 }
 
 test "R-057 R-058 R-059 R-061 one request with its headers, no redirect and no cookie" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
         let moved = "HTTP/1.1 307 Moved\r\nLocation: /other\r\nSet-Cookie: a=b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         let requests = [
             Request { method: .Post, url: "/a", bearer: .Some("t"), body: .Some("{\"k\":1}") },
@@ -118,7 +118,7 @@ test "R-057 R-058 R-059 R-061 one request with its headers, no redirect and no c
 }
 
 test "R-062 R-063 a POST or DELETE whose reply is lost is not sent again" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
         let requests = [Request { method: .Post, url: "/a", body: .Some("{}") }, Request { method: .Delete, url: "/b" }]
         // A third connection would leave the server waiting.
         let (results, seen) = exchange(["", ""], requests)?
@@ -130,7 +130,7 @@ test "R-062 R-063 a POST or DELETE whose reply is lost is not sent again" {
 }
 
 test "R-063 R-064 a refused connection surely sent nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
         let port = free_port()?
         let got = try Http.once(Request { method: .Get, url: "http://127.0.0.1:$port/secret" })
         assert got is .Err(.Unreachable { unsent: true })
@@ -139,7 +139,7 @@ test "R-063 R-064 a refused connection surely sent nothing" {
 }
 
 test "R-063 cleartext leaves only for 127.0.0.1" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
         for url in ["http://example.invalid/", "http://127.0.0.1.example.invalid/", "http://localhost:1/"] {
             let got = try Http.once(Request { method: .Get, url: url.clone() })
             assert got is .Err(.Unreachable { unsent: true })
@@ -148,7 +148,7 @@ test "R-063 cleartext leaves only for 127.0.0.1" {
 }
 
 test "R-065 a reply of several megabytes is read whole" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
         let body = std.text.with_capacity(9_000_000)
         for _ in 0..900_000u64 { body.push("0123456789") }
         let (results, _) = exchange([ok(body)], [Request { method: .Get, url: "/" }])?
@@ -184,7 +184,7 @@ test "the desktop layers give the time, identifiers and the zone name" {
 }
 
 test "R-059 R-062 a lost GET leaves once through `once`" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(client_config()), net.Http.Live } {
         let listener = listen()?
         defer std.sys.Net.close_quiet(move listener)
         let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"

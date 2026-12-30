@@ -26,7 +26,7 @@ fn frame(mut reply: std.bytes.Bytes, opcode: u8, payload: [u8]) {
 }
 
 /// Reads until the client cuts, with a close or with a reset. False when the deadline came first.
-fn cut_before(mut sock: http.Socket, dl: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn cut_before(mut sock: http.Socket, dl: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let rest = std.bytes.Bytes.new()
     let _: Option<()> = try { while sock.read(mut rest, 4096u64, dl)? > 0 {} }
     std.sys.Clock.now() < dl
@@ -35,7 +35,7 @@ fn cut_before(mut sock: http.Socket, dl: u64) -> bool needs { std.sys.Net, std.s
 /// Serves one connection. Returns what it saw: the request line, a header that would carry the token, then
 /// each frame.
 fn serve(listener: std.os.Fd, manner: Manner, reached: std.sync.Channel<()>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed, std.tasks.Cancelled } {
     let dl = http.read_deadline(std.sys.Clock.now(), 5000u64)
     let fd = loop {
@@ -110,14 +110,14 @@ fn serve(listener: std.os.Fd, manner: Manner, reached: std.sync.Channel<()>) -> 
 }
 
 fn served(listener: std.os.Fd, manner: Manner, reached: std.sync.Channel<()>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     try { serve(listener, manner, reached)? } catch {
         std.tasks.Cancelled { .. } => "server cancelled",
         std.sys.IoError { .. } => "server io error",
         std.io.TooLong { .. } => "server header line too long",
         std.Malformed { .. } => "server malformed header",
         tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
-            | tls.Error.Io { .. } => "server tls error",
+            | tls.Error.Io { .. } | tls.Error.Disabled => "server tls error",
     }
 }
 
@@ -136,7 +136,7 @@ fn shown(said: Said) -> str {
 
 /// Runs one link against the false server. The link is closed by us once a pong came.
 fn exchange(manner: Manner) -> Run
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let seen = ""
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
@@ -168,7 +168,7 @@ fn exchange(manner: Manner) -> Run
 
 test "R-193 R-194 R-197 R-208 the token travels in the first message only and we close with 1000" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let run = exchange(.Serves)?
@@ -179,7 +179,7 @@ test "R-193 R-194 R-197 R-208 the token travels in the first message only and we
 
 test "R-205 a closing by the server is answered and told with its code" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let run = exchange(.Closes { code: 1011 })?
@@ -191,7 +191,7 @@ test "R-205 a closing by the server is answered and told with its code" {
 
 test "R-205 a command waiting when the server speaks and closes at once hides neither" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         assert exchange(.Bursts)?.said == "ready m v|message {\"type\":\"bridge.error\"}|lost 1011 network|"
@@ -200,7 +200,7 @@ test "R-205 a command waiting when the server speaks and closes at once hides ne
 
 /// Cancels the link once the false server has what it will get. Returns what was said and what was seen.
 fn cancelled(manner: Manner) -> Run
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let seen = ""
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
@@ -234,7 +234,7 @@ fn cancelled(manner: Manner) -> Run
 
 test "R-208 before ready, cancelling the task cuts the link and nothing is said" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let opening = cancelled(.Silent)?
@@ -247,7 +247,7 @@ test "R-208 before ready, cancelling the task cuts the link and nothing is said"
 
 test "R-205 R-206 a cut connection is a network loss without a code" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         assert exchange(.Cuts)?.said == "ready m v|lost 0 network|"
@@ -256,7 +256,7 @@ test "R-205 R-206 a cut connection is a network loss without a code" {
 
 test "R-206 a redirect is not followed: it is a refusal with its status" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.sys.Dns.Live, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let run = exchange(.Redirects)?
@@ -270,7 +270,7 @@ test "R-206 a server that cannot be reached, or cleartext elsewhere, is a networ
     for server in servers {
         let log: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
         provide {
-            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+            std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
             std.sys.Dns.Live,
         } {
             let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
@@ -302,7 +302,7 @@ layer BothKinds: http.HostLookup {
 
 test "R-193 a server is reached by its IPv6 address when it has no other way" {
     provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?

@@ -22,7 +22,7 @@ fn browse(site: std.sync.Mutex<Site>) -> bool needs { std.sys.Net } fails { std.
 
 /// Signs in and reads what the pages of the app read, then signs out.
 fn account_part(server: str, site: std.sync.Mutex<Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, net.Http, net.Time, net.Ids, net.Pause, account.Store }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.tasks.Tasks, net.Http, net.Time, net.Ids, net.Pause, account.Store }
     fails { account.SignInFailed, net.Problem } {
     provide { account.Secrets.Live, account.Callback.Live, account.Waiting.Forever, account.Session.Live, webui.Memory.Live("bench") } {
         let attempt = account.begin(server, "Banc", "dans le banc")?
@@ -46,7 +46,7 @@ fn account_part(server: str, site: std.sync.Mutex<Site>)
 
 /// The live signals: the state machine of the app over a real WebSocket, until a chat is told blocked.
 fn live_part(server: str, token: str, site: std.sync.Mutex<Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, net.Time } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, net.Time } {
     provide { http.DnsLookup } {
         let url = "wss:${server[6..]}/ws/socket.io/?EIO=4&transport=websocket"
         let connected = try http.WsConn.connect(url, [], .None, http.WsDialConfig { allow_private_ips: true })
@@ -96,7 +96,7 @@ fn event_of(said: std.sync.Channel<str>, kind: str) -> std.json.Value {
 
 /// A turn of a call: heard, delegated, answered aloud.
 fn call_part(server: str, token: str, site: std.sync.Mutex<Site>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns, std.tasks.Tasks } {
     let commands: std.sync.Channel<call.Command> = std.sync.Channel.new(0)
     let said: std.sync.Channel<str> = std.sync.Channel.new(0)
     let auth = call.Auth { server: server.clone(), token: token.clone(), model_id: SITE_MODEL }
@@ -130,11 +130,11 @@ fn call_part(server: str, token: str, site: std.sync.Mutex<Site>)
 
 /// Serves a site with the certificates made in `dir` while the clients use it.
 fn tried(dir: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sys.Dns, std.tasks.Tasks, net.Http, net.Time, net.Ids, net.Pause, account.Store }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.TlsRoots.TestControl, std.sys.Dns, std.tasks.Tasks, net.Http, net.Time, net.Ids, net.Pause, account.Store }
     fails { std.sys.IoError, Broken } {
     let certs = make_certs(dir)?
     std.sys.TlsRoots.TestControl.set_pem(std.bytes.of_str(certs.ca_pem).view_of())
-    tls_server(certs)?.close()
+    tls.Tls.close_server(tls_server(certs)?)
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -151,7 +151,7 @@ fn tried(dir: str)
 test "the app's clients sign in, receive a signal, and hold over TLS a call that speaks while the server is silent" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.SystemFs,
-        std.sys.SystemProcess, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.TlsRoots.Test, http.DnsLookup,
+        std.sys.SystemProcess, std.sys.SystemEnv, std.tasks.PoolTasks, std.sys.TlsRoots.Test, tls.Unaudited, http.DnsLookup,
         http.Client.Reactor(net.client_config()), net.Http.Live, net.Time.Live("Europe/Paris"), net.Ids.Live,
         net.Pause.Live, account.Store.Memory,
     } {

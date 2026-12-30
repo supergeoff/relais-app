@@ -22,7 +22,8 @@ pub fn task_run(env: u64, this: u64) {
             if id == app.CHORES { try { app.do_chores(engine)? } catch { e => droid.died<()>(e) } }
             if id == app.KEEPER { try { app.keep_engine()? } catch { e => droid.died<()>(e) } }
             if id == app.ENGINE {
-                provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
+                // Android lends no OpenSSL to applications: only the TLS of Blood, which nobody has audited, is left.
+                provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, http.DnsLookup, http.Client.Reactor(net.client_config()), net.Http.Live,
                     droid.Prefs.Live, droid.Zone.Live, droid.Time.Live, net.Ids.Live, account.Secrets.Live, droid.Vault.Live,
                     droid.Audible.Live, droid.Audio.Live, droid.ble.Radio.Live } { app.run(engine) }
             }

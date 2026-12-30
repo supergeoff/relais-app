@@ -1,4 +1,4 @@
-/// A copy of the official package `jni` of Blood 0.0.26 (MIT, see licenses/), completed at the end: Blood
+/// A copy of the official package `jni` of Blood 0.0.28 (MIT, see licenses/), completed at the end: Blood
 /// refuses `std.Unsafe` to a package from outside the workspace.
 ///
 /// Minimal, opt-in pure-Blood JNI 1.6 `JNIEnv*` vtable bindings (zero C sources).

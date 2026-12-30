@@ -121,7 +121,7 @@ priv fn day(engine: u64, address: str, site: std.sync.Mutex<bench.Site>)
 pub fn journey_day(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let engine = droid.static_long(env, "engine")
-        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } { try {
+        provide { droid.Java.Live(app.context(engine)), std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, tls.Unaudited } { try {
             install_keystore()?
             try {
                 let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -215,7 +215,7 @@ priv fn watched(engine: u64, site: std.sync.Mutex<bench.Site>) needs { droid.Jav
 pub fn journey_vigil(env: u64, _this: u64) {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let first = droid.static_long(env, "engine")
-        provide { droid.Java.Live(app.context(first)), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } { try {
+        provide { droid.Java.Live(app.context(first)), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, tls.Unaudited } { try {
             try {
                 let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
                 defer std.sys.Net.close_quiet(move listener)
