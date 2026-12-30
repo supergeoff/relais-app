@@ -1,0 +1,438 @@
+/// The renewal of the account session against a sign-out, a new sign-in and a stop, on the real
+/// `account.Session.Live`, `app.Guarded` and `account.revoke`, on real threads. The server holds each request
+/// until the test answers it, so that two requests counted inside it did fly at once.
+/// The revocation is [account.revoke], which [run_revoke] calls and whose result it drops.
+namespace app
+
+/// The longest wait for anything: nothing hangs.
+const GATE_MS: i64 = 10000
+const NOW_S: i64 = 1000000
+const REFRESH: str = "POST /api/v1/auths/sessions/refresh"
+
+/// The answer of the server; status 0 loses it.
+struct Answer { status: u64, text: str }
+
+struct World {
+    stored: Option<account.Stored> = .None
+    /// Every session written to the store, and how often it was cleared.
+    saves: Vec<str> = []
+    clears: u64 = 0
+    /// How many saves of a renewed session are still to be refused.
+    refusals: u64 = 0
+    /// The requests in the order they reached the server, and their answers by the same place.
+    seen: Vec<str> = []
+    answers: Vec<Option<Answer>> = []
+    /// The requests that wait for their answer.
+    inside: u64 = 0
+    /// The request id held back until `held` is over: 0 for none.
+    hold_id: u64 = 0
+    holding: bool = false
+    ids: u64 = 0
+    /// Set by a task just before it asks for a token.
+    asking: bool = false
+    cancelled: bool = false
+}
+
+fn drop_world(move world: std.sync.Shared<std.sync.Mutex<World>>) { std.sync.Shared.release_mutex(move world) }
+
+fn read<R>(world: std.sync.Shared<std.sync.Mutex<World>>, what: |mut World| -> R from { what }) -> R {
+    std.sync.Shared.with_mutex(world, what)
+}
+
+/// False after [GATE_MS].
+fn reaches(world: std.sync.Shared<std.sync.Mutex<World>>, done: |mut World| -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..GATE_MS {
+        if std.sync.Shared.with_mutex(world, { mut w => done(mut w) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// False as soon as `still` is, over this time.
+fn stays(world: std.sync.Shared<std.sync.Mutex<World>>, ms: i64, still: |mut World| -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..ms {
+        if !std.sync.Shared.with_mutex(world, { mut w => still(mut w) }) { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+fn replies(world: std.sync.Shared<std.sync.Mutex<World>>, at: u64, status: u64, text: str) {
+    std.sync.Shared.with_mutex(world, { mut w =>
+        while w.answers.len() <= at { w.answers.push(.None) }
+        w.answers[at] = .Some(Answer { status, text: text.clone() })
+    })
+}
+
+fn given(mut w: World, at: u64) -> Option<Answer> {
+    if at >= w.answers.len() { return .None }
+    match w.answers[at] {
+        .Some(found) => .Some(Answer { status: found.status, text: found.text.clone() })
+        .None => .None
+    }
+}
+
+layer app.RaceHttp(move world: std.sync.Shared<std.sync.Mutex<World>>): net.Http needs { std.sys.Clock } {
+    defer drop_world(move world)
+
+    fn once(request: net.Request) -> net.Reply fails { net.Problem } {
+        let method = if request.method is .Post { "POST" } else if request.method is .Delete { "DELETE" } else { "GET" }
+        let body = match request.body {
+            .Some(text) => " ${text}"
+            .None => ""
+        }
+        let line = "$method ${request.url.replace(SERVER, "")}$body"
+        let at = std.sync.Shared.with_mutex(world, { mut w =>
+            w.seen.push(line.clone())
+            w.inside += 1
+            w.seen.len() - 1
+        })
+        let found: Option<Answer> = .None
+        for _ in 0..GATE_MS {
+            found = std.sync.Shared.with_mutex(world, { mut w => given(mut w, at) })
+            if found.is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        std.sync.Shared.with_mutex(world, { mut w => w.inside -= 1 })
+        let .Some(reply) = found else { fail net.Problem.Unreachable { unsent: false } }
+        if reply.status == 0 { fail net.Problem.Unreachable { unsent: false } }
+        net.Reply { status: reply.status, text: reply.text.clone() }
+    }
+}
+
+layer app.RaceStore(move world: std.sync.Shared<std.sync.Mutex<World>>): account.Store {
+    defer drop_world(move world)
+
+    fn load() -> Option<account.Stored> fails { account.NotKept } {
+        std.sync.Shared.with_mutex(world, { mut w => w.stored.clone() })
+    }
+
+    fn save(value: account.Stored) fails { account.NotKept } {
+        let refused = std.sync.Shared.with_mutex(world, { mut w =>
+            if value.pending_request_id.is_none() && w.refusals > 0 {
+                w.refusals -= 1
+                true
+            } else {
+                w.saves.push(value.to_json())
+                w.stored = .Some(value.clone())
+                false
+            }
+        })
+        if refused { fail account.NotKept {} }
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(world, { mut w =>
+            w.clears += 1
+            w.stored = .None
+        })
+    }
+}
+
+/// The ids of the renewals, numbered; one of them can be held back, between the load of the session and its save.
+layer app.RaceIds(move world: std.sync.Shared<std.sync.Mutex<World>>): net.Ids needs { std.sys.Clock } {
+    defer drop_world(move world)
+
+    fn uuid() -> str {
+        let n = std.sync.Shared.with_mutex(world, { mut w =>
+            w.ids += 1
+            if w.ids == w.hold_id { w.holding = true }
+            w.ids
+        })
+        for _ in 0..GATE_MS {
+            if !std.sync.Shared.with_mutex(world, { mut w => w.hold_id == n }) { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        "request-$n"
+    }
+}
+
+/// The ids of the relay itself, which are not counted.
+layer app.PhoneIds: net.Ids {
+    fn uuid() -> str { "phone" }
+}
+
+layer app.RaceTime: net.Time {
+    fn now() -> net.Now { net.Now { wall_ms: NOW_S * 1000, ticks_ms: 0 } }
+    fn offset_s(wall_ms: i64) -> i64 { 0 }
+    fn zone() -> str { "UTC" }
+}
+
+/// A session whose access token is over: any use renews it.
+fn over(session: str, access: str, refresh: str) -> account.Stored {
+    account.Stored { server: SERVER, session_id: session.clone(), access_token: access.clone(), expires_at: NOW_S,
+        refresh_token: refresh.clone() }
+}
+
+fn new_world() -> std.sync.Shared<std.sync.Mutex<World>> {
+    std.sync.Shared.new_mutex<World>(World { stored: .Some(over("s1", "access-1", "refresh-1")) })
+}
+
+fn renewed() -> str {
+    "{\"session_id\":\"s1\",\"token\":\"access-2\",\"expires_at\":${NOW_S + 900},\"refresh_token\":\"refresh-2\"}"
+}
+
+fn sent_as(request_id: str) -> str {
+    "$REFRESH {\"refresh_token\":\"refresh-1\",\"request_id\":\"$request_id\"}"
+}
+
+fn outcome_of(result: Result<str, net.Problem>) -> str {
+    match result {
+        .Ok(token) => token.clone()
+        .Err(problem) => if problem == .SessionExpired { "expired" } else if problem == .Broken { "broken" } else { "failed" }
+    }
+}
+
+fn ask_token() -> str needs { account.Session } { outcome_of(try account.Session.token(30)) }
+
+/// What the worker of the first generation does when it needs a token.
+fn worker_asks(guard: std.sync.Shared<std.sync.Mutex<Guard>>, tell: std.sync.Sink<RelayEvent>) -> str
+    needs { account.Store, net.Http, net.Time, net.Ids } {
+    provide { app.Guarded(guard.share(), 0, tell.share()), account.Session.Live } { ask_token() }
+}
+
+/// The sign-out of the real relay: the copy of the session it gives to revoke.
+fn signs_out(guard: std.sync.Shared<std.sync.Mutex<Guard>>) -> Option<account.Stored>
+    needs { account.Store, net.Time } {
+    let device = std.sync.Shared.new_mutex<Device>(Device {})
+    let left: Option<account.Stored> = .None
+    provide { app.PhoneIds, KeptPrefs(device.share()), app.Mouth(device.share()), app.Ears(device.share()) } {
+        let out: Vec<RelayEffect> = []
+        let r = Relay.new(guard.share(), "Phone", false, net.Time.now(), mut out)
+        let effects: Vec<RelayEffect> = []
+        r.step(.SignOut, net.Time.now(), mut effects)
+        for effect in effects {
+            if effect is .Revoke { session } { left = .Some(session.clone()) }
+        }
+        Relay.drop(move r)
+    }
+    std.sync.Shared.release_mutex(move device)
+    left
+}
+
+/// The number of events of this kind the tasks told, all read: 0 signed in, 1 expired.
+fn all_told(events: std.sync.Channel<RelayEvent>) -> (u64, u64) {
+    let signed: u64 = 0
+    let expired: u64 = 0
+    while events.try_recv() is .Ok(event) {
+        if event is .SignedIn { .. } { signed += 1 }
+        if event is .Expired { .. } { expired += 1 }
+    }
+    (signed, expired)
+}
+
+fn end_scene(move world: std.sync.Shared<std.sync.Mutex<World>>, move guard: std.sync.Shared<std.sync.Mutex<Guard>>,
+    move tell: std.sync.Sink<RelayEvent>, move events: std.sync.Channel<RelayEvent>) {
+    std.sync.Sink.release(move tell)
+    std.sync.Channel.close_drain(move events, { move left => let _ = left })
+    std.sync.Shared.release_mutex(move guard)
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "2a two callers at once renew once, and both get the new token" {
+    let world = new_world()
+    provide { std.sys.Host, std.tasks.PoolTasks, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        provide { account.Session.Live } {
+            scope {
+                let first = fork { ask_token() }
+                assert reaches(world, { mut w => w.inside == 1 })
+                let second = fork {
+                    std.sync.Shared.with_mutex(world, { mut w => w.asking = true })
+                    ask_token()
+                }
+                assert reaches(world, { mut w => w.asking })
+                // Its wait for the lock cannot be seen from outside: it has not ended and nothing left for a while.
+                assert stays(world, 100, { mut w => w.seen.len() == 1 && w.inside == 1 })
+                assert !std.tasks.Task.is_finished(second)
+                replies(world, 0, 200, renewed())
+                assert std.tasks.Task.join_ok(move first) == "access-2"
+                assert std.tasks.Task.join_ok(move second) == "access-2"
+            }
+        }
+        assert read(world, { mut w => w.seen.len() }) == 1
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "2b a lost reply is asked again with the same request id" {
+    let world = new_world()
+    replies(world, 0, 0, "")
+    replies(world, 1, 200, renewed())
+    provide { std.sys.Host, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()), account.Session.Live } {
+        assert ask_token() == "access-2"
+        assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-1"), sent_as("request-1")]
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "2c a cancellation during the request still saves the reply" {
+    let world = new_world()
+    provide { std.sys.Host, std.tasks.PoolTasks, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        provide { account.Session.Live } {
+            scope {
+                let asking = fork {
+                    let token = ask_token()
+                    if std.tasks.scope_cancelled() { std.sync.Shared.with_mutex(world, { mut w => w.cancelled = true }) }
+                    token
+                }
+                assert reaches(world, { mut w => w.inside == 1 })
+                std.tasks.Task.cancel(move asking)
+                replies(world, 0, 200, renewed())
+            }
+        }
+    }
+    // The task had been cancelled while its request waited.
+    assert read(world, { mut w => w.cancelled })
+    let kept = read(world, { mut w => w.stored.clone() })
+    let .Some(session) = kept else { return assert false }
+    assert session.refresh_token == "refresh-2" && session.pending_request_id == .None
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "2b after a reply that could not be saved, the old token leaves again with the same request id" {
+    let world = new_world()
+    std.sync.Shared.with_mutex(world, { mut w => w.refusals = 1 })
+    replies(world, 0, 200, renewed())
+    replies(world, 1, 200, renewed())
+    provide { std.sys.Host, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()), account.Session.Live } {
+        assert ask_token() == "broken"
+        assert read(world, { mut w => if w.stored is .Some(kept) { kept.refresh_token == "refresh-1" && kept.pending_request_id == .Some("request-1") } else { false } })
+        assert ask_token() == "access-2"
+        assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-1"), sent_as("request-1")]
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "2b a stop between the reply and its save: a new layer over the same store replays the request id" {
+    let world = new_world()
+    // Nothing of the reply reaches the store, as when the application stops before the save.
+    std.sync.Shared.with_mutex(world, { mut w => w.refusals = 1 })
+    replies(world, 0, 200, renewed())
+    replies(world, 1, 200, renewed())
+    provide { std.sys.Host, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        provide { account.Session.Live } {
+            assert ask_token() == "broken"
+        }
+        provide { account.Session.Live } {
+            assert ask_token() == "access-2"
+        }
+        assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-1"), sent_as("request-1")]
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "2d a sign-out while a renewal waits for its reply: nothing is saved afterwards" {
+    let world = new_world()
+    let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
+    let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+    let tell = events.sink()
+    provide { std.sys.Host, std.tasks.PoolTasks, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        scope {
+            let worker = fork { worker_asks(guard, tell) }
+            assert reaches(world, { mut w => w.inside == 1 })
+            let before = read(world, { mut w => w.saves.len() })
+            assert signs_out(guard).is_some()
+            assert read(world, { mut w => w.inside == 1 && w.stored.is_none() })
+            replies(world, 0, 200, renewed())
+            assert std.tasks.Task.join_ok(move worker) == "access-2"
+            assert read(world, { mut w => w.saves.len() == before && w.stored.is_none() })
+        }
+    }
+    assert all_told(events) == (0, 0)
+    end_scene(move world, move guard, move tell, move events)
+}
+
+/// A second account signs in while the renewal of the first one waits, which then gets this answer.
+fn signs_in_meanwhile(status: u64, text: str, first_gets: str) needs { std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let world = new_world()
+    let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
+    let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+    let tell = events.sink()
+    let second = over("s2", "access-other", "refresh-other")
+    provide { app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        scope {
+            let worker = fork { worker_asks(guard, tell) }
+            assert reaches(world, { mut w => w.inside == 1 })
+            provide { app.Saving(guard.share(), 0, tell.share()) } {
+                assert (try account.Store.save(second)) is .Ok(_)
+            }
+            assert read(world, { mut w => w.inside == 1 })
+            replies(world, 0, status, text)
+            assert std.tasks.Task.join_ok(move worker) == first_gets
+        }
+    }
+    assert read(world, { mut w => w.stored.clone() }) == .Some(second.clone())
+    assert read(world, { mut w => w.clears }) == 0
+    // The new sign-in only: the old session told no expiry.
+    assert all_told(events) == (1, 0)
+    end_scene(move world, move guard, move tell, move events)
+}
+
+test "2e a new sign-in while an old renewal waits: the new session stays whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        signs_in_meanwhile(200, renewed(), "access-2")
+    }
+}
+
+test "2e a new sign-in while an old renewal waits: an old 401 leaves the new session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        signs_in_meanwhile(401, "", "expired")
+    }
+}
+
+test "known: a sign-out before the request id is saved lets two renewals fly with two ids, and the session is not revoked" {
+    let world = new_world()
+    let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
+    let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+    let tell = events.sink()
+    // The id of the worker is held: it has loaded the session and saved nothing.
+    std.sync.Shared.with_mutex(world, { mut w => w.hold_id = 1 })
+    provide { std.sys.Host, std.tasks.PoolTasks, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        scope {
+            let worker = fork { worker_asks(guard, tell) }
+            assert reaches(world, { mut w => w.holding })
+            let .Some(left) = signs_out(guard) else { return assert false }
+            assert left.pending_request_id == .None
+            let revoker = fork { account.revoke(left.clone()) }
+            assert reaches(world, { mut w => w.inside == 1 })
+            std.sync.Shared.with_mutex(world, { mut w => w.hold_id = 0 })
+            // Both are inside the server: neither has an answer.
+            assert reaches(world, { mut w => w.inside == 2 })
+            assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-2"), sent_as("request-1")]
+            // The server takes the one of the worker first: the other consumed token gets 401.
+            replies(world, 1, 200, renewed())
+            assert std.tasks.Task.join_ok(move worker) == "access-2"
+            replies(world, 0, 401, "")
+            // The revocation reads 401 as a session already closed.
+            assert std.tasks.Task.join_ok(move revoker)
+        }
+    }
+    // No DELETE left, and the new token of the worker is nowhere.
+    assert read(world, { mut w => w.seen.len() == 2 && w.saves.is_empty() && w.stored.is_none() })
+    end_scene(move world, move guard, move tell, move events)
+}
+
+test "known: a sign-out during a renewal lets the same request fly twice" {
+    let world = new_world()
+    let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
+    let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
+    let tell = events.sink()
+    provide { std.sys.Host, std.tasks.PoolTasks, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        scope {
+            let worker = fork { worker_asks(guard, tell) }
+            assert reaches(world, { mut w => w.inside == 1 })
+            let .Some(left) = signs_out(guard) else { return assert false }
+            assert left.pending_request_id == .Some("request-1")
+            let revoker = fork { account.revoke(left.clone()) }
+            assert reaches(world, { mut w => w.inside == 2 })
+            assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-1"), sent_as("request-1")]
+            replies(world, 0, 200, renewed())
+            replies(world, 1, 200, renewed())
+            replies(world, 2, 200, "")
+            assert std.tasks.Task.join_ok(move worker) == "access-2"
+            assert std.tasks.Task.join_ok(move revoker)
+        }
+    }
+    assert read(world, { mut w => w.seen[2].clone() }) == "DELETE /api/v1/auths/sessions/s1"
+    end_scene(move world, move guard, move tell, move events)
+}
