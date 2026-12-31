@@ -830,7 +830,7 @@ fn Phone.dictation_taken(mut p: Phone, uid: u64, move take: call.Take, now: net.
         if take is .Understood { text: said, .. } { text = .Some(said.clone()) }
         p.awaited.push(Awaited { ticket: uid, session: p.session.clone(), id: id.clone(), answer })
         let effects: Vec<alerts.Effect> = []
-        p.alerts.dictated(uid, id, question, text, now, mut effects)
+        p.alerts.dictated_numbered(uid, id, question, text, answer, now, mut effects)
         p.relay(move effects, mut out)
     }
     p.forget_dictation(now, mut out)

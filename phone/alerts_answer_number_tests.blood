@@ -17,13 +17,15 @@ test "answer number: the result of a choice, from the server, has that of the ch
         blocked(mut r, "c1")
         r.holding = true
         send(mut r, .NumberedChoose { answer: 4u32, id: "a1", question: 0, choice: 0 })
-        // Ignored while the first is under way: the result is that of the first.
+        // Ignored while the first is under way: the badge only takes the result of its last number, and the
+        // other choice is not the one taken.
         send(mut r, .NumberedChoose { answer: 5u32, id: "a1", question: 0, choice: 1 })
         release(mut r)
-        assert numbered(r) == "a1 Sent 4"
+        assert numbered(r) == "a1 AlreadyHandled 5"
+        assert Server.resolved().len() == 1
         assert results(r) == ""
         send(mut r, .NumberedChoose { answer: 6u32, id: "a1", question: 0, choice: 0 })
-        assert numbered(r) == "a1 Sent 4, a1 AlreadyHandled 6"
+        assert numbered(r) == "a1 AlreadyHandled 5, a1 AlreadyHandled 6"
     }
 }
 
@@ -40,5 +42,167 @@ test "answer number: a decision that fails on the network keeps its number" {
         Server.cut(false)
         send(mut r, .NumberedDecide { answer: 3u32, id: "a1", allow: false })
         assert numbered(r) == "a1 NoNetwork 2, a1 Refused 3"
+    }
+}
+
+fn two_choices() -> str { ask_user([question("t", "Which one?", false, ["Train", "Car"])], false) }
+
+/// A first choice under way, the server holding it.
+fn choosing() -> Rig needs { All } {
+    waits("c1", two_choices())
+    let r = rig("a")
+    blocked(mut r, "c1")
+    r.holding = true
+    send(mut r, .NumberedChoose { answer: 1u32, id: "a1", question: 0, choice: 0 })
+    r
+}
+
+test "answer number: the same choice again takes its result" {
+    provide { Server.Fake } {
+        let r = choosing()
+        send(mut r, .NumberedChoose { answer: 2u32, id: "a1", question: 0, choice: 0 })
+        release(mut r)
+        assert numbered(r) == "a1 Sent 2"
+        assert results(r) == ""
+        assert Server.resolved().len() == 1
+    }
+}
+
+test "answer number: an ignored message without a number changes nothing" {
+    provide { Server.Fake } {
+        let r = choosing()
+        send(mut r, .Choose { id: "a1", question: 0, choice: 1 })
+        release(mut r)
+        assert numbered(r) == "a1 Sent 1"
+        assert results(r) == ""
+    }
+}
+
+test "answer number: another choice is told the failure of the first" {
+    provide { Server.Fake } {
+        let r = choosing()
+        send(mut r, .NumberedChoose { answer: 2u32, id: "a1", question: 0, choice: 1 })
+        Server.cut(true)
+        release(mut r)
+        assert numbered(r) == "a1 NoNetwork 2"
+        assert Server.resolved().is_empty()
+    }
+}
+
+test "answer number: a refusal touched while the approval is under way is told allowed" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        send(mut r, .NumberedDecide { answer: 1u32, id: "a1", allow: true })
+        send(mut r, .NumberedDecide { answer: 2u32, id: "a1", allow: false })
+        release(mut r)
+        assert numbered(r) == "a1 Allowed 2"
+        assert results(r) == ""
+        assert Server.resolved().len() == 1
+    }
+}
+
+test "answer number: a touch on the alert that replaced the one answered has the result under its id" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        send(mut r, .NumberedDecide { answer: 1u32, id: "a1", allow: true })
+        let resolving = first_job(mut r)
+        r.holding = false
+        waits("c1", call("c", "send_mail", "{\"to\":\"b\"}"))
+        blocked(mut r, "c1")
+        assert ids(r) == "a1 a2"
+        send(mut r, .NumberedDecide { answer: 2u32, id: "a2", allow: false })
+        r.jobs.push(move resolving)
+        release(mut r)
+        assert numbered(r) == "a2 Allowed 2"
+        assert results(r) == ""
+    }
+}
+
+test "answer number: a touch that crosses the disappearance of the request still has its result" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        send(mut r, .NumberedDecide { answer: 1u32, id: "a1", allow: false })
+        let resolving = first_job(mut r)
+        r.holding = false
+        waits("c1", "")
+        blocked(mut r, "c1")
+        assert gone(r) == "a1"
+        send(mut r, .NumberedDecide { answer: 2u32, id: "a1", allow: false })
+        r.jobs.push(move resolving)
+        release(mut r)
+        assert numbered(r) == "a1 Refused 2"
+    }
+}
+
+test "answer number: with several questions, only the last one is compared" {
+    provide { Server.Fake } {
+        for choice in [0i64, 1] {
+            let q = question("t", "Which one?", false, ["Train", "Car"])
+            waits("c$choice", ask_user([q.clone(), question("u", "When?", false, ["Now", "Later"])], false))
+            let r = rig("a")
+            blocked(mut r, "c$choice")
+            send(mut r, .NumberedChoose { answer: 1u32, id: "a1", question: 0, choice: 1 })
+            r.holding = true
+            send(mut r, .NumberedChoose { answer: 2u32, id: "a1", question: 1, choice: 0 })
+            send(mut r, .NumberedChoose { answer: 3u32, id: "a1", question: 1, choice })
+            release(mut r)
+            assert numbered(r) == if choice == 0 { "a1 Sent 3" } else { "a1 AlreadyHandled 3" }
+        }
+    }
+}
+
+/// A numbered dictated answer, as [Phone] gives it.
+fn say(mut r: Rig, ticket: u64, text: str, answer: u32) needs { All } {
+    let out: Vec<Effect> = []
+    r.alerts.dictated_numbered(ticket, "a1", 0, .Some(text.clone()), .Some(answer), now(r), mut out)
+    take_in(mut r, out)
+}
+
+test "answer number: a sentence dictated while the answer is under way gets the real result" {
+    provide { Server.Fake } {
+        for said in ["Train", "Car"] {
+            let r = choosing()
+            say(mut r, 7, said, 2u32)
+            assert r.outcomes.is_empty()
+            release(mut r)
+            assert r.outcomes == [.Some(if said == "Train" { link.Outcome.Sent } else { link.Outcome.AlreadyHandled })]
+            assert numbered(r) == "" && results(r) == ""
+        }
+    }
+}
+
+test "answer number: a later gesture takes the place of a dictation, which is told nothing" {
+    provide { Server.Fake } {
+        let r = choosing()
+        say(mut r, 7, "Car", 2u32)
+        say(mut r, 8, "Train", 3u32)
+        send(mut r, .NumberedChoose { answer: 4u32, id: "a1", question: 0, choice: 0 })
+        assert r.outcomes == [.None, .None]
+        release(mut r)
+        assert numbered(r) == "a1 Sent 4"
+        assert r.outcomes == [.None, .None]
+    }
+}
+
+test "answer number: a gesture after a dictated answer ends its ticket without a result" {
+    provide { Server.Fake } {
+        waits("c1", two_choices())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        say(mut r, 7, "Train", 1u32)
+        send(mut r, .NumberedChoose { answer: 2u32, id: "a1", question: 0, choice: 0 })
+        release(mut r)
+        assert numbered(r) == "a1 Sent 2"
+        assert r.outcomes == [.None]
     }
 }
