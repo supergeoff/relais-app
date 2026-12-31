@@ -1,4 +1,4 @@
-namespace bench
+namespace fakes
 
 fn outbox(r: FakeRealtime) -> Vec<str> {
     let out: Vec<str> = []

@@ -1,6 +1,6 @@
-/// The bench that replays the scenarios on the Blood code and compares with what the original printed.
+/// The false Open WebUI and the false voice server that the tests of `robo` talk to.
 Package {
-    name: "bench"
+    name: "fakes"
     deps: [
         Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "link" }

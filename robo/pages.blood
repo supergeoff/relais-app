@@ -341,7 +341,7 @@ pub fn pages_microphone(env: u64, _this: u64) {
                 defer std.sys.Net.close_quiet(move listener)
                 seed_account("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
                 let engine = relaunch(env)?
-                let site: std.sync.Mutex<bench.Site> = std.sync.Mutex.new(bench.Site.new())
+                let site: std.sync.Mutex<fakes.Site> = std.sync.Mutex.new(fakes.Site.new())
                 let failed: Option<str> = .None
                 scope {
                     let server = fork { serve_plain(listener, site) }

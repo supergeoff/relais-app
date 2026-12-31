@@ -1,5 +1,5 @@
 /// The port of `FakeWebUi`: an Open WebUI with its chats in memory.
-namespace bench
+namespace fakes
 
 pub struct Chat {
     pub title: str

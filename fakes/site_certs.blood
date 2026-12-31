@@ -1,5 +1,5 @@
 /// The authority and the server certificate of the site, made by `openssl` for each run.
-namespace bench
+namespace fakes
 
 pub struct SiteCerts {
     pub ca_pem: str

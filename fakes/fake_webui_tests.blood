@@ -1,4 +1,4 @@
-namespace bench
+namespace fakes
 
 fn served(mut f: FakeWebUi, method: str, target: str, body: str) -> str {
     match f.dispatch(method, target, body) {

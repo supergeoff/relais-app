@@ -1,0 +1,75 @@
+name: release
+
+# Les tests se jouent pendant le développement. Ils sont rejoués une seule fois ici, au tag v*, avant la publication.
+# Lancé à la main, le workflow fait un essai : il teste, construit et signe, sans rien publier.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: 0.0.28
+  BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Contrôler que l'étiquette porte la version du code
+        if: github.ref_type == 'tag'
+        run: grep -qF "\"--version-name\", \"${GITHUB_REF_NAME#v}\"" tools/build.blood
+
+      - name: Installer Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+
+      - name: Préparer le SDK Android
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK" "build-tools;35.0.0" "platforms;android-35" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+
+      - name: Récupérer les paquets
+        run: blood pkg fetch
+
+      - name: Tests rapides
+        run: blood test --skip-tag verify
+
+      - name: Construire l'APK
+        run: blood run tools.main -- assemble
+
+      - name: Signer l'APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELAIS_KEYSTORE_BASE64 }}
+          RELAIS_KEYSTORE: ${{ runner.temp }}/relais.keystore
+        run: |
+          [ -n "$KEYSTORE_BASE64" ] || { echo "::error::Le secret RELAIS_KEYSTORE_BASE64 manque."; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RELAIS_KEYSTORE"
+          trap 'rm -f "$RELAIS_KEYSTORE"' EXIT
+          blood run tools.main -- sign
+          # Une autre clé empêcherait la mise à jour des téléphones qui ont déjà l'application.
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs build/relais.apk | grep -qF 9ed843c54b9171b68b5b0acee91d47e71e50ffb5b303198d7ad3d21d442e48b3
+
+      - name: Publier la release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cp build/relais.apk "relais-$version.apk"
+          # checkout ne garde pas le message de l'étiquette, qui porte les notes.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" "relais-$version.apk" --verify-tag --title "RELAIS $version" --notes-file "$RUNNER_TEMP/notes.md"

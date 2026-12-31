@@ -1,4 +1,4 @@
-/// The five conditions of `docs/blood/SPEC.md` before the branch replaces `main`, on a clean clone.
+/// What a clean clone must show, from the conditions of `docs/blood/SPEC.md` that do not compare with version 2.3.
 namespace tools
 
 priv const INVENTORY: str = "docs/blood/inventaire"
@@ -11,12 +11,10 @@ priv const COUNTS: [(str, u64); 3] = [("relay", 380), ("app", 280), ("outils", 6
 /// Files that are not Blood and stay.
 priv const KEPT: [str; 6] = ["app/AndroidManifest.xml", "LICENSE", "README.md", ".gitignore", "mise.toml", "package.lock"]
 /// The folders that keep other files, and what these may be.
-priv const FOLDERS: [(str, str); 7] = [
-    ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("licenses/", ".txt .md"), ("bench/scenarios/", ".jsonl"),
-    ("bench/recordings/", ".txt"), ("link/testdata/", ".txt"), ("screens/testdata/", ".json"),
+priv const FOLDERS: [(str, str); 5] = [
+    ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("licenses/", ".txt .md"),
+    ("link/testdata/", ".txt"), ("screens/testdata/", ".json"),
 ]
-/// The development key of the build machine.
-priv const SIGNER: str = "9ed843c54b9171b68b5b0acee91d47e71e50ffb5b303198d7ad3d21d442e48b3"
 /// The day with the badge over Robolectric.
 priv const DAY: [str; 2] = ["fini RoboJourney.day\n", "fini RoboBadge.journey\n"]
 
@@ -72,7 +70,7 @@ fn described(line: str) -> Option<str> {
     .None
 }
 
-/// The behaviours that no test and no recording proves.
+/// The behaviours that no test proves.
 fn unproved(files: Vec<str>) -> Vec<str> needs { Machine } fails { Failed } {
     let step = "Comportements"
     let proofs = ""
@@ -155,12 +153,6 @@ fn unclean() -> Vec<str> needs { Machine } fails { Failed } {
     bad
 }
 
-/// The signature of the new APK.
-fn unsigned() -> Vec<str> needs { Machine } fails { Failed } {
-    if run("Signature", build_tool("apksigner"), ["verify", "--print-certs", APK])?.contains(SIGNER) { return [] }
-    ["$APK n'a pas la signature attendue"]
-}
-
 /// The review ends with `Verdict : ACCEPTÉ, commit <full hash>`, and nothing but this file may have changed since.
 fn unreviewed() -> Vec<str> needs { Machine } fails { Failed } {
     let mark = "Verdict : ACCEPTÉ, commit "
@@ -182,8 +174,7 @@ pub fn verify() needs { Machine } fails { Failed } {
     let changed = unclean()?
     let built = all_pass([["check"], ["lint"], ["test"], ["run", "tools.main", "--", "assemble"], ["run", "tools.main", "--", "sign"]])
     for problem in changed { built.push(problem.clone()) }
-    for problem in unsigned()? { built.push(problem.clone()) }
-    let replayed = all_pass([["run", "bench.main", "--", "replay"]])
+    let replayed: Vec<str> = []
     let badge = try {
         let said = run("Robolectric", "blood", ["run", "tools.main", "--", "robolectric"], "", true)?
         if said.contains(DAY[0]) && said.contains(DAY[1]) { "" } else { "le parcours du badge n'a pas été joué" }
@@ -218,7 +209,7 @@ test "the two ways of an inventory to describe a behaviour" {
 test "only the listed files may not be Blood" {
     assert !stray("app/res/raw/open.pcm")
     assert !stray("core/home.blood")
-    for path in ["docs/Old.kt", "LICENSE.sh", "app/res/Old.java", "bench/recordings/run.sh", "host/a.c"] { assert stray(path) }
+    for path in ["docs/Old.kt", "LICENSE.sh", "app/res/Old.java", "fakes/run.sh", "host/a.c"] { assert stray(path) }
     assert stray("scripts/apk.sh")
     assert stray("app/build.gradle.kts")
 }
