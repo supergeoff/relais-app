@@ -92,7 +92,7 @@ fn weigh(before: Questions, a: Move, mut s: Questions) {
     let sent = s.flight.id != 0 && (before.flight.id == 0 || a is .Reply | .Lost)
     if a is .Give { id, question, choice, voice } {
         let shown: u8 = if before.first == 0 { 0 } else { 1 }
-        if id == before.entry && before.flight.id != id && question == shown && choice != MUMBLE {
+        if id == before.entry && before.flight.id == 0 && question == shown && choice != MUMBLE {
             if question == 0 { s.meant_first = choice } else { s.meant_last = choice }
         }
         let later = sent && s.flight.dictated
@@ -158,14 +158,16 @@ fn plays(m: QuestionModel, before: Questions, a: Move) -> Questions {
             s.flight = Sheet {}
             if f.dictated { s.ended = RESULT }
             s.settled = true
-            if s.entry == f.id { leave(mut s) }
+            // Whichever alert shows the request by now.
+            leave(mut s)
             if s.reading != 0 { s.again = true } else { s.reading = 1 }
         }
         .Give { id, question, choice, voice } => {
             let now: u8 = if s.first == 0 { 0 } else { 1 }
             let end: u8 = if voice { RESULT } else { 0 }
             if s.flight.id == id && m.slip is .LockedSilently { return s }
-            if s.flight.id == id || id != s.entry {
+            // The lock is the request's: it holds for the alert that replaced the one answered.
+            if s.flight.id == id || s.flight.id != 0 || id != s.entry {
                 s.ended = end
                 return s
             }

@@ -93,6 +93,8 @@ priv const MODEL_FAILED: str = "Le modèle a échoué"
 priv const CHOICES: u64 = 12
 priv const LABEL_LIMIT: i64 = 80
 priv const DETAIL_LIMIT: i64 = 160
+/// As many chats as [webui.waiting] gives at most.
+priv const WAITING_PAGE: i64 = 50
 
 priv enum Kind {
     /// A request that blocks the chat.
@@ -146,6 +148,7 @@ pub struct Alerts {
     priv entries: Vec<Entry> = []
     /// Answered: what is read late must not alert again.
     priv settled: Set<str>
+    /// Answers in flight: the key of each request, and the id of the alert answered.
     priv resolving: Set<str>
     priv reading: Set<str>
     priv again: Set<str>
@@ -422,7 +425,13 @@ priv fn finish(mut a: Alerts, move pending: Pending, move done: Done, talking: T
         .Forget { number } => {
             if done is .Waiting { chats: .Some(waiting) } {
                 if by_number(a, number) is .Some(i) {
-                    if !waiting.contains(a.entries[i].chat_id) { drop_entry(mut a, i, mut out) }
+                    if !waiting.contains(a.entries[i].chat_id) {
+                        // Over for good, unless a full list may have left the chat out.
+                        if a.entries[i].kind is .Request { request } {
+                            if waiting.len().to_i64() < WAITING_PAGE { let _ = a.settled.insert(key_of(request)) }
+                        }
+                        drop_entry(mut a, i, mut out)
+                    }
                 }
             }
         }
@@ -748,6 +757,15 @@ priv fn by_number(a: Alerts, number: i64) -> Option<u64> {
     .None
 }
 
+priv fn by_key(a: Alerts, key: str) -> Option<u64> {
+    for i in 0..a.entries.len() {
+        if a.entries[i].kind is .Request { request } {
+            if key_of(request) == key { return .Some(i) }
+        }
+    }
+    .None
+}
+
 /// Requests first, then the newest ones.
 priv fn newer(x: Entry, y: Entry) -> bool {
     let request = x.kind is .Request { .. }
@@ -910,8 +928,16 @@ priv fn open(mut a: Alerts, id: str, mut out: Vec<Effect>) {
     out.push(.Badge { message: alert(a.entries[i], false) })
 }
 
+/// An answer is in flight for this alert, or for the request it shows.
+priv fn answering(a: Alerts, id: str) -> bool {
+    if a.resolving.contains(id.clone()) { return true }
+    let .Some(i) = by_id(a, id) else { return false }
+    let .Request { request } = a.entries[i].kind else { return false }
+    a.resolving.contains(key_of(request))
+}
+
 priv fn choose(mut a: Alerts, id: str, question: i64, choice: i64, mut out: Vec<Effect>) {
-    if a.resolving.contains(id.clone()) { return }
+    if answering(a, id) { return }
     let .Some(i) = by_id(a, id) else {
         result(id, .AlreadyHandled, mut out)
         return
@@ -936,7 +962,7 @@ priv fn questions_of(entry: Entry) -> Option<Vec<webui.Question>> {
 }
 
 priv fn decide(mut a: Alerts, id: str, allow: bool, mut out: Vec<Effect>) {
-    if a.resolving.contains(id.clone()) { return }
+    if answering(a, id) { return }
     let .Some(i) = by_id(a, id) else {
         result(id, .AlreadyHandled, mut out)
         return
@@ -963,7 +989,7 @@ priv enum Reaction {
 
 priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, mut out: Vec<Effect>) -> Reaction {
     let found = by_id(a, id)
-    if a.resolving.contains(id.clone()) { return .Said { outcome: .Some(.AlreadyHandled) } }
+    if answering(a, id) { return .Said { outcome: .Some(.AlreadyHandled) } }
     let .Some(i) = found else { return .Said { outcome: .Some(.AlreadyHandled) } }
     let .Some(list) = questions_of(a.entries[i]) else { return .Said { outcome: .Some(.Failed) } }
     if question != a.entries[i].answers.len().to_i64() {
@@ -1035,6 +1061,7 @@ priv fn resolve(mut a: Alerts, at: u64, move reply: webui.Reply, success: link.O
     let asked = request.clone()
     let id = a.entries[at].id.clone()
     let _ = a.resolving.insert(id.clone())
+    let _ = a.resolving.insert(key_of(asked))
     let pending: Pending = .Resolve {
         number: a.entries[at].number,
         chat_id: a.entries[at].chat_id.clone(),
@@ -1058,6 +1085,7 @@ priv fn resolved(
     mut out: Vec<Effect>,
 ) {
     let _ = a.resolving.remove(id.clone())
+    let _ = a.resolving.remove(key.clone())
     if ticket.is_none() { result(id, outcome, mut out) }
     if outcome != success && outcome != .AlreadyHandled {
         // The last question is asked again.
@@ -1066,9 +1094,12 @@ priv fn resolved(
         }
     } else {
         let _ = a.settled.insert(key.clone())
-        if by_number(a, number) is .Some(i) {
+        // By now the request may be shown by another alert, when the server changed its content. A chat holds
+        // one entry at most.
+        if by_key(a, key) is .Some(i) {
+            let shown = a.entries[i].id.clone()
             remove(mut a, i, mut out)
-            if outcome == .AlreadyHandled { out.push(.Badge { message: .AlertGone { id: id.clone() } }) }
+            if outcome == .AlreadyHandled || shown != id { out.push(.Badge { message: .AlertGone { id: shown } }) }
             tell_waiting(a, mut out)
         }
         // Another request may follow.

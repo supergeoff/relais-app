@@ -82,7 +82,18 @@ enum Hand {
 }
 
 @derive(Copy, Eq)
-enum Bug { None, OldIdAccepted, CutAllowed, NoLock, SentAgain, NotSettled }
+enum Bug {
+    None
+    OldIdAccepted
+    CutAllowed
+    NoLock
+    SentAgain
+    NotSettled
+    // What the phone did before: it locked the alert, ended its own entry only, and forgot a deleted request.
+    LocksTheAlert
+    EndsItsOwnOnly
+    ForgetsUnsettled
+}
 
 @derive(Copy)
 struct PermissionModel {
@@ -212,7 +223,10 @@ fn moves(m: PermissionModel, before: Permissions, a: Hand) -> Permissions {
             s.grouping = true
         }
         .Forgot => {
-            if s.forget == s.entry && !waits_there(s.server) { drop_held(mut s) }
+            if s.forget == s.entry && !waits_there(s.server) {
+                if s.entry != 0 && !(m.bug is .ForgetsUnsettled) { s.settled |= key(content_at(s, s.entry)) }
+                drop_held(mut s)
+            }
             s.forget = 0
         }
         .ForgotFails => s.forget = 0
@@ -225,7 +239,10 @@ fn moves(m: PermissionModel, before: Permissions, a: Hand) -> Permissions {
         .Receipt => s.received = true
         .Decide { id, allow } => {
             let live = id == s.entry || (m.bug is .OldIdAccepted && s.entry != 0)
-            let locked = s.one.id == id || s.two.id == id
+            let asked = if id == s.entry { key(content_at(s, id)) } else { 0 }
+            let same = !(m.bug is .LocksTheAlert) && asked != 0
+                && ((s.one.id != 0 && key(s.one.content) == asked) || (s.two.id != 0 && key(s.two.content) == asked))
+            let locked = s.one.id == id || s.two.id == id || same
             if (locked && !(m.bug is .NoLock)) || !live { return s }
             s.received = true
             let content = content_at(s, s.entry)
@@ -245,7 +262,9 @@ fn moves(m: PermissionModel, before: Permissions, a: Hand) -> Permissions {
                 return s
             }
             if !(m.bug is .NotSettled) { s.settled |= key(f.content) }
-            if s.entry == f.id { drop_held(mut s) }
+            // The request may be shown by another alert by now.
+            let held = s.entry != 0 && key(content_at(s, s.entry)) == key(f.content) && !(m.bug is .EndsItsOwnOnly)
+            if s.entry == f.id || held { drop_held(mut s) }
             ask_reading(mut s)
         }
         _ => {}
@@ -524,6 +543,10 @@ fn look_at(mut p: PermissionPhone, a: Hand, out: Vec<Effect>) -> Permissions {
     if p.alerts.settled.contains("c\nm-c\nc1") { s.settled |= 1 }
     if p.alerts.settled.contains("c\nm-c\nc2") { s.settled |= 2 }
     if p.alerts.reading.contains("c") != (s.reading != 0) { s.broken |= DRIFT }
+    for k in [1u8, 2] {
+        let sending = (s.one.id != 0 && key(s.one.content) == k) || (s.two.id != 0 && key(s.two.content) == k)
+        if p.alerts.resolving.contains("c\nm-c\nc$k") != sending { s.broken |= DRIFT }
+    }
     for n in 1..17 {
         let sending = s.one.id.to_u64() == n || s.two.id.to_u64() == n
         if p.alerts.resolving.contains("a$n") != sending { s.broken |= DRIFT }
@@ -553,9 +576,10 @@ impl verify.Sut<Permissions, Hand> for PermissionPhone {
 
 /// The server never changes a request nor loses its chat: every rule holds.
 const STEADY: PermissionModel = PermissionModel {}
-/// It does both, and the rules left are those that still hold.
-const CHANGING: PermissionModel = PermissionModel { changes: true, rules: 11 }
-const DELETING: PermissionModel = PermissionModel { deletes: true, rules: 11 }
+/// It does one or both: every rule holds but the one about what the server takes.
+const CHANGING: PermissionModel = PermissionModel { changes: true, rules: 31 }
+const DELETING: PermissionModel = PermissionModel { deletes: true, rules: 31 }
+const BOTH: PermissionModel = PermissionModel { changes: true, deletes: true, rules: 31 }
 
 fn follows(m: PermissionModel) needs { std.test.Asserts } {
     let spec = permissions(m)
@@ -567,14 +591,13 @@ fn follows(m: PermissionModel) needs { std.test.Asserts } {
 test "1a 1b 1c 1d 1e hold for a server that never changes a request, and the phone follows" { follows(STEADY) }
 
 @timeout(ms: 120000)
-test "1a 1b 1d hold for a server that changes a request, and the phone follows" { follows(CHANGING) }
+test "1a 1b 1c 1d 1e hold for a server that changes a request, and the phone follows" { follows(CHANGING) }
 
 @timeout(ms: 120000)
-test "1a 1b 1d hold for a server that loses the chat, and the phone follows" { follows(DELETING) }
+test "1a 1b 1c 1d 1e hold for a server that loses the chat, and the phone follows" { follows(DELETING) }
 
-test "1a 1b 1d hold for a server that does both" {
-    let _ = permissions(PermissionModel { changes: true, deletes: true, rules: 11 }).explore(.{ name: "permissions" })
-}
+@timeout(ms: 240000)
+test "1a 1b 1c 1d 1e hold for a server that does both, and the phone follows" { follows(BOTH) }
 
 test "the situations that matter are reached" {
     let space = permissions(PermissionModel { changes: true, deletes: true, rules: 11 }).explore(.{ name: "permissions" })
@@ -601,16 +624,21 @@ test "each planted error is caught" {
         broke("no lock", Bug.NoLock, "1c"),
         broke("sent again by itself", Bug.SentAgain, "1d"),
         broke("nothing is settled", Bug.NotSettled, "1e"),
+        broke_in(CHANGING, "the alert is locked, not the request", Bug.LocksTheAlert, "1c"),
+        broke_in(CHANGING, "only the answered entry ends", Bug.EndsItsOwnOnly, "1e"),
+        broke_in(DELETING, "a deleted request is not settled", Bug.ForgetsUnsettled, "1e"),
     ])
 }
 
-fn broke(name: str, bug: Bug, rule: str) -> verify.BreakVerdict {
+fn broke(name: str, bug: Bug, rule: str) -> verify.BreakVerdict { broke_in(STEADY, name, bug, rule) }
+
+fn broke_in(world: PermissionModel, name: str, bug: Bug, rule: str) -> verify.BreakVerdict {
     let bits = [("1a", OLD_ID), ("1b", CUT), ("1c", TWO_ANSWERS), ("1d", BY_ITSELF), ("1e", TOLD_AGAIN)]
     let rules: u8 = 0
     for b in bits {
         if b.0 == rule { rules = b.1 }
     }
-    verify.breaks(name, tried(PermissionModel { bug, rules }), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
+    verify.breaks(name, tried(PermissionModel { changes: world.changes, deletes: world.deletes, bug, rules }), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
 test "the phone does not follow a wrong model" {
@@ -624,21 +652,32 @@ test "the phone does not follow a wrong model" {
     }
 }
 
-// What breaks, with the shortest way to it.
-
-test "known: 1c breaks when the server changes a request being answered" {
-    assert told_of(tried(PermissionModel { changes: true, rules: TWO_ANSWERS }))
-        == "1c: blocked, server reads chat, change, reading back, blocked, server reads chat, allow 1, reading back, allow 2"
+test "the phone does not follow what it did before" {
+    let before = [
+        PermissionModel { changes: true, bug: Bug.LocksTheAlert, rules: 0 },
+        PermissionModel { changes: true, bug: Bug.EndsItsOwnOnly, rules: 0 },
+        PermissionModel { deletes: true, bug: Bug.ForgetsUnsettled, rules: 0 },
+    ]
+    for m in before {
+        let phone = permission_phone(0)
+        let spec = permissions(m)
+        let space = spec.try_explore(.{ name: "before", max_states: .Some(200000) })
+        assert spec.try_conform(space.space, mut phone, .{ name: "before" }) is .Violated { .. }
+    }
 }
 
-test "known: 1e breaks when the server changes a request being answered" {
-    assert told_of(tried(PermissionModel { changes: true, rules: TOLD_AGAIN }))
-        == "1e: blocked, server reads chat, change, reading back, blocked, server reads chat, allow 1, server takes 1, reading back, reply 1, group delay"
+// The rules that a change or a deletion broke, and what stays with the server.
+
+test "1c holds when the server changes a request being answered" {
+    follows(PermissionModel { changes: true, rules: TWO_ANSWERS })
 }
 
-test "known: 1e breaks when a chat is deleted during a reading" {
-    assert told_of(tried(PermissionModel { deletes: true, rules: TOLD_AGAIN }))
-        == "1e: blocked, server reads chat, reading back, blocked, server reads chat, chat deleted, allow 1, server takes 1, reply 1, waiting list back, reading back, group delay"
+test "1e holds when the server changes a request being answered" {
+    follows(PermissionModel { changes: true, rules: TOLD_AGAIN })
+}
+
+test "1e holds when a chat is deleted during a reading" {
+    follows(PermissionModel { deletes: true, rules: TOLD_AGAIN })
 }
 
 test "known: the server may take an answer for a content that was never shown" {
@@ -663,7 +702,7 @@ fn take_job(mut r: Rig, resolve: bool) -> Asked needs { std.test.Asserts } {
     Asked { id: 0, job: .Waiting }
 }
 
-test "known: two answers fly for one request of the server" {
+test "one answer flies for one request of the server" {
     provide { Server.Fake } {
         waits("c1", mail("a"))
         let r = rig("a")
@@ -679,11 +718,19 @@ test "known: two answers fly for one request of the server" {
         for asked in r.jobs {
             if asked.job is .Resolve { request, .. } { flying.push(request.call_id.clone()) }
         }
-        assert flying == ["c", "c"]
+        assert flying == ["c"]
+        // The network fails: a new gesture answers the alert that replaced the first one.
+        let resolving = take_job(mut r, true)
+        event(mut r, .Job { id: resolving.id, done: .Resolve { result: .Err(.Unreachable { unsent: false }) } })
+        assert results(r) == "a1 NoNetwork"
+        decide_it(mut r, "a2", true)
+        let again = take_job(mut r, true)
+        event(mut r, .Job { id: again.id, done: run(again.job) })
+        assert results(r) == "a1 NoNetwork, a2 Allowed"
     }
 }
 
-test "known: a request just settled is announced under its new content" {
+test "a request just settled is not announced under its new content" {
     provide { Server.Fake } {
         waits("c1", mail("a"))
         let r = rig("a")
@@ -697,16 +744,16 @@ test "known: a request just settled is announced under its new content" {
         waits("c1", "")
         let resolving = take_job(mut r, true)
         event(mut r, .Job { id: resolving.id, done: run(resolving.job) })
-        assert results(r) == "a1 Allowed" && ids(r) == "a1"
+        assert results(r) == "a1 Allowed" && gone(r) == "a1 a2"
         // The reading that follows is slower than the delay of the group.
         pass(mut r, 1000)
-        assert ids(r) == "a1 a2"
+        assert ids(r) == "a1"
         release(mut r)
-        assert gone(r) == "a1 a2"
+        assert ids(r) == "a1" && gone(r) == "a1 a2"
     }
 }
 
-test "known: a deleted request is announced again by a late reading, and stays" {
+test "a deleted request is not announced again by a late reading" {
     provide { Server.Fake } {
         waits("c1", mail("a"))
         let r = rig("a")
@@ -722,7 +769,7 @@ test "known: a deleted request is announced again by a late reading, and stays" 
         assert results(r) == "a1 Failed" && gone(r) == "a1"
         event(mut r, .Job { id: reading.id, done: move late })
         pass(mut r, 60000)
-        assert ids(r) == "a1 a2" && gone(r) == "a1"
+        assert ids(r) == "a1" && gone(r) == "a1"
     }
 }
 
