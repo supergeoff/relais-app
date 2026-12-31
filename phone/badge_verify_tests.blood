@@ -786,7 +786,11 @@ fn follow_part(m: PairModel, g: PairGraph, start: u64, replayed: std.sync.Atomic
         let offered: Vec<Move> = []
         verify.Model.actions(m, s, mut offered)
         for a in offered {
-            let .Some(t) = verify.Model.step(m, s, a) else { continue }
+            // `conform` also tries a move offered then refused. This model has none; one would fail here.
+            let .Some(t) = verify.Model.step(m, s, a) else {
+                stop.store(true, .Relaxed)
+                return i
+            }
             verify.Sut.reset(mut phone)
             let same = verify.Sut.observe(phone) == g.states[0]
             for j in way {
