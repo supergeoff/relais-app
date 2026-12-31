@@ -67,7 +67,7 @@
 ["plan","POST /api/v1/auths/sessions/requests",[200,{"session_id":"0b6f7c2e-3d1a-4f57-9a0e-2c5d8b1e4a90"}]]
 ["begin","<server>","Pixel é","dans RELAIS"]
 ["plan","POST /api/v1/auths/sessions/exchange",[200,{"session_id":"s2","token":"a2","token_type":"Bearer","expires_at":1003600,"refresh_token":"r2","refresh_expires_at":9999999}]]
-["plan","DELETE /",[200,{}]]
+["plan","POST /api/v1/auths/signout",[200,{}]]
 ["await",true]
 ["browser","GET /callback?state=<state>&code=abc HTTP/1.1\r\nHost: x\r\n\r\n"]
 ["result"]

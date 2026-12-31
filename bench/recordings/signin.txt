@@ -62,7 +62,7 @@ http POST /api/v1/auths/sessions/requests {"name":"Pixel é","redirect_uri":"htt
 = <server>/auth/sessions/<uuid>
 http POST /api/v1/auths/sessions/exchange {"session_id":"<uuid>","code":"abc","code_verifier":"AQgPFh0kKzI5QEdOVVxjanF4f4aNlJuiqbC3vsXM09o","redirect_uri":"http://127.0.0.1:<port>/callback"}
 saving
-http DELETE /api/v1/auths/sessions/s2
+http POST /api/v1/auths/signout
 page "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 129\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<!doctype html><meta charset=\"utf-8\"><title>Relais du badge</title><p>La connexion a échoué. La suite se passe dans RELAIS.</p>"
 ! sign_in NOT_SAVED
 == timeout
