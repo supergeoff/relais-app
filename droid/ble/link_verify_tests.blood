@@ -11,6 +11,10 @@ const OLD: u8 = 2
 const ATTEMPT: u8 = 4
 const FORGOTTEN: u8 = 8
 const CANCELLED: u8 = 16
+/// A refusal or a lost key of the attempt under way ends it.
+const REFUSED: u8 = 32
+/// An old KEY_MISSING ends the attempt under way: judged apart, as the link cannot always tell it.
+const OLD_KEY: u8 = 64
 
 /// A broadcast on its way: 0 none, 1 of the attempt under way, 2 of an ended one, 3 a second copy.
 @derive(Copy, Eq, Hash)
@@ -75,11 +79,11 @@ enum Act {
 }
 
 @derive(Copy, Eq)
-enum Slip { None, KeepsOldLink, NoNumberCheck, KeepsBadge, CancelKeepsAttempt }
+enum Slip { None, KeepsOldLink, NoNumberCheck, KeepsBadge, CancelKeepsAttempt, TakesAny, DropsAll }
 
 @derive(Copy)
 struct BleModel {
-    rules: u8 = 31
+    rules: u8 = 127
     slip: Slip = Slip.None
     links: u8 = 3
     assocs: u8 = 2
@@ -238,6 +242,8 @@ fn plays(m: BleModel, before: Ble, a: Act) -> Ble {
         .Up => {
             s.connected = true
             s.retry = false
+            // A pairing still under way is the one this attempt now waits for: its refusal is one of this attempt.
+            if s.associating && s.pairing == 1 { s.pairing_old = false }
             if s.pairing == 2 {
                 s.setup = true
             } else if !s.associating {
@@ -294,7 +300,9 @@ fn plays(m: BleModel, before: Ble, a: Act) -> Ble {
             if s.unbonding {
                 s.unbonding = false
                 join(mut s)
-            } else {
+            } else if m.slip is .TakesAny
+                || (!(m.slip is .DropsAll) && (!s.associating || (s.connected && s.pairing == 0)))
+            {
                 lost(mut s)
             }
         }
@@ -304,7 +312,8 @@ fn plays(m: BleModel, before: Ble, a: Act) -> Ble {
         }
         .KeyGone { again } => {
             s.key = if again { 3 } else { 0 }
-            if !s.unbonding { lost(mut s) }
+            let ignored = m.slip is .DropsAll || (s.associating && s.pairing == 1 && !(m.slip is .TakesAny))
+            if !s.unbonding && !ignored { lost(mut s) }
         }
         .Old { kind, .. } => {
             if m.slip is .NoNumberCheck && kind == .Down && s.live != 0 {
@@ -338,7 +347,15 @@ fn judge(before: Ble, a: Act, s: Ble) -> u8 {
     let broken: u8 = 0
     if s.open > 1 { broken |= ONE }
     if is_old(before, a) && changed(before, s) { broken |= OLD }
-    if is_old(before, a) && before.associating && !s.associating { broken |= ATTEMPT }
+    // An old message that ends an attempt already refused, and not yet told so, changes nothing for the user.
+    let doomed = a is .Unbonded { .. } && before.none_new != 0 && before.connected && before.pairing == 0
+    if is_old(before, a) && !doomed && before.associating && !s.associating {
+        broken |= if a is .KeyGone { .. } { OLD_KEY } else { ATTEMPT }
+    }
+    // The pairing refused (Android has none, the link is up) or the key lost, during this attempt.
+    let refusal = a is .Unbonded { .. } && current_none(before) == 1 && before.connected && before.pairing == 0
+    let key_lost = a is .KeyGone { .. } && before.key == 1
+    if before.associating && (refusal || key_lost) && s.associating { broken |= REFUSED }
     if s.forgotten && (s.saved || s.opened > before.opened) { broken |= FORGOTTEN }
     if s.cancelled && ((!before.saved && s.saved) || (before.repair && !s.repair && s.saved)) { broken |= CANCELLED }
     broken
@@ -380,6 +397,7 @@ impl verify.Model<Ble, Act> for BleModel {
     fn check(_m: Self, s: Ble, mut broken: Vec<verify.FailureId>) {
         let names: Vec<(u8, str)> = [
             (ONE, "4a-one"), (OLD, "4a-old"), (ATTEMPT, "4a-attempt"), (FORGOTTEN, "4b"), (CANCELLED, "4c"),
+            (REFUSED, "4a-refused"), (OLD_KEY, "4a-attempt-key"),
         ]
         for rule in names {
             if (s.broken & rule.0) != 0 { broken.push(verify.FailureId.invariant(rule.1, .Custom("rule"))) }
@@ -654,15 +672,15 @@ fn found_by(m: BleModel) -> str { told_of(m, tried(m)) }
 // The rules.
 
 @timeout(ms: 600000)
-test "4a one link, 4b and 4c hold in the whole world" {
-    let m = BleModel { rules: ONE | FORGOTTEN | CANCELLED }
-    assert found_by(m) == "proved 19734 states 227036 edges"
+test "4a one link, a new attempt and its refusals, 4b and 4c hold in the whole world" {
+    let m = BleModel { rules: ONE | ATTEMPT | REFUSED | FORGOTTEN | CANCELLED }
+    assert found_by(m) == "proved 19560 states 224825 edges"
 }
 
 @timeout(ms: 600000)
 test "the link follows the model in the whole world" {
     let m = BleModel { judged: false }
-    assert found_by(m) == "proved 19734 states 227036 edges"
+    assert found_by(m) == "proved 19560 states 224825 edges"
     let spec = ble(m)
     let space = spec.explore(.{ name: "link" })
     let phone = ble_phone(m)
@@ -671,14 +689,14 @@ test "the link follows the model in the whole world" {
 
 @timeout(ms: 600000)
 test "4a 4b 4c hold when Android says nothing of an ended attempt" {
-    assert found_by(BleModel { stale: false }) == "proved 12273 states 114394 edges"
+    assert found_by(BleModel { stale: false }) == "proved 12099 states 112599 edges"
 }
 
 @timeout(ms: 600000)
 test "known: 4a the shortest ways a late broadcast changes the link" {
     assert found_by(BleModel { rules: OLD }) == "4a-old: associate; badge found; cancel; BOND_NONE"
-    assert found_by(BleModel { rules: ATTEMPT }) == "4a-attempt: associate; badge found; BOND_NONE, twice; BOND_NONE"
-    assert found_by(BleModel { rules: ATTEMPT, doubles: false }) == "4a-attempt: forget; associate; badge found; BOND_NONE"
+    assert found_by(BleModel { rules: OLD_KEY }) == "4a-attempt-key: service start; connected; key lost; associate; badge found; BOND_NONE; KEY_MISSING"
+    assert found_by(BleModel { rules: OLD_KEY, doubles: false }) == "4a-attempt-key: service start; connected; key lost; associate; badge found; BOND_NONE; KEY_MISSING"
 }
 
 @timeout(ms: 600000)
@@ -715,12 +733,14 @@ test "each planted error about the link is caught" {
         slipped("an old callback closes the link", BleModel { rules: OLD, slip: .NoNumberCheck, stale: false }, "4a-old"),
         slipped("forget leaves the badge in the settings", BleModel { rules: FORGOTTEN, slip: .KeepsBadge }, "4b"),
         slipped("a cancel keeps the association", BleModel { rules: CANCELLED, slip: .CancelKeepsAttempt }, "4c"),
+        slipped("a late broadcast ends the next attempt", BleModel { rules: ATTEMPT, slip: .TakesAny }, "4a-attempt"),
+        slipped("a refusal of the attempt is dropped", BleModel { rules: REFUSED, slip: .DropsAll }, "4a-refused"),
     ])
 }
 
 @timeout(ms: 600000)
 test "the link does not follow a wrong model" {
-    for slip in [Slip.KeepsOldLink, Slip.NoNumberCheck, Slip.KeepsBadge, Slip.CancelKeepsAttempt] {
+    for slip in [Slip.KeepsOldLink, Slip.NoNumberCheck, Slip.KeepsBadge, Slip.CancelKeepsAttempt, Slip.TakesAny, Slip.DropsAll] {
         let m = BleModel { judged: false, slip }
         let spec = ble(m)
         let phone = ble_phone(m)
@@ -743,7 +763,7 @@ fn found_again(mut r: Run) needs { Radio, core.Prefs } {
     let _ = told(mut r)
 }
 
-test "known: 4a the late BOND_NONE of a forget ends the next association of the same badge" {
+test "4a the late BOND_NONE of a forget does not end the next association of the same badge" {
     provide { FakeRadio, MemoryPrefs } {
         let r = new_run()
         ready(mut r)
@@ -755,15 +775,23 @@ test "known: 4a the late BOND_NONE of a forget ends the next association of the 
         Rig.set_bond(10)
         Rig.set("paired", false)
         found_again(mut r)
+        step(mut r, .BondState { address: BADGE, state: 10 })
         assert r.l.associating()
+        assert !told(mut r).contains("failed")
+        // Said once more when the new link is up and pairs.
+        step(mut r, state_of(r, live_of(r), 0, 2))
+        Rig.set_bond(11)
+        step(mut r, .BondState { address: BADGE, state: 10 })
+        assert r.l.associating()
+        // This one is refused: Android has no pairing any more.
+        Rig.set_bond(10)
         step(mut r, .BondState { address: BADGE, state: 10 })
         assert !r.l.associating()
-        assert told(mut r).contains("failed")
-        assert core.Settings.read().badge.is_none()
+        assert told(mut r).contains("problem Association refusée.")
     }
 }
 
-test "known: 4a a BOND_NONE said twice ends the association of the same badge" {
+test "4a a BOND_NONE said twice does not end the association of the same badge" {
     provide { FakeRadio, MemoryPrefs } {
         let r = new_run()
         saved()
@@ -773,11 +801,25 @@ test "known: 4a a BOND_NONE said twice ends the association of the same badge" {
         step(mut r, .BondState { address: BADGE, state: 10 })
         assert r.l.associating()
         step(mut r, .BondState { address: BADGE, state: 10 })
-        assert !r.l.associating()
-        assert told(mut r).contains("failed")
+        assert r.l.associating()
+        assert !told(mut r).contains("failed")
     }
 }
 
+test "4a a late KEY_MISSING does not end an association that pairs" {
+    provide { FakeRadio, MemoryPrefs } {
+        let r = new_run()
+        Rig.set_bond(10)
+        found_again(mut r)
+        step(mut r, state_of(r, live_of(r), 0, 2))
+        Rig.set_bond(11)
+        step(mut r, .KeyMissing { address: BADGE })
+        assert r.l.associating()
+        assert !told(mut r).contains("failed")
+    }
+}
+
+/// The link cannot tell it from a key lost now: A-160 refuses a KEY_MISSING that comes before the connection.
 test "known: 4a a late KEY_MISSING ends the next association of the same badge" {
     provide { FakeRadio, MemoryPrefs } {
         let r = new_run()
@@ -790,6 +832,10 @@ test "known: 4a a late KEY_MISSING ends the next association of the same badge" 
         assert !r.l.associating()
         assert told(mut r).contains("failed")
     }
+}
+
+fn live_of(r: Run) -> u64 {
+    if r.l.gatt is .Some(g) { g.id } else { 0 }
 }
 
 /// Allowed by the documentation (A-152, A-160): the pairing really is gone.
