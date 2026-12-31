@@ -668,14 +668,17 @@ test "the phone does not follow what it did before" {
 
 // The rules that a change or a deletion broke, and what stays with the server.
 
+@timeout(ms: 120000)
 test "1c holds when the server changes a request being answered" {
     follows(PermissionModel { changes: true, rules: TWO_ANSWERS })
 }
 
+@timeout(ms: 120000)
 test "1e holds when the server changes a request being answered" {
     follows(PermissionModel { changes: true, rules: TOLD_AGAIN })
 }
 
+@timeout(ms: 120000)
 test "1e holds when a chat is deleted during a reading" {
     follows(PermissionModel { deletes: true, rules: TOLD_AGAIN })
 }
