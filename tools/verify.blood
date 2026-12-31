@@ -11,9 +11,9 @@ priv const COUNTS: [(str, u64); 3] = [("relay", 380), ("app", 280), ("outils", 6
 /// Files that are not Blood and stay.
 priv const KEPT: [str; 6] = ["app/AndroidManifest.xml", "LICENSE", "README.md", ".gitignore", "mise.toml", "package.lock"]
 /// The folders that keep other files, and what these may be.
-priv const FOLDERS: [(str, str); 5] = [
+priv const FOLDERS: [(str, str); 6] = [
     ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("licenses/", ".txt .md"),
-    ("link/testdata/", ".txt"), ("screens/testdata/", ".json"),
+    ("link/testdata/", ".txt"), ("screens/testdata/", ".json"), (".github/workflows/", ".yml"),
 ]
 /// The day with the badge over Robolectric.
 priv const DAY: [str; 2] = ["fini RoboJourney.day\n", "fini RoboBadge.journey\n"]
