@@ -1,0 +1,801 @@
+/// The permissions of one chat, explored in every order: the server, the phone and the hand on the badge.
+/// The first request has two contents under one key, as when the server changes it; the second is cut.
+namespace phone.alerts
+
+// What waits at the server, and also a content: 1 and 2 are the first request, 3 is the second.
+const NOTHING: u8 = 0
+const FIRST: u8 = 1
+const CHANGED: u8 = 2
+const SECOND: u8 = 3
+const DELETED: u8 = 4
+const FINISHED: u8 = 5
+
+// The stages of an answer sent.
+const SENT: u8 = 1
+const TAKEN: u8 = 2
+const CONFLICT: u8 = 3
+const UNKNOWN_CHAT: u8 = 4
+
+// The rules, as bits.
+const OLD_ID: u8 = 1
+const CUT: u8 = 2
+const TWO_ANSWERS: u8 = 4
+const BY_ITSELF: u8 = 8
+const TOLD_AGAIN: u8 = 16
+const UNSEEN: u8 = 32
+const ALL_RULES: u8 = 63
+/// The real code disagrees with itself: only [PermissionPhone] sets it.
+const DRIFT: u8 = 128
+
+/// An answer in flight; `id` 0 is none.
+@derive(Copy, Eq, Hash)
+struct Flight { id: u8 = 0, content: u8 = 0, allow: bool = false, stage: u8 = 0 }
+
+@derive(Copy, Eq, Hash)
+struct Permissions {
+    server: u8 = 1
+    /// 0 no reading, 1 asked, else 2 + what the server gave.
+    reading: u8 = 0
+    again: bool = false
+    /// The alert the phone holds, 0 for none.
+    entry: u8 = 0
+    received: bool = false
+    /// The alerts made so far, and their contents, two bits each.
+    count: u8 = 0
+    made: u32 = 0
+    grouping: bool = false
+    fresh: bool = false
+    one: Flight = Flight {}
+    two: Flight = Flight {}
+    /// The alert whose chat is looked for in the waiting list.
+    forget: u8 = 0
+    /// Keys, as bits: those the phone keeps as settled, and those it was told are over.
+    settled: u8 = 0
+    over: u8 = 0
+    /// The alert given to the badge by the last action.
+    said: u8 = 0
+    broken: u8 = 0
+}
+
+@derive(Copy, Eq, Hash)
+enum Hand {
+    // The server.
+    Change
+    Elsewhere
+    Next
+    Delete
+    GiveChat
+    Take { second: bool }
+    // The network.
+    ReadBack
+    ReadFails
+    Forgot
+    ForgotFails
+    Reply { second: bool }
+    Lost { second: bool }
+    // The phone and the badge.
+    Blocked
+    Group
+    Relink
+    Receipt
+    Decide { id: u8, allow: bool }
+}
+
+@derive(Copy, Eq)
+enum Bug {
+    None
+    OldIdAccepted
+    CutAllowed
+    NoLock
+    SentAgain
+    NotSettled
+    // What the phone did before: it locked the alert, ended its own entry only, and forgot a deleted request.
+    LocksTheAlert
+    EndsItsOwnOnly
+    ForgetsUnsettled
+}
+
+@derive(Copy)
+struct PermissionModel {
+    /// The server may change a request under the same key, or lose its chat.
+    changes: bool = false
+    deletes: bool = false
+    /// The rules that are judged.
+    rules: u8 = 63
+    bug: Bug = Bug.None
+}
+
+fn key(content: u8) -> u8 { if content == SECOND { 2 } else { 1 } }
+
+fn waits_there(server: u8) -> bool { server >= FIRST && server <= SECOND }
+
+fn content_at(s: Permissions, id: u8) -> u8 {
+    if id == 0 { return 0 }
+    ((s.made >> ((id - 1).to_u32() * 2)) & 3).to_u8()
+}
+
+fn flight(s: Permissions, second: bool) -> Flight { if second { s.two } else { s.one } }
+
+fn put_flight(mut s: Permissions, second: bool, f: Flight) { if second { s.two = f } else { s.one = f } }
+
+fn end_flight(mut s: Permissions, second: bool) {
+    if !second { s.one = s.two }
+    s.two = Flight {}
+}
+
+/// The server alone. The model and the real code share it: it is what is assumed of Open WebUI.
+fn serves(mut s: Permissions, a: Hand) -> bool {
+    match a {
+        .Change => s.server = CHANGED
+        .Elsewhere => s.server = if s.server == SECOND { FINISHED } else { NOTHING }
+        .Next => s.server = SECOND
+        .Delete => s.server = DELETED
+        .GiveChat => s.reading = 2 + if s.server == FINISHED { NOTHING } else { s.server }
+        .Take { second } => {
+            let f = flight(s, second)
+            if s.server == DELETED {
+                f.stage = UNKNOWN_CHAT
+            } else if waits_there(s.server) && key(s.server) == key(f.content) {
+                f.stage = TAKEN
+                s.server = if s.server == SECOND { FINISHED } else { NOTHING }
+            } else {
+                f.stage = CONFLICT
+            }
+            put_flight(mut s, second, f)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// What the rules say of an action, from what was seen before and after it.
+fn judge(before: Permissions, a: Hand, mut s: Permissions, rules: u8) {
+    s.over = before.over
+    let shown = content_at(before, before.entry)
+    match a {
+        .Reply { second } => {
+            let f = flight(before, second)
+            if f.stage == TAKEN || f.stage == CONFLICT { s.over |= key(f.content) }
+        }
+        .ReadBack => {
+            let given = before.reading - 2
+            if before.entry != 0 && given != DELETED && (given == NOTHING || key(given) != key(shown)) { s.over |= key(shown) }
+        }
+        .Forgot => if before.entry != 0 && before.forget == before.entry && !waits_there(before.server) { s.over |= key(shown) }
+        .Take { second } => {
+            let f = flight(before, second)
+            if flight(s, second).stage == TAKEN && f.allow && f.content != before.server { s.broken |= UNSEEN & rules }
+        }
+        _ => {}
+    }
+    let had: u8 = if before.two.id != 0 { 2 } else if before.one.id != 0 { 1 } else { 0 }
+    let has: u8 = if s.two.id != 0 { 2 } else if s.one.id != 0 { 1 } else { 0 }
+    let ended: u8 = if a is .Reply { .. } | .Lost { .. } { 1 } else { 0 }
+    if has + ended > had {
+        let f = if s.two.id != 0 { s.two } else { s.one }
+        if a is .Decide { id, allow } {
+            let exact = id == before.entry && f.id == id && f.content == content_at(before, id) && f.allow == allow
+            if !exact { s.broken |= OLD_ID & rules }
+        } else {
+            s.broken |= BY_ITSELF & rules
+        }
+        if f.allow && f.content == SECOND { s.broken |= CUT & rules }
+        if s.two.id != 0 && key(s.one.content) == key(s.two.content) { s.broken |= TWO_ANSWERS & rules }
+    }
+    if s.said != 0 && (s.over & key(content_at(s, s.said))) != 0 { s.broken |= TOLD_AGAIN & rules }
+}
+
+fn drop_held(mut s: Permissions) {
+    s.entry = 0
+    s.received = false
+    s.fresh = false
+}
+
+fn ask_reading(mut s: Permissions) { if s.reading != 0 { s.again = true } else { s.reading = 1 } }
+
+fn end_reading(mut s: Permissions) {
+    s.reading = if s.again { 1 } else { 0 }
+    s.again = false
+}
+
+fn moves(m: PermissionModel, before: Permissions, a: Hand) -> Permissions {
+    let s = before
+    s.said = 0
+    if serves(mut s, a) { return s }
+    match a {
+        .Blocked => ask_reading(mut s)
+        .ReadFails => end_reading(mut s)
+        .ReadBack => {
+            let given = s.reading - 2
+            end_reading(mut s)
+            if given == DELETED {
+                if s.entry != 0 { s.forget = s.entry }
+                return s
+            }
+            let found = if given != NOTHING && (s.settled & key(given)) == 0 { given } else { NOTHING }
+            if s.entry != 0 && content_at(s, s.entry) == found { return s }
+            drop_held(mut s)
+            if found == NOTHING { return s }
+            s.made |= found.to_u32() << (s.count.to_u32() * 2)
+            s.count += 1
+            s.entry = s.count
+            s.fresh = true
+            s.grouping = true
+        }
+        .Forgot => {
+            if s.forget == s.entry && !waits_there(s.server) {
+                if s.entry != 0 && !(m.bug is .ForgetsUnsettled) { s.settled |= key(content_at(s, s.entry)) }
+                drop_held(mut s)
+            }
+            s.forget = 0
+        }
+        .ForgotFails => s.forget = 0
+        .Group => {
+            s.grouping = false
+            if s.fresh { s.said = s.entry }
+            s.fresh = false
+        }
+        .Relink => if s.entry != 0 && !s.received && !s.fresh { s.said = s.entry }
+        .Receipt => s.received = true
+        .Decide { id, allow } => {
+            let live = id == s.entry || (m.bug is .OldIdAccepted && s.entry != 0)
+            let asked = if id == s.entry { key(content_at(s, id)) } else { 0 }
+            let same = !(m.bug is .LocksTheAlert) && asked != 0
+                && ((s.one.id != 0 && key(s.one.content) == asked) || (s.two.id != 0 && key(s.two.content) == asked))
+            let locked = s.one.id == id || s.two.id == id || same
+            if (locked && !(m.bug is .NoLock)) || !live { return s }
+            s.received = true
+            let content = content_at(s, s.entry)
+            if allow && content == SECOND && !(m.bug is .CutAllowed) { return s }
+            put_flight(mut s, s.one.id != 0, Flight { id, content, allow, stage: SENT })
+        }
+        .Lost { second } => {
+            let f = flight(s, second)
+            end_flight(mut s, second)
+            if m.bug is .SentAgain { put_flight(mut s, s.one.id != 0, Flight { id: f.id, content: f.content, allow: f.allow, stage: SENT }) }
+        }
+        .Reply { second } => {
+            let f = flight(s, second)
+            end_flight(mut s, second)
+            if f.stage == UNKNOWN_CHAT {
+                if s.entry == f.id { s.forget = f.id }
+                return s
+            }
+            if !(m.bug is .NotSettled) { s.settled |= key(f.content) }
+            // The request may be shown by another alert by now.
+            let held = s.entry != 0 && key(content_at(s, s.entry)) == key(f.content) && !(m.bug is .EndsItsOwnOnly)
+            if s.entry == f.id || held { drop_held(mut s) }
+            ask_reading(mut s)
+        }
+        _ => {}
+    }
+    s
+}
+
+/// Whether the world lets this happen.
+fn possible(m: PermissionModel, s: Permissions, a: Hand) -> bool {
+    match a {
+        .Change => m.changes && s.server == FIRST
+        .Elsewhere => waits_there(s.server)
+        .Next => s.server == NOTHING
+        .Delete => m.deletes && waits_there(s.server)
+        .GiveChat => s.reading == 1
+        .Take { second } => flight(s, second).stage == SENT
+        // One look at the waiting list at a time.
+        .ReadBack => s.reading >= 2 && (s.reading != 2 + DELETED || s.entry == 0 || s.forget == 0)
+        .ReadFails => s.reading != 0
+        .Forgot | .ForgotFails => s.forget != 0
+        .Reply { second } => {
+            let f = flight(s, second)
+            f.stage > SENT && (f.stage != UNKNOWN_CHAT || s.entry != f.id || s.forget == 0)
+        }
+        .Lost { second } => flight(s, second).id != 0
+        .Blocked => !s.again
+        .Group => s.grouping
+        .Relink => true
+        .Receipt => s.entry != 0 && !s.received
+        // At most two answers in flight.
+        .Decide { id, .. } => id >= 1 && id <= s.count && s.two.id == 0
+    }
+}
+
+impl verify.Model<Permissions, Hand> for PermissionModel {
+    fn init(_m: Self, mut out: Vec<Permissions>) { out.push(Permissions {}) }
+    fn actions(m: Self, s: Permissions, mut out: Vec<Hand>) {
+        // A broken rule needs no sequel.
+        if s.broken != 0 { return }
+        let all: Vec<Hand> = [
+            .Change, .Elsewhere, .Next, .Delete, .GiveChat, .Take { second: false }, .Take { second: true },
+            .ReadBack, .ReadFails, .Forgot, .ForgotFails, .Reply { second: false }, .Reply { second: true },
+            .Lost { second: false }, .Lost { second: true }, .Blocked, .Group, .Relink, .Receipt,
+        ]
+        for a in all {
+            if possible(m, s, a) { out.push(a) }
+        }
+        for i in 0..s.count.to_u64() {
+            let id = (i + 1).to_u8()
+            if possible(m, s, .Decide { id, allow: true }) {
+                out.push(.Decide { id, allow: true })
+                out.push(.Decide { id, allow: false })
+            }
+        }
+    }
+    fn step(m: Self, s: Permissions, a: Hand) -> Option<Permissions> {
+        if !possible(m, s, a) { return .None }
+        let after = moves(m, s, a)
+        judge(s, a, mut after, m.rules)
+        .Some(after)
+    }
+    fn check(_m: Self, s: Permissions, mut broken: Vec<verify.FailureId>) {
+        let names: Vec<(u8, str)> = [(OLD_ID, "1a"), (CUT, "1b"), (TWO_ANSWERS, "1c"), (BY_ITSELF, "1d"), (TOLD_AGAIN, "1e"), (UNSEEN, "1a-server"), (DRIFT, "drift")]
+        for rule in names {
+            if (s.broken & rule.0) != 0 { broken.push(verify.FailureId.invariant(rule.1, .Custom("rule"))) }
+        }
+    }
+}
+
+impl verify.Named<Hand> for PermissionModel {
+    fn action_name(_m: Self, a: Hand) -> str { hand_name(a) }
+}
+
+fn hand_name(a: Hand) -> str {
+    match a {
+        .Change => "change"
+        .Elsewhere => "handled elsewhere"
+        .Next => "next request"
+        .Delete => "chat deleted"
+        .GiveChat => "server reads chat"
+        .Take { second } => if second { "server takes 2" } else { "server takes 1" }
+        .ReadBack => "reading back"
+        .ReadFails => "reading fails"
+        .Forgot => "waiting list back"
+        .ForgotFails => "waiting list fails"
+        .Reply { second } => if second { "reply 2" } else { "reply 1" }
+        .Lost { second } => if second { "lost 2" } else { "lost 1" }
+        .Blocked => "blocked"
+        .Group => "group delay"
+        .Relink => "badge back"
+        .Receipt => "received"
+        .Decide { id, allow } => if allow { "allow $id" } else { "refuse $id" }
+    }
+}
+
+fn permissions(m: PermissionModel) -> verify.Spec<PermissionModel, Permissions, Hand, verify.Exact<PermissionModel, Permissions>> {
+    verify.spec<PermissionModel, Permissions, Hand>(m)
+}
+
+fn tried(m: PermissionModel) -> verify.Proof<Hand> { permissions(m).try_explore(.{ name: "permissions" }).verdict.clone() }
+
+/// The size of a proof, or the shortest way to break a rule.
+fn told_of(p: verify.Proof<Hand>) -> str {
+    match p {
+        .Proved { stats } => if stats is .Graph { states, edges, depth, .. } { "proved $states states $edges edges depth $depth" } else { "proved" }
+        .Violated { id, witness, detail, .. } => {
+            let steps: Vec<str> = []
+            if witness is .Trace { steps: found, .. } {
+                for a in found { steps.push(hand_name(a)) }
+            }
+            if witness is .Edge { steps: found, .. } {
+                for a in found { steps.push(hand_name(a)) }
+            }
+            "${id.op}: ${std.text.join(steps, ", ")}"
+        }
+        _ => "undecided"
+    }
+}
+
+// The real code, driven by the same actions.
+
+layer Quiet: Seen, Audible {
+    fn get() -> Option<i64> { .None }
+    fn set(at_s: i64) {}
+    fn audible() -> bool { true }
+}
+
+fn argument(content: u8) -> str {
+    if content == FIRST { return "a" }
+    if content == CHANGED { return "b" }
+    let long = ""
+    for _ in 0..1300 { long.push("x") }
+    long
+}
+
+fn chat_with(content: u8) -> std.json.Value {
+    let asked = if content == NOTHING { "" } else { call("c${key(content)}", "send_mail", "{\"to\":\"${argument(content)}\"}") }
+    let text = chat_json("c", Chat { title: "T", updated_at: 1, message: "\"done\":false,\"output\":[$asked]" })
+    match move try std.json.decode<std.json.Value>(text) {
+        .Ok(value) => value
+        .Err(_) => std.json.Value.Null {}
+    }
+}
+
+fn content_of(request: webui.WaitingRequest) -> u8 {
+    if request.call_id == "c2" { return SECOND }
+    if request.ask == (.Permission { tool: "send_mail", arguments: [webui.Argument { name: "to", value: "a" }] }) { FIRST } else { CHANGED }
+}
+
+fn number_of(id: str) -> u8 {
+    for n in 1..17 {
+        if id == "a$n" { return n.to_u8() }
+    }
+    0
+}
+
+struct PermissionPhone {
+    alerts: Alerts
+    seen: Permissions = Permissions {}
+    reading: u64 = 0
+    forget: u64 = 0
+    one: u64 = 0
+    two: u64 = 0
+    group: u64 = 0
+    chats: Vec<std.json.Value>
+    rules: u8
+}
+
+fn permission_phone(rules: u8) -> PermissionPhone {
+    PermissionPhone { alerts: Alerts.new("a"), chats: [chat_with(NOTHING), chat_with(FIRST), chat_with(CHANGED), chat_with(SECOND)], rules }
+}
+
+/// The event or the message of the badge for an action, given to the real code.
+fn act(mut p: PermissionPhone, a: Hand, mut out: Vec<Effect>) needs { Seen, Audible } {
+    let now = net.Now { wall_ms: 0, ticks_ms: 0 }
+    let talking = Talking { exchanges: [], answered: std.OrderedMap.new() }
+    let before = p.seen
+    let event: Event = match a {
+        .Blocked => .Signal { signal: .Changed { chat_id: "c", message_id: .None, change: .Blocked } }
+        .ReadBack => {
+            let given = before.reading - 2
+            let chat: Option<std.json.Value> = if given == DELETED { .None } else { .Some(p.chats[given.to_u64()].clone()) }
+            .Job { id: p.reading, done: .Read { chat, gone: given == DELETED, list: .None } }
+        }
+        .ReadFails => .Job { id: p.reading, done: .Read { chat: .None, gone: false, list: .None } }
+        .Forgot => .Job { id: p.forget, done: .Waiting { chats: .Some(if waits_there(before.server) { ["c"] } else { [] }) } }
+        .ForgotFails => .Job { id: p.forget, done: .Waiting { chats: .None } }
+        .Group => .Timer { id: p.group }
+        .Reply { second } => {
+            let stage = flight(before, second).stage
+            let result: Result<bool, net.Problem> = if stage == UNKNOWN_CHAT { .Err(.Server { status: 404 }) } else { .Ok(stage == TAKEN) }
+            .Job { id: if second { p.two } else { p.one }, done: .Resolve { result } }
+        }
+        .Lost { second } => .Job { id: if second { p.two } else { p.one }, done: .Resolve { result: .Err(.Unreachable { unsent: false }) } }
+        .Relink => {
+            p.alerts.linked(true, now, mut out)
+            return
+        }
+        .Receipt => {
+            p.alerts.receive(.AlertReceived { id: "a${before.entry}" }, now, mut out)
+            return
+        }
+        .Decide { id, allow } => {
+            p.alerts.receive(.Decide { id: "a$id", allow }, now, mut out)
+            return
+        }
+        _ => return
+    }
+    p.alerts.step(move event, talking, now, mut out)
+}
+
+/// What the real code now holds and has just asked.
+fn look_at(mut p: PermissionPhone, a: Hand, out: Vec<Effect>) -> Permissions {
+    let before = p.seen
+    let s = before
+    s.said = 0
+    if a is .ReadBack | .ReadFails { s.reading = 0 }
+    if a is .Forgot | .ForgotFails { s.forget = 0 }
+    if a is .Reply { second } | .Lost { second } {
+        end_flight(mut s, second)
+        if !second { p.one = p.two }
+    }
+    s.count = p.alerts.numbers.to_u8()
+    s.entry = 0
+    s.received = false
+    s.fresh = false
+    for e in p.alerts.entries {
+        if s.entry != 0 { s.broken |= DRIFT }
+        s.entry = e.number.to_u8()
+        s.received = e.received
+        s.fresh = p.alerts.fresh.contains(e.number)
+        if s.count > before.count && e.kind is .Request { request } { s.made |= content_of(request).to_u32() << (before.count.to_u32() * 2) }
+    }
+    for effect in out {
+        match effect {
+            .Job { id, job } => match job {
+                .Read { .. } => {
+                    if s.reading != 0 { s.broken |= DRIFT }
+                    s.reading = 1
+                    p.reading = id
+                }
+                .Waiting => {
+                    if s.forget != 0 { s.broken |= DRIFT }
+                    s.forget = s.entry
+                    p.forget = id
+                }
+                .Resolve { request, reply } => {
+                    let sender: u8 = if a is .Decide { id: by, .. } { by } else { s.entry }
+                    let second = s.one.id != 0
+                    put_flight(mut s, second, Flight { id: sender, content: content_of(request), allow: reply is .Approve, stage: SENT })
+                    if second { p.two = id } else { p.one = id }
+                }
+                _ => s.broken |= DRIFT
+            }
+            .After { ms, id } => if ms == GROUP_MS { p.group = id }
+            .Badge { message } => match message {
+                .Alert { id, ask, .. } => {
+                    s.said = number_of(id)
+                    let content = content_at(s, s.said)
+                    // The badge is shown the content that this id stands for.
+                    let right = if ask is .Permission { text, cut, .. } { cut == (content == SECOND) && (cut || text == "to : ${argument(content)}") } else { false }
+                    if !right { s.broken |= DRIFT }
+                }
+                .AlertResult { outcome, .. } => if outcome == .Allowed {
+                    let taken = if a is .Reply { second } { flight(before, second).stage == TAKEN } else { false }
+                    if !taken { s.broken |= DRIFT }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    s.grouping = p.alerts.grouping
+    s.again = p.alerts.again.contains("c")
+    s.settled = 0
+    if p.alerts.settled.contains("c\nm-c\nc1") { s.settled |= 1 }
+    if p.alerts.settled.contains("c\nm-c\nc2") { s.settled |= 2 }
+    if p.alerts.reading.contains("c") != (s.reading != 0) { s.broken |= DRIFT }
+    for k in [1u8, 2] {
+        let sending = (s.one.id != 0 && key(s.one.content) == k) || (s.two.id != 0 && key(s.two.content) == k)
+        if p.alerts.resolving.contains("c\nm-c\nc$k") != sending { s.broken |= DRIFT }
+    }
+    for n in 1..17 {
+        let sending = s.one.id.to_u64() == n || s.two.id.to_u64() == n
+        if p.alerts.resolving.contains("a$n") != sending { s.broken |= DRIFT }
+    }
+    s
+}
+
+impl verify.Sut<Permissions, Hand> for PermissionPhone {
+    fn reset(mut sut: Self) {
+        sut.alerts = Alerts.new("a")
+        sut.seen = Permissions {}
+    }
+    fn apply(mut sut: Self, a: Hand) fails { verify.Refused } {
+        let before = sut.seen
+        let after = before
+        after.said = 0
+        if !serves(mut after, a) {
+            let out: Vec<Effect> = []
+            provide { Quiet } { act(mut sut, a, mut out) }
+            after = look_at(mut sut, a, out)
+        }
+        judge(before, a, mut after, sut.rules)
+        sut.seen = after
+    }
+    fn observe(sut: Self) -> Permissions { sut.seen }
+}
+
+/// The server never changes a request nor loses its chat: every rule holds.
+const STEADY: PermissionModel = PermissionModel {}
+/// It does one or both: every rule holds but the one about what the server takes.
+const CHANGING: PermissionModel = PermissionModel { changes: true, rules: 31 }
+const DELETING: PermissionModel = PermissionModel { deletes: true, rules: 31 }
+const BOTH: PermissionModel = PermissionModel { changes: true, deletes: true, rules: 31 }
+
+fn follows(m: PermissionModel) needs { std.test.Asserts } {
+    let spec = permissions(m)
+    let space = spec.explore(.{ name: "permissions" })
+    let phone = permission_phone(m.rules)
+    spec.conform(space, mut phone, .{ name: "permissions" })
+}
+
+@tag("verify")
+test "1a 1b 1c 1d 1e hold for a server that never changes a request, and the phone follows" { follows(STEADY) }
+
+@tag("verify")
+@timeout(ms: 120000)
+test "1a 1b 1c 1d 1e hold for a server that changes a request, and the phone follows" { follows(CHANGING) }
+
+@tag("verify")
+@timeout(ms: 120000)
+test "1a 1b 1c 1d 1e hold for a server that loses the chat, and the phone follows" { follows(DELETING) }
+
+@tag("verify")
+@timeout(ms: 240000)
+test "1a 1b 1c 1d 1e hold for a server that does both, and the phone follows" { follows(BOTH) }
+
+@tag("verify")
+test "the situations that matter are reached" {
+    let space = permissions(PermissionModel { changes: true, deletes: true, rules: 11 }).explore(.{ name: "permissions" })
+    let reached = verify.ReachTracker.new()
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let _ = reached.sometimes("an answer is taken and its reply can be lost", s.one.stage == TAKEN)
+        let _ = reached.sometimes("a request waits again though the server settled it", s.one.id == 0 && s.entry != 0 && s.server == NOTHING && s.received)
+        let _ = reached.sometimes("the content changes during an answer", s.one.id != 0 && s.entry != 0 && s.one.id != s.entry && content_at(s, s.entry) == CHANGED)
+        let _ = reached.sometimes("two answers fly", s.two.id != 0)
+        let _ = reached.sometimes("an old reading comes after the end", s.settled == 1 && s.reading == 2 + FIRST)
+        let _ = reached.sometimes("the second request is announced", s.said != 0 && content_at(s, s.said) == SECOND)
+        let _ = reached.sometimes("an answer meets a deleted chat", s.one.stage == UNKNOWN_CHAT)
+        let _ = reached.sometimes("a conflict", s.one.stage == CONFLICT)
+        let _ = reached.sometimes("the cut request is refused", s.one.content == SECOND)
+    }
+    reached.assert_all()
+}
+
+@tag("verify")
+test "each planted error is caught" {
+    verify.assert_all_break([
+        broke("an old id accepts", Bug.OldIdAccepted, "1a"),
+        broke("a cut permission is allowed", Bug.CutAllowed, "1b"),
+        broke("no lock", Bug.NoLock, "1c"),
+        broke("sent again by itself", Bug.SentAgain, "1d"),
+        broke("nothing is settled", Bug.NotSettled, "1e"),
+        broke_in(CHANGING, "the alert is locked, not the request", Bug.LocksTheAlert, "1c"),
+        broke_in(CHANGING, "only the answered entry ends", Bug.EndsItsOwnOnly, "1e"),
+        broke_in(DELETING, "a deleted request is not settled", Bug.ForgetsUnsettled, "1e"),
+    ])
+}
+
+fn broke(name: str, bug: Bug, rule: str) -> verify.BreakVerdict { broke_in(STEADY, name, bug, rule) }
+
+fn broke_in(world: PermissionModel, name: str, bug: Bug, rule: str) -> verify.BreakVerdict {
+    let bits = [("1a", OLD_ID), ("1b", CUT), ("1c", TWO_ANSWERS), ("1d", BY_ITSELF), ("1e", TOLD_AGAIN)]
+    let rules: u8 = 0
+    for b in bits {
+        if b.0 == rule { rules = b.1 }
+    }
+    verify.breaks(name, tried(PermissionModel { changes: world.changes, deletes: world.deletes, bug, rules }), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
+}
+
+@tag("verify")
+test "the phone does not follow a wrong model" {
+    for bug in [Bug.OldIdAccepted, Bug.CutAllowed, Bug.NoLock, Bug.SentAgain, Bug.NotSettled] {
+        let m = PermissionModel { bug, rules: 0 }
+        // Enough to meet each error.
+        let phone = permission_phone(0)
+        let spec = permissions(m)
+        let space = if bug is .OldIdAccepted | .SentAgain | .NoLock { spec.try_explore(.{ name: "wrong", max_states: .Some(200000) }) } else { spec.try_explore(.{ name: "wrong" }) }
+        assert spec.try_conform(space.space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+    }
+}
+
+@tag("verify")
+test "the phone does not follow what it did before" {
+    let before = [
+        PermissionModel { changes: true, bug: Bug.LocksTheAlert, rules: 0 },
+        PermissionModel { changes: true, bug: Bug.EndsItsOwnOnly, rules: 0 },
+        PermissionModel { deletes: true, bug: Bug.ForgetsUnsettled, rules: 0 },
+    ]
+    for m in before {
+        let phone = permission_phone(0)
+        let spec = permissions(m)
+        let space = spec.try_explore(.{ name: "before", max_states: .Some(200000) })
+        assert spec.try_conform(space.space, mut phone, .{ name: "before" }) is .Violated { .. }
+    }
+}
+
+// The rules that a change or a deletion broke, and what stays with the server.
+
+@tag("verify")
+@timeout(ms: 120000)
+test "1c holds when the server changes a request being answered" {
+    follows(PermissionModel { changes: true, rules: TWO_ANSWERS })
+}
+
+@tag("verify")
+@timeout(ms: 120000)
+test "1e holds when the server changes a request being answered" {
+    follows(PermissionModel { changes: true, rules: TOLD_AGAIN })
+}
+
+@tag("verify")
+@timeout(ms: 120000)
+test "1e holds when a chat is deleted during a reading" {
+    follows(PermissionModel { deletes: true, rules: TOLD_AGAIN })
+}
+
+@tag("verify")
+test "known: the server may take an answer for a content that was never shown" {
+    assert told_of(tried(PermissionModel { changes: true, rules: UNSEEN }))
+        == "1a-server: blocked, server reads chat, change, reading back, allow 1, server takes 1"
+}
+
+// The same on the real code, against the scripted server.
+
+fn mail(to: str) -> str { call("c", "send_mail", "{\"to\":\"$to\"}") }
+
+/// The place of the first job of this kind, taken out.
+fn take_job(mut r: Rig, resolve: bool) -> Asked needs { std.test.Asserts } {
+    for i in 0..r.jobs.len() {
+        if (r.jobs[i].job is .Resolve { .. }) != resolve { continue }
+        let id = r.jobs[i].id
+        let job = r.jobs[i].job.clone()
+        r.jobs.retain { j => j.id != id }
+        return Asked { id, job }
+    }
+    assert false
+    Asked { id: 0, job: .Waiting }
+}
+
+test "one answer flies for one request of the server" {
+    provide { Server.Fake } {
+        waits("c1", mail("a"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        decide_it(mut r, "a1", true)
+        waits("c1", mail("b"))
+        signal(mut r, "c1", .Blocked)
+        let reading = take_job(mut r, false)
+        event(mut r, .Job { id: reading.id, done: run(reading.job) })
+        decide_it(mut r, "a2", true)
+        let flying: Vec<str> = []
+        for asked in r.jobs {
+            if asked.job is .Resolve { request, .. } { flying.push(request.call_id.clone()) }
+        }
+        assert flying == ["c"]
+        // The network fails: a new gesture answers the alert that replaced the first one.
+        let resolving = take_job(mut r, true)
+        event(mut r, .Job { id: resolving.id, done: .Resolve { result: .Err(.Unreachable { unsent: false }) } })
+        assert results(r) == "a1 NoNetwork"
+        decide_it(mut r, "a2", true)
+        let again = take_job(mut r, true)
+        event(mut r, .Job { id: again.id, done: run(again.job) })
+        assert results(r) == "a1 NoNetwork, a2 Allowed"
+    }
+}
+
+test "a request just settled is not announced under its new content" {
+    provide { Server.Fake } {
+        waits("c1", mail("a"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        decide_it(mut r, "a1", true)
+        waits("c1", mail("b"))
+        signal(mut r, "c1", .Blocked)
+        let reading = take_job(mut r, false)
+        event(mut r, .Job { id: reading.id, done: run(reading.job) })
+        waits("c1", "")
+        let resolving = take_job(mut r, true)
+        event(mut r, .Job { id: resolving.id, done: run(resolving.job) })
+        assert results(r) == "a1 Allowed" && gone(r) == "a1 a2"
+        // The reading that follows is slower than the delay of the group.
+        pass(mut r, 1000)
+        assert ids(r) == "a1"
+        release(mut r)
+        assert ids(r) == "a1" && gone(r) == "a1 a2"
+    }
+}
+
+test "a deleted request is not announced again by a late reading" {
+    provide { Server.Fake } {
+        waits("c1", mail("a"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        signal(mut r, "c1", .Blocked)
+        let reading = take_job(mut r, false)
+        let late = run(reading.job)
+        Server.delete("c1")
+        Server.answer_resolve(404)
+        r.holding = false
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 Failed" && gone(r) == "a1"
+        event(mut r, .Job { id: reading.id, done: move late })
+        pass(mut r, 60000)
+        assert ids(r) == "a1" && gone(r) == "a1"
+    }
+}
+
+test "known: an answer does not say which content it is for" {
+    provide { Server.Fake } {
+        waits("c1", mail("a"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        waits("c1", mail("b"))
+        decide_it(mut r, "a1", true)
+        assert results(r) == "a1 Allowed"
+        assert Server.resolved() == ["{\"call_id\":\"c\",\"action\":\"approve\"}"]
+    }
+}

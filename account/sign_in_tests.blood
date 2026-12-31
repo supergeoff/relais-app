@@ -211,8 +211,9 @@ test "R-099 a session that cannot be saved is revoked" {
         Server.answers(200, "{}")
         Browser.visits(callback("code=c&state=$STATE"))
         assert (try attempt.wait()) == .Err(.NotSaved {})
-        assert Server.seen(2).method == .Delete
-        assert Server.seen(2).bearer == .Some("access-1")
+        assert Server.seen(2).method == .Post
+        assert Server.seen(2).url == "$SERVER/api/v1/auths/signout"
+        assert Server.seen(2).bearer == .Some("refresh-1")
         assert Browser.answered(0).contains("La connexion a échoué.")
     }
 }

@@ -8,4 +8,5 @@ Package {
         Dep { name: "webui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "call", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

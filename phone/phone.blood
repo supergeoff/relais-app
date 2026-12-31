@@ -678,6 +678,9 @@ fn Phone.start(mut p: Phone, number: u32, move dictation: Option<Dictation>, now
     // While a question ends in the conversation left, this one waits for the new one.
     let here = p.choice == p.applied
     let held: Option<Vec<u8>> = if here { .None } else { .Some([]) }
+    // A take left open, its `send` lost, would stay in the call while this one waits, and the call asks no
+    // response while a take is open.
+    if !here && p.mic is .Some(left) && p.store[p.at(left)].held is .None { p.end_call_take(.None, now, mut out) }
     p.store.push(Turn {
         uid,
         number,
@@ -748,18 +751,19 @@ fn Phone.end_take(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>)
     let open: Option<u64> = .None
     if p.mic is .Some(uid) && p.store[p.at(uid)].number == number { open = .Some(uid) }
     let .Some(uid) = open else {
-        // A repeated `send` does nothing more; one that was never started gets its end.
-        if number != p.last_sent && number != p.refused {
+        // A repeated `send` does nothing more; one that was never started gets its end. Take numbers only grow
+        // until the badge restarts.
+        if number > p.last_sent && number > p.refused {
             p.refused = number
             p.send(.Failed { turn: number, failure: .NotUnderstood }, mut out)
         }
         return
     }
     p.mic = .None
-    p.cue(.Sent, mut out)
     p.last_sent = number
     p.active_at = now.ticks_ms
     let i = p.at(uid)
+    p.cue(.Sent, mut out)
     p.store[i].news_at = p.active_at
     p.store[i].sent = true
     p.store[i].lost = p.close_failure
@@ -826,7 +830,7 @@ fn Phone.dictation_taken(mut p: Phone, uid: u64, move take: call.Take, now: net.
         if take is .Understood { text: said, .. } { text = .Some(said.clone()) }
         p.awaited.push(Awaited { ticket: uid, session: p.session.clone(), id: id.clone(), answer })
         let effects: Vec<alerts.Effect> = []
-        p.alerts.dictated(uid, id, question, text, now, mut effects)
+        p.alerts.dictated_numbered(uid, id, question, text, answer, now, mut effects)
         p.relay(move effects, mut out)
     }
     p.forget_dictation(now, mut out)
@@ -1040,8 +1044,9 @@ fn Phone.leave(mut p: Phone, closing: bool, now: net.Now, mut out: Vec<Effect>) 
         let i = p.at(uid)
         if !p.store[i].done && !p.store[i].dropped && !p.store[i].delegated { asking = true }
     }
-    // A dictated take is not of the conversation left.
-    if p.mic is .Some(uid) && p.store[p.at(uid)].dictation is .None {
+    // A sentence being spoken stays with the conversation it began in: the change waits for it, as for a
+    // dictated one. A call closed right after ends it here.
+    if closing && p.mic is .Some(uid) && p.store[p.at(uid)].dictation is .None {
         p.mic = .None
         if p.store[p.at(uid)].held is .None {
             // Closing the call would lose the answer still awaited: the open take is ended and ignored.
@@ -1105,8 +1110,7 @@ fn Phone.advance(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
         // A sentence still being dictated needs the call too, though its take is not among the turns yet.
         let candidates = p.turns.clone()
         if p.mic is .Some(uid) {
-            let i = p.at(uid)
-            if p.store[i].dictation is .Some(_) && p.store[i].held is .None { candidates.push(uid) }
+            if p.store[p.at(uid)].held is .None { candidates.push(uid) }
         }
         let waited: Vec<u64> = []
         for uid in candidates {
@@ -1119,6 +1123,12 @@ fn Phone.advance(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
             p.store[i].dropped = true
             if p.store[i].dictation is .Some(dictation) {
                 p.send(link.alert_result(dictation.id, .Failed, dictation.answer), mut out)
+            } else if p.mic == .Some(uid) {
+                // A sentence still spoken is ended and ignored, and the microphone is free again. What the badge
+                // says of it later gets no message.
+                p.mic = .None
+                p.refused = p.store[i].number
+                p.end_call_take(.None, now, mut out)
             }
         }
         let taken: Option<Switch> = p.switches.pop_front()

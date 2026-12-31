@@ -42,3 +42,55 @@ test "answer number: a dictated sentence whose call breaks fails with its number
         assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":9}"]
     }
 }
+
+test "answer number: a dictated sentence given up for a change of conversation fails with its number" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 5u32, turn: 1u32, id: "a-1", question: 0 })
+        receive(mut r, .Send { turn: 1 })
+        receive(mut r, .NewConversation)
+        r.badge.clear()
+        Device.set_ticks(31000)
+        pass(mut r, 500)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":5}"]
+    }
+}
+
+test "answer number: a dictated sentence left without news fails with its number" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 6u32, turn: 1u32, id: "a-1", question: 0 })
+        ready(mut r)
+        receive(mut r, .Send { turn: 1 })
+        r.badge.clear()
+        Device.set_ticks(181000)
+        pass(mut r, 500)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":6}"]
+    }
+}
+
+test "answer number: a sentence transcribed after a later touch leaves that touch its result" {
+    provide { Device.Fake } {
+        let r = linked()
+        blocked(mut r)
+        receive(mut r, .NumberedDictate { answer: 1u32, turn: 1u32, id: "a1", question: 0 })
+        give(mut r, .Audio { link: 1, turn: 1, pcm16k: Vec.filled(3200, 0u8) })
+        ready(mut r)
+        receive(mut r, .Send { turn: 1 })
+        give(mut r, .Lost { link: 1 })
+        connect(mut r)
+        receive(mut r, .NumberedChoose { answer: 2u32, id: "a1", question: 0, choice: 0 })
+        r.badge.clear()
+        transcribed(mut r, "i1", "Car")
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a1\",\"outcome\":\"already_handled\",\"answer\":1}"]
+        assert answer(mut r, { job =>
+            if job is .Alerts { job: work } && work is .Resolve { .. } {
+                .Some(.Alerts { done: .Resolve { result: .Ok(true) } })
+            } else {
+                .None
+            }
+        })
+        pass(mut r, 200)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a1\",\"outcome\":\"sent\",\"answer\":2}"]
+    }
+}

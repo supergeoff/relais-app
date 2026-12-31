@@ -1,0 +1,941 @@
+/// One decision between the phone, the server and the badge, over a channel that can cut, explored in every
+/// order. Rules 5a (no side stays blocked after a cut), 5b (a decision is applied once) and 5c ("Autorisé"
+/// only if the server accepted).
+///
+/// The phone side is tied to the real [Phone.step] by `conform`. The server is assumed. The badge and the
+/// channel are a model made from reading le firmware du badge (badge/alerts.blood, badge/state.blood,
+/// badge/session.blood): nothing ties them to the badge code. The server never changes a request under its
+/// key nor loses a chat: those defects are corrections 1 to 3 and are left out here.
+namespace phone
+
+// The note on the badge.
+const NO_NOTE: u8 = 0
+const ALLOWED: u8 = 1
+const REFUSED: u8 = 2
+const HANDLED: u8 = 3
+const NO_NET: u8 = 4
+/// Any other note: only "Autorisé" is judged.
+const OTHER_NOTE: u8 = 9
+
+// The answer of the alert on the badge (badge/alerts.blood, `Answer`, dictation left out).
+const IDLE: u8 = 0
+const WAITING: u8 = 1
+const DONE: u8 = 2
+
+// An answer of the phone on its way to the server.
+const SENT: u8 = 1
+const TAKEN: u8 = 2
+const CONFLICT: u8 = 3
+
+// The rules, as bits.
+const R5B: u8 = 1
+const R5C: u8 = 2
+/// The real phone disagrees with itself or says something unknown: only the Sut sets it.
+const ODD: u8 = 128
+
+@derive(Copy, Eq, Hash)
+enum Up {
+    None
+    Link
+    Alert { id: u8 }
+    Gone { id: u8 }
+    Waiting { id: u8 }
+    Result { id: u8, outcome: u8 }
+}
+
+@derive(Copy, Eq, Hash)
+enum Down {
+    None
+    Received { id: u8 }
+    Decide { id: u8, allow: bool }
+}
+
+@derive(Copy, Eq, Hash)
+struct Flight { stage: u8 = 0, allow: bool = false }
+
+/// Starts with one permission on the phone and on the badge.
+@derive(Copy, Eq, Hash)
+struct Pair {
+    // The server: the request that waits (0 none), and what it accepted of each.
+    waits: u8 = 1
+    second: bool = false
+    verdict1: u8 = 0
+    verdict2: u8 = 0
+    // The phone.
+    entry: u8 = 1
+    received: bool = true
+    fresh: bool = false
+    reading: bool = false
+    again: bool = false
+    one: Flight = Flight {}
+    two: Flight = Flight {}
+    // The channel, both ways, in order. `linked` is the same for both sides.
+    linked: bool = true
+    u1: Up = Up.None
+    u2: Up = Up.None
+    u3: Up = Up.None
+    d1: Down = Down.None
+    d2: Down = Down.None
+    // The badge.
+    knows_link: bool = true
+    shown: u8 = 1
+    opened: bool = false
+    answer: u8 = 0
+    unanswered: bool = false
+    gone: bool = false
+    note: u8 = 0
+    next: u8 = 0
+    /// The badge restarts once at most.
+    rebooted: bool = false
+    broken: u8 = 0
+}
+
+@derive(Copy, Eq, Hash)
+enum Move {
+    // The server.
+    Next
+    Elsewhere
+    Take { id: u8 }
+    // The phone's tasks and delays.
+    Signal
+    Read
+    Group
+    Reply { id: u8 }
+    NoReply { id: u8 }
+    // The channel.
+    ToPhone
+    ToBadge
+    Cut
+    Reconnect { restarted: bool }
+    // The badge and the user.
+    Press { allow: bool }
+    Expire
+}
+
+@derive(Copy, Eq)
+enum Flaw {
+    None
+    // The phone.
+    NoLock
+    SilentUnknown
+    NoNetworkAsAllowed
+    KeepsAnswered
+    // The server.
+    TakesTwice
+    // The badge.
+    AnyId
+    NeverGivesBack
+}
+
+@derive(Copy)
+struct PairModel {
+    flaw: Flaw = Flaw.None
+    rules: u8 = 3
+    /// A second request may follow the first, and the badge may restart.
+    follows: bool = true
+    restarts: bool = true
+}
+
+fn flight_of(s: Pair, id: u8) -> Flight { if id == 2 { s.two } else { s.one } }
+
+fn set_flight(mut s: Pair, id: u8, f: Flight) { if id == 2 { s.two = f } else { s.one = f } }
+
+fn verdict_of(s: Pair, id: u8) -> u8 { if id == 2 { s.verdict2 } else { s.verdict1 } }
+
+/// False when the channel is full.
+fn push_up(mut s: Pair, m: Up) -> bool {
+    if s.u1 == .None { s.u1 = m } else if s.u2 == .None { s.u2 = m } else if s.u3 == .None { s.u3 = m } else { return false }
+    true
+}
+
+fn pop_up(mut s: Pair) {
+    s.u1 = s.u2
+    s.u2 = s.u3
+    s.u3 = .None
+}
+
+fn push_down(mut s: Pair, m: Down) -> bool {
+    if s.d1 == .None { s.d1 = m } else if s.d2 == .None { s.d2 = m } else { return false }
+    true
+}
+
+/// What the phone says leaves only with a link (phone.blood, `Phone.send`).
+fn tell(mut s: Pair, m: Up) -> bool { if s.linked { push_up(mut s, m) } else { true } }
+
+fn possible(m: PairModel, s: Pair, a: Move) -> bool {
+    match a {
+        .Next => m.follows && s.waits == 0 && !s.second
+        .Elsewhere => s.waits != 0
+        .Take { id } => flight_of(s, id).stage == SENT
+        // A signal of the server about a chat that the phone does not see as it is.
+        .Signal => !s.reading && s.entry != s.waits
+        .Read => s.reading
+        .Group => s.fresh
+        .Reply { id } => flight_of(s, id).stage >= TAKEN
+        .NoReply { id } => flight_of(s, id).stage != 0
+        .ToPhone => s.linked && s.d1 != .None
+        .ToBadge => s.linked && s.u1 != .None
+        .Cut => s.linked
+        .Reconnect { restarted } => !s.linked && !(restarted && (s.rebooted || !m.restarts))
+        // Answerable: shown, idle (badge/alerts.blood, `answerable`, `answer_alert`).
+        .Press { .. } => s.shown != 0 && s.answer == IDLE && s.knows_link
+        .Expire => s.shown != 0 && s.answer != IDLE && !(m.flaw is .NeverGivesBack && s.answer == WAITING)
+    }
+}
+
+fn ask_read(mut s: Pair) { if s.reading { s.again = true } else { s.reading = true } }
+
+/// The entry leaves the phone.
+fn forget_entry(mut s: Pair) {
+    s.entry = 0
+    s.received = false
+    s.fresh = false
+}
+
+/// `resolved` of phone/alerts.blood, for the result of the answer to alert `id`.
+fn phone_resolved(m: PairModel, mut s: Pair, id: u8, outcome: u8) -> bool {
+    set_flight(mut s, id, Flight {})
+    if !tell(mut s, .Result { id, outcome }) { return false }
+    if outcome == NO_NET { return true }
+    if s.entry == id && !(m.flaw is .KeepsAnswered) {
+        forget_entry(mut s)
+        if outcome == HANDLED && !tell(mut s, .Gone { id }) { return false }
+        if !tell(mut s, .Waiting { id: 0 }) { return false }
+    }
+    ask_read(mut s)
+    true
+}
+
+/// The next alert comes up once the shown one is closed (badge/alerts.blood, `present_alert`).
+fn close_shown(mut s: Pair) {
+    s.shown = s.next
+    s.next = 0
+    s.opened = false
+    s.answer = IDLE
+    s.unanswered = false
+    s.gone = false
+    s.note = NO_NOTE
+}
+
+/// badge/alerts.blood, `give_back`.
+fn give_back(mut s: Pair, note: u8) {
+    if s.answer == WAITING { s.unanswered = true }
+    if s.gone {
+        close_shown(mut s)
+    } else {
+        s.answer = IDLE
+        s.note = note
+    }
+}
+
+/// badge/alerts.blood, `alert_gone`.
+fn badge_gone(mut s: Pair, id: u8) {
+    if s.next == id { s.next = 0 }
+    if s.shown != id { return }
+    if s.answer == IDLE { close_shown(mut s) } else if s.answer == WAITING { s.gone = true }
+}
+
+/// What the badge does of the next message of the phone. False when the channel back is full.
+fn badge_hears(m: PairModel, mut s: Pair) -> bool {
+    let message = s.u1
+    pop_up(mut s)
+    match message {
+        .None => {}
+        // badge/state.blood, `link`.
+        .Link => s.knows_link = true
+        // badge/alerts.blood, `alert_arrives` and `hold_alert`: the same content under the same id changes nothing.
+        .Alert { id } => {
+            if !push_down(mut s, .Received { id }) { return false }
+            if s.shown != id {
+                if s.next == id { s.next = 0 }
+                if s.shown == 0 || !s.opened {
+                    close_shown(mut s)
+                    s.next = 0
+                    s.shown = id
+                } else {
+                    s.next = id
+                }
+            }
+        }
+        .Gone { id } => badge_gone(mut s, id)
+        // badge/alerts.blood, `list_waiting`: the list is whole here.
+        .Waiting { id } => {
+            if s.next != id { s.next = 0 }
+            if s.shown != 0 && s.shown != id { badge_gone(mut s, s.shown) }
+        }
+        // badge/alerts.blood, `alert_result`.
+        .Result { id, outcome } => {
+            if s.shown == 0 { return true }
+            let closes = outcome == ALLOWED || outcome == REFUSED || outcome == HANDLED
+            let expected = s.answer == WAITING || (s.answer == IDLE && closes && s.unanswered)
+            if (s.shown != id && !(m.flaw is .AnyId)) || !expected { return true }
+            s.note = if outcome == ALLOWED { ALLOWED } else { OTHER_NOTE }
+            if closes || s.gone { s.answer = DONE } else { s.answer = IDLE }
+        }
+    }
+    true
+}
+
+/// The next state, or nothing when a channel would overflow.
+fn moves(m: PairModel, before: Pair, a: Move) -> Option<Pair> {
+    let s = before
+    match a {
+        .Next => {
+            s.waits = 2
+            s.second = true
+            ask_read(mut s)
+        }
+        .Elsewhere => s.waits = 0
+        // Assumed of Open WebUI: it takes one answer for a request that waits, else it says 409.
+        .Take { id } => {
+            let f = flight_of(s, id)
+            if s.waits == id || (m.flaw is .TakesTwice) {
+                if verdict_of(s, id) != 0 { s.broken |= R5B & m.rules }
+                let verdict: u8 = if f.allow { 1 } else { 2 }
+                if id == 2 { s.verdict2 = verdict } else { s.verdict1 = verdict }
+                if s.waits == id { s.waits = 0 }
+                set_flight(mut s, id, Flight { stage: TAKEN, allow: f.allow })
+            } else {
+                set_flight(mut s, id, Flight { stage: CONFLICT, allow: f.allow })
+            }
+        }
+        .Signal => ask_read(mut s)
+        .Read => {
+            s.reading = s.again
+            s.again = false
+            // A request already answered stays settled, whatever the server says of it.
+            let settled = s.waits != 0 && verdict_of(s, s.waits) != 0
+            let found: u8 = if settled { 0 } else { s.waits }
+            if found != s.entry {
+                let old = s.entry
+                if old != 0 {
+                    forget_entry(mut s)
+                    if !tell(mut s, .Gone { id: old }) { return .None }
+                }
+                if found != 0 {
+                    s.entry = found
+                    s.fresh = true
+                }
+                if old != 0 && !tell(mut s, .Waiting { id: s.entry }) { return .None }
+            }
+        }
+        .Group => {
+            s.fresh = false
+            if !tell(mut s, .Alert { id: s.entry }) || !tell(mut s, .Waiting { id: s.entry }) { return .None }
+        }
+        .Reply { id } => {
+            let f = flight_of(s, id)
+            let outcome: u8 = if f.stage == CONFLICT { HANDLED } else if f.allow { ALLOWED } else { REFUSED }
+            if !phone_resolved(m, mut s, id, outcome) { return .None }
+        }
+        // The network fails, before or after the server took the answer.
+        .NoReply { id } => {
+            let outcome: u8 = if m.flaw is .NoNetworkAsAllowed { ALLOWED } else { NO_NET }
+            if !phone_resolved(m, mut s, id, outcome) { return .None }
+        }
+        .ToPhone => {
+            let message = s.d1
+            s.d1 = s.d2
+            s.d2 = .None
+            match message {
+                .None => {}
+                .Received { id } => if s.entry == id { s.received = true }
+                // phone/alerts.blood, `decide`.
+                .Decide { id, allow } => {
+                    let busy = flight_of(s, id).stage != 0
+                    if busy && !(m.flaw is .NoLock) { return .Some(s) }
+                    if s.entry != id {
+                        if !(m.flaw is .SilentUnknown) && !tell(mut s, .Result { id, outcome: HANDLED }) { return .None }
+                    } else {
+                        s.received = true
+                        if busy { s.broken |= R5B & m.rules }
+                        set_flight(mut s, id, Flight { stage: SENT, allow })
+                    }
+                }
+            }
+        }
+        .ToBadge => if !badge_hears(m, mut s) { return .None }
+        // Both sides see the cut at once, and what was under way is lost. badge/session.blood, `closed`:
+        // a decision never waits for another link. badge/alerts.blood, `alert_link_lost`.
+        .Cut => {
+            s.linked = false
+            s.knows_link = false
+            s.u1 = .None
+            s.u2 = .None
+            s.u3 = .None
+            s.d1 = .None
+            s.d2 = .None
+            if s.answer == WAITING && !(m.flaw is .NeverGivesBack) { give_back(mut s, OTHER_NOTE) }
+        }
+        .Reconnect { restarted } => {
+            // A restarted badge has nothing left (badge/alerts.blood, `Alerts.new`).
+            if restarted {
+                s.rebooted = true
+                s.next = 0
+                close_shown(mut s)
+            }
+            s.linked = true
+            let listed = s.entry
+            if !push_up(mut s, .Link) || !push_up(mut s, .Waiting { id: listed }) { return .None }
+            // phone/alerts.blood, `Alerts.linked`: what the badge never said it had is sent again.
+            if s.entry != 0 && !s.received && !s.fresh && !push_up(mut s, .Alert { id: s.entry }) { return .None }
+        }
+        .Press { allow } => {
+            s.opened = true
+            s.note = NO_NOTE
+            s.answer = WAITING
+            if !push_down(mut s, .Decide { id: s.shown, allow }) { return .None }
+        }
+        .Expire => if s.answer == DONE { close_shown(mut s) } else { give_back(mut s, OTHER_NOTE) }
+    }
+    // 5c: what the badge now shows.
+    if s.shown != 0 && s.note == ALLOWED && verdict_of(s, s.shown) != 1 { s.broken |= R5C & m.rules }
+    .Some(s)
+}
+
+fn all_moves() -> Vec<Move> {
+    [
+        .Next, .Elsewhere, .Take { id: 1 }, .Take { id: 2 }, .Signal, .Read, .Group, .Reply { id: 1 }, .Reply { id: 2 },
+        .NoReply { id: 1 }, .NoReply { id: 2 }, .ToPhone, .ToBadge, .Cut, .Reconnect { restarted: false },
+        .Reconnect { restarted: true }, .Press { allow: true }, .Press { allow: false }, .Expire,
+    ]
+}
+
+impl verify.Model<Pair, Move> for PairModel {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(Pair {}) }
+    fn actions(m: Self, s: Pair, mut out: Vec<Move>) {
+        if s.broken != 0 { return }
+        for a in all_moves() {
+            if possible(m, s, a) && moves(m, s, a).is_some() { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Pair, a: Move) -> Option<Pair> {
+        if !possible(m, s, a) { return .None }
+        moves(m, s, a)
+    }
+    fn check(_m: Self, s: Pair, mut broken: Vec<verify.FailureId>) {
+        if (s.broken & R5B) != 0 { broken.push(verify.FailureId.invariant("5b", .Custom("rule"))) }
+        if (s.broken & R5C) != 0 { broken.push(verify.FailureId.invariant("5c", .Custom("rule"))) }
+    }
+}
+
+impl verify.Named<Move> for PairModel {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Next => "next request"
+            .Elsewhere => "handled elsewhere"
+            .Take { id } => "server takes $id"
+            .Signal => "signal"
+            .Read => "chat read"
+            .Group => "group delay"
+            .Reply { id } => "reply $id"
+            .NoReply { id } => "no reply $id"
+            .ToPhone => "to phone"
+            .ToBadge => "to badge"
+            .Cut => "cut"
+            .Reconnect { restarted } => if restarted { "badge restarted" } else { "reconnect" }
+            .Press { allow } => if allow { "press allow" } else { "press refuse" }
+            .Expire => "badge delay"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum PairWish { Down, BadgeFree, PhoneFree }
+@derive(Copy, Eq)
+enum PairLaw { Time, UpDelivery, DownDelivery, Back, Take1, Take2, Reply1, Reply2, Read, Group }
+
+/// 5a: once the link is cut, the badge stops waiting for a result and the phone for the server.
+impl verify.Temporal<Pair, Move, PairWish, PairLaw> for PairModel {
+    fn law(_m: Self, a: Move) -> Option<PairLaw> {
+        match a {
+            .Expire => .Some(.Time)
+            .ToPhone => .Some(.DownDelivery)
+            .ToBadge => .Some(.UpDelivery)
+            .Reconnect { restarted } => if restarted { .None } else { .Some(.Back) }
+            .Take { id } => .Some(if id == 2 { .Take2 } else { .Take1 })
+            .Reply { id } => .Some(if id == 2 { .Reply2 } else { .Reply1 })
+            .Read => .Some(.Read)
+            .Group => .Some(.Group)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, l: PairLaw) -> u8 {
+        match l {
+            .Time => 0
+            .UpDelivery => 1
+            .DownDelivery => 2
+            .Back => 3
+            .Take1 => 4
+            .Take2 => 5
+            .Reply1 => 6
+            .Reply2 => 7
+            .Read => 8
+            .Group => 9
+        }
+    }
+    fn holds(_m: Self, p: PairWish, s: Pair) -> bool {
+        match p {
+            .Down => !s.linked
+            .BadgeFree => s.answer != WAITING
+            .PhoneFree => s.one.stage == 0 && s.two.stage == 0
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<PairWish>>, mut fair: Vec<verify.Fairness<PairLaw>>) {
+        // Each side on its own: a user who presses again and again may keep one of the two busy at any time.
+        props.push(.LeadsTo { trigger: PairWish.Down, response: PairWish.BadgeFree })
+        props.push(.LeadsTo { trigger: PairWish.Down, response: PairWish.PhoneFree })
+        let laws: Vec<PairLaw> = [.Time, .UpDelivery, .DownDelivery, .Back, .Take1, .Take2, .Reply1, .Reply2, .Read, .Group]
+        // Strong: the model turns a task or a delivery off while a channel is full, which the real code never does.
+        for law in laws { fair.push(.Strong { law }) }
+    }
+}
+
+fn pairs(m: PairModel) -> verify.Spec<PairModel, Pair, Move, verify.Exact<PairModel, Pair>> {
+    verify.spec<PairModel, Pair, Move>(m)
+}
+
+fn tried_pairs(m: PairModel) -> verify.Proof<Move> { pairs(m).try_explore(.{ name: "decision" }).verdict.clone() }
+
+fn pairs_told(p: verify.Proof<Move>) -> str {
+    match p {
+        .Proved { stats } => if stats is .Graph { states, edges, .. } { "proved $states states $edges edges" } else { "proved" }
+        .Violated { id, witness, .. } => {
+            let steps: Vec<str> = []
+            if witness is .Lasso { stem, cycle, .. } {
+                for a in stem { steps.push(verify.Named.action_name(PairModel {}, a)) }
+                steps.push("THEN FOR EVER")
+                for a in cycle { steps.push(verify.Named.action_name(PairModel {}, a)) }
+            }
+            if witness is .Trace { steps: found, .. } {
+                for a in found { steps.push(verify.Named.action_name(PairModel {}, a)) }
+            }
+            if witness is .Edge { steps: found, .. } {
+                for a in found { steps.push(verify.Named.action_name(PairModel {}, a)) }
+            }
+            "${id.op}: ${std.text.join(steps, ", ")}"
+        }
+        _ => "undecided"
+    }
+}
+
+// The real phone, with the fake services of phone_tests.
+
+fn permission_chat(call: str) -> std.json.Value {
+    let asked = "{\"type\":\"function_call\",\"call_id\":\"$call\",\"name\":\"send_mail\",\"status\":\"pending\",\"arguments\":\"{\\\"to\\\":\\\"x\\\"}\"}"
+    let output = if call.is_empty() { "" } else { asked.clone() }
+    json("{\"title\":\"T\",\"chat\":{\"history\":{\"currentId\":\"m\",\"messages\":{\"m\":{\"id\":\"m\",\"role\":\"assistant\",\"output\":[$output]}}}}}")
+}
+
+fn is_read(job: Job) -> bool {
+    if job is .Alerts { job: work } { work is .Read { .. } } else { false }
+}
+
+/// The answer to alert `id`, when the phone has one under way.
+fn resolve_of(job: Job) -> Option<bool> {
+    if job is .Alerts { job: work } && work is .Resolve { reply, .. } { .Some(reply is .Approve) } else { .None }
+}
+
+struct PairPhone {
+    r: Rig
+    seen: Pair = Pair {}
+    link: u64 = 1
+    session: u64 = 1
+    /// The job of the answer to each alert, 0 for none.
+    job1: u64 = 0
+    job2: u64 = 0
+}
+
+fn pair_signal(mut r: Rig) needs { Fakes } {
+    give(mut r, .Signal { signal: .Changed { chat_id: "q", message_id: .None, change: .Blocked } })
+}
+
+fn pair_read(mut r: Rig, call: str) -> bool needs { Fakes } {
+    answer(mut r, { job =>
+        if is_read(job) { .Some(.Alerts { done: .Read { chat: .Some(permission_chat(call)), gone: false, list: .None } }) } else { .None }
+    })
+}
+
+/// The alert of the phone timers that waits for the group.
+fn group_timer(r: Rig) -> u64 {
+    for due in r.timers {
+        if due.id >= (1u64 << 61) && due.id < (1u64 << 62) { return due.id }
+    }
+    0
+}
+
+fn id_of(text: str) -> u8 { if text == "a1" { 1 } else if text == "a2" { 2 } else { 9 } }
+
+fn outcome_code(name: str) -> u8 {
+    match name {
+        "allowed" => ALLOWED
+        "refused" => REFUSED
+        "already_handled" => HANDLED
+        "no_network" => NO_NET
+        _ => 99
+    }
+}
+
+/// What the real phone has just said to the badge, put on the channel.
+fn hear_phone(mut r: Rig, mut s: Pair) {
+    for text in r.badge {
+        let value = json(text)
+        let kind = account.string(value, "type") ?? ""
+        let id = id_of(account.string(value, "id") ?? "")
+        let message: Up = match kind {
+            "link" => .Link
+            "alert" => .Alert { id }
+            "alert_gone" => .Gone { id }
+            "alert_result" => .Result { id, outcome: outcome_code(account.string(value, "outcome") ?? "") }
+            "waiting" => {
+                let items = webui.items(webui.field(value, "items"))
+                if items.len() > 1 { s.broken |= ODD }
+                .Waiting { id: if items.is_empty() { 0 } else { id_of(account.string(items[0], "id") ?? "") } }
+            }
+            _ => .None
+        }
+        if message != .None && !push_up(mut s, message) { s.broken |= ODD }
+    }
+    r.badge.clear()
+}
+
+/// What the phone holds now, read from it.
+fn look_phone(mut p: PairPhone, mut s: Pair) {
+    s.entry = 0
+    s.received = false
+    s.fresh = false
+    for e in p.r.phone.alerts.entries {
+        if s.entry != 0 { s.broken |= ODD }
+        s.entry = e.number.to_u8()
+        s.received = e.received
+        s.fresh = p.r.phone.alerts.fresh.contains(e.number)
+    }
+    s.reading = p.r.phone.alerts.reading.contains("q")
+    s.again = p.r.phone.alerts.again.contains("q")
+    if p.r.phone.alerts.resolving.contains("a1") != (s.one.stage != 0) { s.broken |= ODD }
+    if p.r.phone.alerts.resolving.contains("a2") != (s.two.stage != 0) { s.broken |= ODD }
+}
+
+fn give_link(mut p: PairPhone, restarted: bool) needs { Fakes } {
+    p.link += 1
+    if restarted { p.session += 1 }
+    let session = "s${p.session}"
+    give(mut p.r, .Connected { link: p.link, session, trial: false })
+}
+
+/// The action on the real phone. What the server, the channel and the badge do comes from the model.
+fn act_pair(mut p: PairPhone, a: Move, before: Pair, mut s: Pair) needs { Fakes } {
+    match a {
+        .Next | .Signal => pair_signal(mut p.r)
+        .Read => {
+            let call = if before.waits == 0 { "" } else { "c${before.waits}" }
+            if !pair_read(mut p.r, call) { s.broken |= ODD }
+        }
+        .Group => {
+            let id = group_timer(p.r)
+            p.r.timers.retain({ t => t.id != id })
+            give(mut p.r, .Timer { id })
+        }
+        .Reply { id } | .NoReply { id } => {
+            let job = if id == 2 { p.job2 } else { p.job1 }
+            let result: Result<bool, net.Problem> = if a is .NoReply { .. } {
+                .Err(.Unreachable { unsent: false })
+            } else {
+                .Ok(flight_of(before, id).stage == TAKEN)
+            }
+            if id == 2 { p.job2 = 0 } else { p.job1 = 0 }
+            p.r.jobs.retain { j => j.id != job }
+            give(mut p.r, .Job { id: job, done: .Alerts { done: .Resolve { result } } })
+        }
+        .ToPhone => match before.d1 {
+            .None => {}
+            .Received { id } => give(mut p.r, .Received { link: p.link, message: .AlertReceived { id: "a$id" } })
+            .Decide { id, allow } => {
+                give(mut p.r, .Received { link: p.link, message: .Decide { id: "a$id", allow } })
+                for asked in p.r.jobs {
+                    let .Some(allowed) = resolve_of(asked.job) else { continue }
+                    if asked.id == p.job1 || asked.id == p.job2 { continue }
+                    if flight_of(before, id).stage != 0 { s.broken |= R5B }
+                    if id == 2 { p.job2 = asked.id } else { p.job1 = asked.id }
+                    set_flight(mut s, id, Flight { stage: SENT, allow: allowed })
+                }
+            }
+        }
+        .Cut => give(mut p.r, .Lost { link: p.link })
+        .Reconnect { restarted } => give_link(mut p, restarted)
+        _ => {}
+    }
+}
+
+impl verify.Sut<Pair, Move> for PairPhone {
+    fn reset(mut sut: Self) {
+        provide { Device.Fake } {
+            let r = linked()
+            pair_signal(mut r)
+            let _ = pair_read(mut r, "c1")
+            pass(mut r, 1000)
+            receive(mut r, .AlertReceived { id: "a1" })
+            r.badge.clear()
+            r.timers.clear()
+            sut.r = move r
+        }
+        sut.seen = Pair {}
+        sut.link = 1
+        sut.session = 1
+        sut.job1 = 0
+        sut.job2 = 0
+    }
+    fn apply(mut sut: Self, a: Move) fails { verify.Refused } {
+        let before = sut.seen
+        // The server, the channel and the badge come from the model.
+        let after = moves(PairModel {}, before, a) ?? before
+        // What the phone says and asks comes from the phone alone.
+        if a is .Read | .Group | .Reply { .. } | .NoReply { .. } | .ToPhone {
+            after.u1 = before.u1
+            after.u2 = before.u2
+            after.u3 = before.u3
+        }
+        if a is .Reconnect { .. } {
+            after.u1 = .None
+            after.u2 = .None
+            after.u3 = .None
+        }
+        if a is .ToPhone {
+            after.one = before.one
+            after.two = before.two
+        }
+        provide { Device.Fake } {
+            act_pair(mut sut, a, before, mut after)
+            if a is .Cut { sut.r.badge.clear() }
+            hear_phone(mut sut.r, mut after)
+        }
+        look_phone(mut sut, mut after)
+        sut.seen = after
+    }
+    fn observe(sut: Self) -> Pair { sut.seen }
+}
+
+fn pair_phone() -> PairPhone {
+    provide { Device.Fake } {
+        PairPhone { r: rig() }
+    }
+}
+
+// The same replays as [verify.Spec.conform], shared among threads: the real phone takes nearly all the time, and
+// the library replays the edges one at a time.
+
+/// The graph in the order of a breadth-first walk. `from` and `by` give the shortest way to each state.
+struct PairGraph {
+    states: Vec<Pair>
+    from: Vec<u32>
+    by: Vec<Move>
+}
+
+fn pair_graph(m: PairModel) -> PairGraph {
+    let g = PairGraph { states: [Pair {}], from: [0u32], by: [Move.Cut] }
+    let seen: Set<Pair> = Set.new<Pair>()
+    let _ = seen.insert(Pair {})
+    let i: u64 = 0
+    while i < g.states.len() {
+        let s = g.states[i]
+        let offered: Vec<Move> = []
+        verify.Model.actions(m, s, mut offered)
+        for a in offered {
+            let .Some(t) = verify.Model.step(m, s, a) else { continue }
+            if seen.insert(t) {
+                g.states.push(t)
+                g.from.push(i.to_u32())
+                g.by.push(a)
+            }
+        }
+        i += 1
+    }
+    g
+}
+
+/// Applies `a` to the real phone and compares all that it shows with the model.
+fn follows_step(mut phone: PairPhone, a: Move, want: Pair) -> bool {
+    let done = try verify.Sut.apply(mut phone, a)
+    done is .Ok(_) && verify.Sut.observe(phone) == want
+}
+
+const PART: u64 = 2000
+const FOLLOWED: u64 = 0xffff_ffff_ffff_ffff
+
+/// The moves from the first state to state `at`, as the states they reach.
+fn way_to(g: PairGraph, state: u64) -> Vec<u64> {
+    let at = state
+    let way: Vec<u64> = []
+    while at != 0 {
+        way.push(at)
+        at = g.from[at].to_u64()
+    }
+    way.reverse()
+    way
+}
+
+/// Every edge out of the states `start .. start + PART`, each from a fresh reset along the shortest way to its
+/// state, counted into `replayed`. The state where the phone differs from the model, else [FOLLOWED].
+fn follow_part(m: PairModel, g: PairGraph, start: u64, replayed: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> u64 {
+    let phone = pair_phone()
+    let edges: u64 = 0
+    for i in start..std.num.min(start + PART, g.states.len()) {
+        if stop.load(.Relaxed) { break }
+        let way = way_to(g, i)
+        let s = g.states[i]
+        let offered: Vec<Move> = []
+        verify.Model.actions(m, s, mut offered)
+        for a in offered {
+            // `conform` also tries a move offered then refused. This model has none; one would fail here.
+            let .Some(t) = verify.Model.step(m, s, a) else {
+                stop.store(true, .Relaxed)
+                return i
+            }
+            verify.Sut.reset(mut phone)
+            let same = verify.Sut.observe(phone) == g.states[0]
+            for j in way {
+                if !same { break }
+                same = follows_step(mut phone, g.by[j], g.states[j])
+            }
+            if !same || !follows_step(mut phone, a, t) {
+                stop.store(true, .Relaxed)
+                return i
+            }
+            edges += 1
+        }
+    }
+    let _ = replayed.fetch_add(edges, .Relaxed)
+    FOLLOWED
+}
+
+/// "follows N states M edges" when the real phone did every edge as the model says, M being those it replayed.
+fn follow(m: PairModel) -> str needs { std.tasks.Tasks } {
+    let g = pair_graph(m)
+    let starts: Vec<u64> = []
+    let start: u64 = 0
+    while start < g.states.len() {
+        starts.push(start)
+        start += PART
+    }
+    let replayed = std.sync.Atomic<u64>.new(0)
+    let stop = std.sync.Atomic<bool>.new(false)
+    let found = std.tasks.par_map_dynamic(starts, 1, { from => follow_part(m, g, from, replayed, stop) })
+    for i in found {
+        if i == FOLLOWED { continue }
+        let way: Vec<str> = []
+        for j in way_to(g, i) { way.push(verify.Named.action_name(m, g.by[j])) }
+        return "differs on a move that follows: ${std.text.join(way, ", ")}"
+    }
+    "follows ${g.states.len()} states ${replayed.load(.Relaxed)} edges"
+}
+
+// The rules.
+
+@tag("verify")
+@timeout(ms: 1800000)
+test "5b 5c a decision is applied once and Autorisé means accepted, and the phone follows" {
+    assert pairs_told(tried_pairs(PairModel {})) == "proved 935914 states 5063181 edges"
+    provide { std.tasks.PoolTasks } {
+        assert follow(PairModel {}) == "follows 935914 states 5063181 edges"
+    }
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "5a after a cut the badge does not stay waiting for a result, nor the phone for the server" {
+    let spec = pairs(PairModel {})
+    spec.liveness(spec.explore(.{ name: "decision" }), .{ name: "decision" })
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "the situations that matter are reached by the decision" {
+    let m = PairModel {}
+    let space = pairs(m).explore(.{ name: "decision" })
+    let reached = verify.ReachTracker.new()
+    let all = all_moves()
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        for a in all {
+            let .Some(t) = verify.Model.step(m, s, a) else { continue }
+            let _ = reached.sometimes("cut with the decision not received", a is .Cut && s.d1 is .Decide { .. })
+            let _ = reached.sometimes("cut with the decision taken and the result lost", a is .Cut && s.u1 is .Result { .. } && s.verdict1 == 1)
+            let _ = reached.sometimes("a late result counts after the badge delay", a is .ToBadge && s.unanswered && s.answer == IDLE && t.note == ALLOWED)
+            let _ = reached.sometimes("a second press after a cut while the first answer flies", a is .Press { .. } && s.unanswered && s.one.stage == SENT)
+            let _ = reached.sometimes("a second press is ignored by the phone", a is .ToPhone && s.d1 is .Decide { .. } && s.one.stage != 0)
+            let _ = reached.sometimes("409", a is .Reply { .. } && s.one.stage == CONFLICT)
+            let _ = reached.sometimes("a badge restart with an answer in flight", a is .Reconnect { restarted: true } && s.one.stage != 0)
+            let _ = reached.sometimes("a late result for an older alert", a is .ToBadge && s.u1 is .Result { .. } && s.one.stage == 0 && s.shown == 2 && s.answer == WAITING)
+            let _ = reached.sometimes("an alert that is gone is answered", a is .ToPhone && s.d1 is .Decide { .. } && s.entry == 0 && s.one.stage == 0)
+        }
+    }
+    reached.assert_all()
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "each planted error about the decision is caught" {
+    let spec = pairs(PairModel { flaw: .NeverGivesBack })
+    let stuck = spec.try_liveness(spec.try_explore(.{ name: "stuck" }).space, .{ name: "stuck" })
+    verify.assert_all_break([
+        verify.breaks("the badge never stops waiting", stuck, kind: .Some(.Liveness)),
+        verify.breaks("the server takes two answers", tried_pairs(PairModel { flaw: .TakesTwice }), op: .Some("5b"), kind: .Some(.Custom("rule"))),
+        verify.breaks("the phone sends twice", tried_pairs(PairModel { flaw: .NoLock }), op: .Some("5b"), kind: .Some(.Custom("rule"))),
+        verify.breaks("a result for any id", tried_pairs(PairModel { flaw: .AnyId }), op: .Some("5c"), kind: .Some(.Custom("rule"))),
+        verify.breaks("a network failure told as allowed", tried_pairs(PairModel { flaw: .NoNetworkAsAllowed }), op: .Some("5c"), kind: .Some(.Custom("rule"))),
+    ])
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "the phone does not follow a wrong model of the decision" {
+    for flaw in [Flaw.NoLock, Flaw.SilentUnknown, Flaw.NoNetworkAsAllowed, Flaw.KeepsAnswered] {
+        let spec = pairs(PairModel { flaw, rules: 0 })
+        let phone = pair_phone()
+        assert spec.try_conform(spec.try_explore(.{ name: "wrong" }).space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+        provide { std.tasks.PoolTasks } {
+            // The threaded replays see it too, on the smaller graph without a second request or a restart.
+            assert follow(PairModel { flaw, rules: 0, follows: false, restarts: false }).starts_with("differs")
+        }
+    }
+}
+
+// The waits that 5a leaves apart, and what the phone answers to an alert it does not know.
+
+test "a delegated work with the link up has no limit: the badge stays on its working screen" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        ready(mut r)
+        transcribed(mut r, "i1", "Why?")
+        serve(mut r)
+        delegates(mut r, 1)
+        r.badge.clear()
+        pass(mut r, 600000)
+        assert said(mut r, "answer").is_empty() && said(mut r, "failed").is_empty()
+    }
+}
+
+test "a pending approval with the link up has no limit: the badge is told to approve, then nothing" {
+    provide { Device.Fake } {
+        let r = linked()
+        speak(mut r, 1)
+        ready(mut r)
+        transcribed(mut r, "i1", "Why?")
+        serve(mut r)
+        delegates(mut r, 1)
+        r.badge.clear()
+        turn_says(mut r, 0, .Approval)
+        pass(mut r, 600000)
+        assert r.badge.any({ m => m.starts_with("{\"type\":\"approval\"") })
+        assert said(mut r, "failed").is_empty()
+    }
+}
+
+test "after a restart of the app, a decision for an old alert is answered already handled" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Decide { id: "old1", allow: true })
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"old1\",\"outcome\":\"already_handled\"}"]
+    }
+}

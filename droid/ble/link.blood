@@ -611,6 +611,12 @@ priv fn is_the_badge(l: Link, address: str) -> bool {
     if l.gatt is .Some(g) { g.address == address } else { false }
 }
 
+/// Android's pairing with this badge, as it is now.
+priv fn pairing_with(l: Link, address: str) -> i32 needs { Radio } {
+    Radio.bond_state(address, device_of(l, address))
+}
+
+/// A broadcast carries no number: during an association, it may speak of an attempt that has ended.
 priv fn bond_changed(mut l: Link, address: str, state: i32, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
     if is_unbonding(l, address) {
         // Asked for by the association itself: not a refusal. It goes on once the pairing is gone.
@@ -624,14 +630,24 @@ priv fn bond_changed(mut l: Link, address: str, state: i32, now_ms: i64, mut out
     if state == BOND_BONDED {
         if l.connected { set_up(mut l, now_ms, mut out) }
     } else if state == BOND_NONE {
-        if l.associating { association_failed(mut l, "Association refusée", now_ms, mut out) } else { needs_repair(mut l, now_ms, mut out) }
+        if !l.associating {
+            needs_repair(mut l, now_ms, mut out)
+        } else if l.connected && pairing_with(l, address) == BOND_NONE {
+            // A pairing of this attempt is only refused once connected, and Android then has none.
+            association_failed(mut l, "Association refusée", now_ms, mut out)
+        }
     }
 }
 
 priv fn key_missing(mut l: Link, address: str, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
     if is_unbonding(l, address) || !is_the_badge(l, address) { return }
     // During an association, the badge saved before is not to blame.
-    if l.associating { association_failed(mut l, "Association refusée", now_ms, mut out) } else { needs_repair(mut l, now_ms, mut out) }
+    if !l.associating {
+        needs_repair(mut l, now_ms, mut out)
+    } else if pairing_with(l, address) != BOND_BONDING {
+        // While a new key is being made, the one that is missing is an old one.
+        association_failed(mut l, "Association refusée", now_ms, mut out)
+    }
 }
 
 priv fn received(mut l: Link, from: str, value: Vec<u8>, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {

@@ -82,6 +82,8 @@ Le workflow `release` joue les tests rapides, construit l'APK, le signe et publi
 - Avant la production : le tag `v*` rejoue une seule fois les tests rapides.
 - Rien d'autre : aucun contrôle sur les pull requests, aucun rejeu ailleurs.
 
+`--skip-tag verify` laisse de côté les tests qui explorent ou rejouent les modèles `pkg/verify`, que `blood test --tag verify` lance.
+
 ## Police
 
 L'interface utilise Figtree, sous [licence OFL](licenses/OFL-Figtree.txt).

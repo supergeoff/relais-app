@@ -16,4 +16,5 @@ Package {
     ffi: Ffi {
         symbols: ["@indirect"]
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

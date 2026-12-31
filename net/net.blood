@@ -48,6 +48,9 @@ pub struct Reply {
     pub text: str
 }
 
+/// The time limit of an attempt.
+pub const TIMEOUT_MS: i64 = 30_000
+
 /// One attempt, with a time limit of 30 seconds. It follows no redirect and keeps no cookie. It fails only
 /// with `.Unreachable`.
 pub shareable service Http {

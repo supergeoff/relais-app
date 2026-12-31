@@ -1,0 +1,478 @@
+/// The two questions of one request, answered by touch or by voice, explored in every order.
+namespace phone.alerts
+
+// The rules, as bits.
+const WRONG_QUESTION: u8 = 1
+const NOT_THE_LAST: u8 = 2
+const NO_CONCLUSION: u8 = 4
+const UNASKED: u8 = 8
+
+// How a dictation ends.
+const NEXT_QUESTION: u8 = 1
+const RESULT: u8 = 2
+
+/// What a hand or a voice gives when it is not understood.
+const MUMBLE: u8 = 3
+
+/// The answers sent; `id` 0 is none.
+@derive(Copy, Eq, Hash)
+struct Sheet { id: u8 = 0, first: u8 = 0, last: u8 = 0, dictated: bool = false, stage: u8 = 0 }
+
+@derive(Copy, Eq, Hash)
+struct Questions {
+    server: u8 = 1
+    /// As in [Permissions].
+    reading: u8 = 0
+    again: bool = false
+    entry: u8 = 0
+    /// The content of the alert held.
+    content: u8 = 0
+    count: u8 = 0
+    /// The answers held: 0 for none, else 1 or 2.
+    first: u8 = 0
+    last: u8 = 0
+    /// The same as the user gave them to each question shown.
+    meant_first: u8 = 0
+    meant_last: u8 = 0
+    flight: Sheet = Sheet {}
+    settled: bool = false
+    /// What the last action gave: an alert, the end of a dictation.
+    said: bool = false
+    ended: u8 = 0
+    broken: u8 = 0
+}
+
+@derive(Copy, Eq, Hash)
+enum Move {
+    Change
+    Elsewhere
+    GiveChat
+    Take
+    ReadBack
+    ReadFails
+    Reply
+    Lost
+    Blocked
+    /// An answer to a question of an alert, by touch or by voice.
+    Give { id: u8, question: u8, choice: u8, voice: bool }
+}
+
+@derive(Copy, Eq)
+enum Slip { None, AnyQuestion, SentEarly, AllForgotten, NoneForgotten, LostSilently, LockedSilently, SentAgain }
+
+@derive(Copy)
+struct QuestionModel {
+    slip: Slip = Slip.None
+    /// False to compare a wrong model with the phone past its first broken rule.
+    judged: bool = true
+}
+
+/// The server alone, shared with the real code.
+fn asks(mut s: Questions, a: Move) -> bool {
+    match a {
+        .Change => s.server = CHANGED
+        .Elsewhere => s.server = NOTHING
+        .GiveChat => s.reading = 2 + s.server
+        .Take => {
+            s.flight.stage = if s.server == NOTHING { CONFLICT } else { TAKEN }
+            s.server = NOTHING
+        }
+        _ => return false
+    }
+    true
+}
+
+fn weigh(before: Questions, a: Move, mut s: Questions) {
+    s.meant_first = before.meant_first
+    s.meant_last = before.meant_last
+    if s.entry != before.entry {
+        s.meant_first = 0
+        s.meant_last = 0
+    }
+    let sent = s.flight.id != 0 && (before.flight.id == 0 || a is .Reply | .Lost)
+    if a is .Give { id, question, choice, voice } {
+        let shown: u8 = if before.first == 0 { 0 } else { 1 }
+        if id == before.entry && before.flight.id == 0 && question == shown && choice != MUMBLE {
+            if question == 0 { s.meant_first = choice } else { s.meant_last = choice }
+        }
+        let later = sent && s.flight.dictated
+        let concluded = (s.ended != 0) != later
+        if voice != concluded { s.broken |= NO_CONCLUSION }
+        if s.ended == NEXT_QUESTION && !s.said { s.broken |= NO_CONCLUSION }
+        if sent {
+            let right = s.flight.id == id && s.flight.first == s.meant_first && s.flight.last == s.meant_last
+            if !right || s.meant_first == 0 || s.meant_last == 0 { s.broken |= WRONG_QUESTION }
+        }
+    } else {
+        if sent { s.broken |= UNASKED }
+        if a is .Reply | .Lost {
+            if before.flight.dictated != (s.ended == RESULT) { s.broken |= NO_CONCLUSION }
+        } else if s.ended != 0 || (before.flight.id != 0 && s.flight.id == 0) {
+            s.broken |= NO_CONCLUSION
+        }
+    }
+    if a is .Lost && before.entry == before.flight.id {
+        s.meant_last = 0
+        if s.first != before.first || s.last != 0 { s.broken |= NOT_THE_LAST }
+    }
+}
+
+fn leave(mut s: Questions) {
+    s.entry = 0
+    s.content = 0
+    s.first = 0
+    s.last = 0
+}
+
+fn plays(m: QuestionModel, before: Questions, a: Move) -> Questions {
+    let s = before
+    s.said = false
+    s.ended = 0
+    if asks(mut s, a) { return s }
+    match a {
+        .Blocked => if s.reading != 0 { s.again = true } else { s.reading = 1 }
+        .ReadFails | .ReadBack => {
+            let given = s.reading
+            s.reading = if s.again { 1 } else { 0 }
+            s.again = false
+            if a is .ReadFails { return s }
+            let found = if s.settled { NOTHING } else { given - 2 }
+            if s.content == found { return s }
+            leave(mut s)
+            if found == NOTHING { return s }
+            s.count += 1
+            s.entry = s.count
+            s.content = found
+        }
+        .Lost => {
+            let f = s.flight
+            s.flight = if m.slip is .SentAgain { Sheet { id: f.id, first: f.first, last: f.last, dictated: f.dictated, stage: SENT } } else { Sheet {} }
+            if f.dictated && !(m.slip is .LostSilently) { s.ended = RESULT }
+            if s.entry == f.id && !(m.slip is .NoneForgotten) {
+                s.last = 0
+                if m.slip is .AllForgotten { s.first = 0 }
+            }
+        }
+        .Reply => {
+            let f = s.flight
+            s.flight = Sheet {}
+            if f.dictated { s.ended = RESULT }
+            s.settled = true
+            // Whichever alert shows the request by now.
+            leave(mut s)
+            if s.reading != 0 { s.again = true } else { s.reading = 1 }
+        }
+        .Give { id, question, choice, voice } => {
+            let now: u8 = if s.first == 0 { 0 } else { 1 }
+            let end: u8 = if voice { RESULT } else { 0 }
+            if s.flight.id == id && m.slip is .LockedSilently { return s }
+            // The lock is the request's: it holds for the alert that replaced the one answered.
+            if s.flight.id == id || s.flight.id != 0 || id != s.entry {
+                s.ended = end
+                return s
+            }
+            if question != now && !(m.slip is .AnyQuestion) {
+                s.said = true
+                s.ended = if voice { NEXT_QUESTION } else { 0 }
+                return s
+            }
+            if choice == MUMBLE {
+                s.ended = end
+                return s
+            }
+            if now == 0 { s.first = choice } else { s.last = choice }
+            if now == 0 && !(m.slip is .SentEarly) {
+                s.said = true
+                s.ended = if voice { NEXT_QUESTION } else { 0 }
+                return s
+            }
+            s.flight = Sheet { id, first: s.first, last: s.last, dictated: voice, stage: SENT }
+        }
+        _ => {}
+    }
+    s
+}
+
+fn open_to(s: Questions, a: Move) -> bool {
+    match a {
+        .Change => s.server == FIRST
+        .Elsewhere => s.server != NOTHING
+        .GiveChat => s.reading == 1
+        .Take => s.flight.stage == SENT
+        .ReadBack => s.reading >= 2
+        .ReadFails => s.reading != 0
+        .Reply => s.flight.stage > SENT
+        .Lost => s.flight.id != 0
+        .Blocked => !s.again
+        // Rule 1c is judged with the permissions: the last answer of a changed request waits here for the one in flight.
+        .Give { id, .. } => id >= 1 && id <= s.count && (s.flight.id == 0 || s.flight.id == id || id != s.entry || s.first == 0)
+    }
+}
+
+impl verify.Model<Questions, Move> for QuestionModel {
+    fn init(_m: Self, mut out: Vec<Questions>) { out.push(Questions {}) }
+    fn actions(_m: Self, s: Questions, mut out: Vec<Move>) {
+        if s.broken != 0 { return }
+        let all: Vec<Move> = [.Change, .Elsewhere, .GiveChat, .Take, .ReadBack, .ReadFails, .Reply, .Lost, .Blocked]
+        for a in all {
+            if open_to(s, a) { out.push(a) }
+        }
+        for i in 0..s.count.to_u64() {
+            for question in [0u8, 1u8] {
+                for choice in [1u8, 2u8, MUMBLE] {
+                    for voice in [false, true] {
+                        let a: Move = .Give { id: (i + 1).to_u8(), question, choice, voice }
+                        // A touch is always understood.
+                        if (voice || choice != MUMBLE) && open_to(s, a) { out.push(a) }
+                    }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: Questions, a: Move) -> Option<Questions> {
+        if !open_to(s, a) { return .None }
+        let after = plays(m, s, a)
+        weigh(s, a, mut after)
+        if !m.judged { after.broken = 0 }
+        .Some(after)
+    }
+    fn check(_m: Self, s: Questions, mut broken: Vec<verify.FailureId>) {
+        let names: Vec<(u8, str)> = [(WRONG_QUESTION, "1f"), (NOT_THE_LAST, "1g"), (NO_CONCLUSION, "1h"), (UNASKED, "1d"), (DRIFT, "drift")]
+        for rule in names {
+            if (s.broken & rule.0) != 0 { broken.push(verify.FailureId.invariant(rule.1, .Custom("rule"))) }
+        }
+    }
+}
+
+impl verify.Named<Move> for QuestionModel {
+    fn action_name(_m: Self, a: Move) -> str {
+        match a {
+            .Change => "change"
+            .Elsewhere => "handled elsewhere"
+            .GiveChat => "server reads chat"
+            .Take => "server takes"
+            .ReadBack => "reading back"
+            .ReadFails => "reading fails"
+            .Reply => "reply"
+            .Lost => "lost"
+            .Blocked => "blocked"
+            .Give { id, question, choice, voice } => if voice { "say $id/$question/$choice" } else { "touch $id/$question/$choice" }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum Wish { Concluded }
+@derive(Copy, Eq)
+enum Law { Ends }
+
+/// Assumed: a request sent always ends, with a reply or without.
+impl verify.Temporal<Questions, Move, Wish, Law> for QuestionModel {
+    fn law(_m: Self, a: Move) -> Option<Law> { if a is .Reply | .Lost { .Some(Law.Ends) } else { .None } }
+    fn holds(_m: Self, _p: Wish, s: Questions) -> bool { !s.flight.dictated }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Wish>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.AlwaysEventually { pred: Wish.Concluded })
+        fair.push(.Weak { law: Law.Ends })
+    }
+}
+
+fn questions(m: QuestionModel) -> verify.Spec<QuestionModel, Questions, Move, verify.Exact<QuestionModel, Questions>> {
+    verify.spec<QuestionModel, Questions, Move>(m)
+}
+
+// The real code.
+
+struct QuestionPhone {
+    alerts: Alerts
+    seen: Questions = Questions {}
+    reading: u64 = 0
+    sending: u64 = 0
+    /// The last ticket given to a dictation, and the one of the answers in flight.
+    ticket: u64 = 0
+    flying: u64 = 0
+    chats: Vec<std.json.Value>
+    judged: bool = true
+}
+
+fn two_questions(content: u8) -> std.json.Value {
+    let text = if content == FIRST { "How?" } else { "Where?" }
+    let asked = if content == NOTHING { "" } else {
+        ask_user([question("q1", text, false, ["Left", "Right"]), question("q2", "When?", false, ["Left", "Right"])], false)
+    }
+    let chat = chat_json("c", Chat { title: "T", updated_at: 1, message: "\"done\":false,\"output\":[$asked]" })
+    match move try std.json.decode<std.json.Value>(chat) {
+        .Ok(value) => value
+        .Err(_) => std.json.Value.Null {}
+    }
+}
+
+fn picked(a: webui.Answer) -> u8 { if a is .Choice { index, .. } { (index + 1).to_u8() } else { 9 } }
+
+fn play(mut p: QuestionPhone, a: Move, mut out: Vec<Effect>) needs { Seen, Audible } {
+    let now = net.Now { wall_ms: 0, ticks_ms: 0 }
+    let event: Event = match a {
+        .Blocked => .Signal { signal: .Changed { chat_id: "c", message_id: .None, change: .Blocked } }
+        .ReadBack => .Job { id: p.reading, done: .Read { chat: .Some(p.chats[(p.seen.reading - 2).to_u64()].clone()), gone: false, list: .None } }
+        .ReadFails => .Job { id: p.reading, done: .Read { chat: .None, gone: false, list: .None } }
+        .Reply => .Job { id: p.sending, done: .Resolve { result: .Ok(p.seen.flight.stage == TAKEN) } }
+        .Lost => .Job { id: p.sending, done: .Resolve { result: .Err(.Unreachable { unsent: false }) } }
+        .Give { id, question, choice, voice } => {
+            if voice {
+                p.ticket += 1
+                let text: Option<str> = if choice == MUMBLE { .None } else if choice == 1 { .Some("left.") } else { .Some("right.") }
+                p.alerts.dictated(p.ticket, "a$id", question.to_i64(), text, now, mut out)
+            } else {
+                p.alerts.receive(.Choose { id: "a$id", question: question.to_i64(), choice: choice.to_i64() - 1 }, now, mut out)
+            }
+            return
+        }
+        _ => return
+    }
+    p.alerts.step(move event, Talking { exchanges: [], answered: std.OrderedMap.new() }, now, mut out)
+}
+
+fn see(mut p: QuestionPhone, a: Move, out: Vec<Effect>) -> Questions {
+    let s = p.seen
+    let expected = if a is .Give { .. } { p.ticket } else { p.flying }
+    s.said = false
+    s.ended = 0
+    if a is .ReadBack | .ReadFails { s.reading = 0 }
+    if a is .Reply | .Lost { s.flight = Sheet {} }
+    s.count = p.alerts.numbers.to_u8()
+    leave(mut s)
+    for e in p.alerts.entries {
+        if s.entry != 0 || e.answers.len() > 2 { s.broken |= DRIFT }
+        s.entry = e.number.to_u8()
+        if e.answers.len() > 0 { s.first = picked(e.answers[0]) }
+        if e.answers.len() > 1 { s.last = picked(e.answers[1]) }
+        if e.kind is .Request { request } {
+            if request.ask is .Questions { list } { s.content = if list[0].text == "How?" { FIRST } else { CHANGED } }
+        }
+    }
+    for effect in out {
+        match effect {
+            .Job { id, job } => match job {
+                .Read { .. } => {
+                    if s.reading != 0 { s.broken |= DRIFT }
+                    s.reading = 1
+                    p.reading = id
+                }
+                .Resolve { reply, .. } => {
+                    if s.flight.id != 0 { s.broken |= DRIFT }
+                    p.sending = id
+                    if reply is .Answers { values } {
+                        if values.len() != 2 || values[0].question != "q1" || values[1].question != "q2" {
+                            s.broken |= DRIFT
+                        } else {
+                            let voice = if a is .Give { voice: by, .. } { by } else { false }
+                            s.flight = Sheet { id: s.entry, first: picked(values[0].answer), last: picked(values[1].answer), dictated: voice, stage: SENT }
+                            p.flying = p.ticket
+                        }
+                    } else {
+                        s.broken |= DRIFT
+                    }
+                }
+                _ => s.broken |= DRIFT
+            }
+            .Dictated { ticket, outcome } => {
+                if s.ended != 0 || ticket != expected { s.broken |= DRIFT }
+                s.ended = if outcome.is_some() { RESULT } else { NEXT_QUESTION }
+            }
+            .Badge { message } => if message is .Alert { id, ask, .. } {
+                s.said = true
+                // The question shown is the one whose answer is missing.
+                let shown: i64 = if ask is .Question { index, .. } { index } else { 9 }
+                if number_of(id) != s.entry || shown != (if s.first == 0 { 0 } else { 1 }) { s.broken |= DRIFT }
+            }
+            _ => {}
+        }
+    }
+    s.again = p.alerts.again.contains("c")
+    s.settled = p.alerts.settled.contains("c\nm-c\nq")
+    if p.alerts.reading.contains("c") != (s.reading != 0) { s.broken |= DRIFT }
+    for n in 1..5 {
+        if p.alerts.resolving.contains("a$n") != (s.flight.id.to_u64() == n) { s.broken |= DRIFT }
+    }
+    s
+}
+
+impl verify.Sut<Questions, Move> for QuestionPhone {
+    fn reset(mut sut: Self) {
+        sut.alerts = Alerts.new("a")
+        sut.seen = Questions {}
+    }
+    fn apply(mut sut: Self, a: Move) fails { verify.Refused } {
+        let before = sut.seen
+        let after = before
+        after.said = false
+        after.ended = 0
+        if !asks(mut after, a) {
+            let out: Vec<Effect> = []
+            provide { Quiet } { play(mut sut, a, mut out) }
+            after = see(mut sut, a, out)
+        }
+        weigh(before, a, mut after)
+        if !sut.judged { after.broken = 0 }
+        sut.seen = after
+    }
+    fn observe(sut: Self) -> Questions { sut.seen }
+}
+
+fn question_phone() -> QuestionPhone {
+    QuestionPhone { alerts: Alerts.new("a"), chats: [two_questions(NOTHING), two_questions(FIRST), two_questions(CHANGED)] }
+}
+
+@tag("verify")
+@timeout(ms: 120000)
+test "1d 1f 1g 1h hold, every dictation ends, and the phone follows" {
+    let spec = questions(QuestionModel {})
+    let space = spec.explore(.{ name: "questions" })
+    spec.liveness(space, .{ name: "questions" })
+    let phone = question_phone()
+    spec.conform(space, mut phone, .{ name: "questions" })
+}
+
+@tag("verify")
+test "the situations that matter are reached by the questions" {
+    let space = questions(QuestionModel {}).explore(.{ name: "questions" })
+    let reached = verify.ReachTracker.new()
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        let _ = reached.sometimes("dictated answers fly", s.flight.dictated)
+        let _ = reached.sometimes("the last question is asked again", s.first != 0 && s.last == 0 && s.ended == RESULT && s.flight.id == 0)
+        let _ = reached.sometimes("the server took answers whose reply can be lost", s.flight.stage == TAKEN)
+        let _ = reached.sometimes("the questions change after a first answer", s.count == 2 && s.first != 0)
+        let _ = reached.sometimes("the questions change while answers fly", s.flight.id == 1 && s.entry == 2)
+        let _ = reached.sometimes("the next question ends a dictation", s.ended == NEXT_QUESTION)
+        let _ = reached.sometimes("different answers to the two questions", s.flight.first == 1 && s.flight.last == 2)
+    }
+    reached.assert_all()
+}
+
+fn slipped(name: str, slip: Slip, rule: str) -> verify.BreakVerdict {
+    let proof = questions(QuestionModel { slip }).try_explore(.{ name: "questions" }).verdict.clone()
+    verify.breaks(name, proof, op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
+}
+
+@tag("verify")
+test "each planted error about questions is caught" {
+    verify.assert_all_break([
+        slipped("an answer to any question", .AnyQuestion, "1f"),
+        slipped("sent before the last question", .SentEarly, "1f"),
+        slipped("every answer forgotten", .AllForgotten, "1g"),
+        slipped("no answer forgotten", .NoneForgotten, "1g"),
+        slipped("a lost dictation says nothing", .LostSilently, "1h"),
+        slipped("a dictation during an answer says nothing", .LockedSilently, "1h"),
+        slipped("answers sent again by themselves", .SentAgain, "1d"),
+    ])
+}
+
+@tag("verify")
+test "the phone does not follow a wrong model of the questions" {
+    for slip in [Slip.AnyQuestion, Slip.SentEarly, Slip.AllForgotten, Slip.NoneForgotten, Slip.LostSilently, Slip.LockedSilently, Slip.SentAgain] {
+        let spec = questions(QuestionModel { slip, judged: false })
+        let phone = question_phone()
+        phone.judged = false
+        assert spec.try_conform(spec.try_explore(.{ name: "wrong" }).space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+    }
+}

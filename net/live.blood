@@ -52,7 +52,7 @@ fn wire(request: Request) -> http.ClientRequest fails { http.InvalidHeader } {
         out = out.with_header("Content-Type", "application/json; charset=utf-8")?
         out = out.with_text_body(body)
     }
-    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: TIMEOUT_MS.to_u64(), total_ms: TIMEOUT_MS.to_u64(), idle_ms: TIMEOUT_MS.to_u64() }
     out.with_timeout(timeout).with_max_response_bytes(MAX_REPLY_BYTES)
 }
 

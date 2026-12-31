@@ -1,0 +1,491 @@
+/// One take of the microphone over a channel that can cut: rule 5a for takes, explored in every order.
+/// The badge takes two turns at most in each of its lives, and restarts once at most.
+///
+/// The phone side is tied to the real [Phone.step] by `conform`. The badge and the channel are a model
+/// made from reading le firmware du badge (badge/state.blood, badge/session.blood): nothing ties them to the badge
+/// code. Not modelled: a take started without a link, dictation, an approval, a change of conversation.
+namespace phone
+
+// The screen of the badge.
+const S_HOME: u8 = 0
+const S_LISTENING: u8 = 1
+const S_WORKING: u8 = 2
+const S_ANSWER: u8 = 3
+const S_FAILED: u8 = 4
+
+@derive(Copy, Eq, Hash)
+enum FromBadge {
+    None
+    Start { turn: u8 }
+    Send { turn: u8 }
+    Discard { turn: u8 }
+}
+
+@derive(Copy, Eq, Hash)
+enum ToBadge {
+    None
+    Link
+    Answer { turn: u8 }
+    Failed { turn: u8 }
+}
+
+@derive(Copy, Eq, Hash)
+struct Voice {
+    // The badge.
+    screen: u8 = 0
+    turn: u8 = 0
+    knows_link: bool = true
+    rebooted: bool = false
+    /// The `Discard` that waits in the queue of the badge for a link.
+    owed: u8 = 0
+    // The channel, in order.
+    linked: bool = true
+    d1: FromBadge = FromBadge.None
+    d2: FromBadge = FromBadge.None
+    d3: FromBadge = FromBadge.None
+    u1: ToBadge = ToBadge.None
+    u2: ToBadge = ToBadge.None
+    // The phone: the take whose microphone is open, the one sent and under way, the last one started,
+    // and whether the 10 s after a loss are over.
+    mic: u8 = 0
+    under: u8 = 0
+    last: u8 = 0
+    expired: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+enum Talk {
+    Pwr
+    Spoke
+    Silent
+    ToThePhone
+    ToTheBadge
+    Heard
+    Cut
+    Back { restarted: bool }
+    Grace
+}
+
+@derive(Copy, Eq)
+enum TalkFlaw {
+    None
+    /// The badge stays on its working screen at a cut and says nothing to the phone.
+    KeepsWorking
+    /// The badge forgets its `Discard`, and the phone never gives up the microphone.
+    KeepsMic
+    /// The phone lets a discarded take go on.
+    IgnoresDiscard
+    /// A loss of 10 s does not end the takes.
+    NoGrace
+}
+
+@derive(Copy)
+struct TalkModel { flaw: TalkFlaw = TalkFlaw.None }
+
+fn push_from(mut s: Voice, m: FromBadge) -> bool {
+    if s.d1 == .None { s.d1 = m } else if s.d2 == .None { s.d2 = m } else if s.d3 == .None { s.d3 = m } else { return false }
+    true
+}
+
+fn push_to(mut s: Voice, m: ToBadge) -> bool {
+    if s.u1 == .None { s.u1 = m } else if s.u2 == .None { s.u2 = m } else { return false }
+    true
+}
+
+fn can(m: TalkModel, s: Voice, a: Talk) -> bool {
+    match a {
+        // badge/state.blood, `open_mic`.
+        .Pwr => s.knows_link && s.screen != S_LISTENING && s.screen != S_WORKING && s.turn < 2
+        // badge/state.blood, `close_mic`, with or without speech.
+        .Spoke | .Silent => s.screen == S_LISTENING
+        .ToThePhone => s.linked && s.d1 != .None
+        .ToTheBadge => s.linked && s.u1 != .None
+        // The server transcribes and answers, while the phone is linked.
+        .Heard => s.linked && s.under != 0 && s.mic == 0
+        .Cut => s.linked
+        .Back { restarted } => !s.linked && !(restarted && s.rebooted)
+        .Grace => !s.linked && !s.expired && !(m.flaw is .KeepsMic)
+    }
+}
+
+/// What the phone does when its takes are abandoned (phone.blood, `restart`).
+fn abandon_takes(mut s: Voice) {
+    s.mic = 0
+    s.under = 0
+    s.last = 0
+}
+
+fn talks(m: TalkModel, before: Voice, a: Talk) -> Option<Voice> {
+    let s = before
+    match a {
+        .Pwr => {
+            s.turn += 1
+            s.screen = S_LISTENING
+            if !push_from(mut s, .Start { turn: s.turn }) { return .None }
+        }
+        .Spoke => {
+            s.screen = S_WORKING
+            if !push_from(mut s, .Send { turn: s.turn }) { return .None }
+        }
+        .Silent => {
+            s.screen = S_HOME
+            if !push_from(mut s, .Discard { turn: s.turn }) { return .None }
+        }
+        .ToThePhone => {
+            let message = s.d1
+            s.d1 = s.d2
+            s.d2 = s.d3
+            s.d3 = .None
+            match message {
+                .None => {}
+                .Start { turn } => if turn != s.last {
+                    s.mic = turn
+                    s.last = turn
+                }
+                .Send { turn } => if s.mic == turn {
+                    s.mic = 0
+                    s.under = turn
+                } else if !push_to(mut s, .Failed { turn }) {
+                    return .None
+                }
+                .Discard { turn } => if !(m.flaw is .IgnoresDiscard) {
+                    if s.mic == turn { s.mic = 0 }
+                    if s.under == turn { s.under = 0 }
+                }
+            }
+        }
+        .ToTheBadge => {
+            let message = s.u1
+            s.u1 = s.u2
+            s.u2 = .None
+            match message {
+                .None => {}
+                .Link => s.knows_link = true
+                // badge/state.blood, `progress`: only the turn that is awaited.
+                .Answer { turn } => if turn == s.turn && s.screen == S_WORKING { s.screen = S_ANSWER }
+                .Failed { turn } => if turn == s.turn && (s.screen == S_WORKING || s.screen == S_LISTENING) { s.screen = S_FAILED }
+            }
+        }
+        .Heard => {
+            if !push_to(mut s, .Answer { turn: s.under }) { return .None }
+            s.under = 0
+        }
+        // badge/session.blood, `closed`: a take under way is discarded on the next link. badge/state.blood,
+        // `link`: the listening or working screen says the link is lost.
+        .Cut => {
+            s.linked = false
+            s.knows_link = false
+            s.d1 = .None
+            s.d2 = .None
+            s.d3 = .None
+            s.u1 = .None
+            s.u2 = .None
+            let busy = s.screen == S_LISTENING || s.screen == S_WORKING
+            if busy && !(m.flaw is .KeepsWorking) {
+                s.screen = S_FAILED
+                if !(m.flaw is .KeepsMic) { s.owed = s.turn }
+            }
+        }
+        .Back { restarted } => {
+            // A new session, or a loss of more than 10 s: the phone takes it for a restarted badge
+            // (phone.blood, `connected`).
+            if restarted {
+                s.rebooted = true
+                s.screen = S_HOME
+                s.turn = 0
+                s.owed = 0
+            }
+            if restarted || s.expired { abandon_takes(mut s) }
+            s.linked = true
+            s.expired = false
+            if !push_to(mut s, .Link) { return .None }
+            if s.owed != 0 && !push_from(mut s, .Discard { turn: s.owed }) { return .None }
+            s.owed = 0
+        }
+        // phone.blood, `tick`: the call closes, so a sentence not yet transcribed fails too, with no badge to tell.
+        .Grace => {
+            s.expired = true
+            if !(m.flaw is .NoGrace) {
+                s.mic = 0
+                s.under = 0
+            }
+        }
+    }
+    .Some(s)
+}
+
+fn all_talk() -> Vec<Talk> {
+    [.Pwr, .Spoke, .Silent, .ToThePhone, .ToTheBadge, .Heard, .Cut, .Back { restarted: false }, .Back { restarted: true }, .Grace]
+}
+
+impl verify.Model<Voice, Talk> for TalkModel {
+    fn init(_m: Self, mut out: Vec<Voice>) { out.push(Voice {}) }
+    fn actions(m: Self, s: Voice, mut out: Vec<Talk>) {
+        for a in all_talk() {
+            if can(m, s, a) && talks(m, s, a).is_some() { out.push(a) }
+        }
+    }
+    fn step(m: Self, s: Voice, a: Talk) -> Option<Voice> {
+        if !can(m, s, a) { return .None }
+        talks(m, s, a)
+    }
+}
+
+impl verify.Named<Talk> for TalkModel {
+    fn action_name(_m: Self, a: Talk) -> str {
+        match a {
+            .Pwr => "pwr"
+            .Spoke => "spoke"
+            .Silent => "silent"
+            .ToThePhone => "to phone"
+            .ToTheBadge => "to badge"
+            .Heard => "heard"
+            .Cut => "cut"
+            .Back { restarted } => if restarted { "badge restarted" } else { "reconnect" }
+            .Grace => "10 s"
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum TalkWish { Lost, ScreenFree, MicClosed }
+@derive(Copy, Eq)
+enum TalkLaw { Silence, Loss, Up, Down, Link, Server }
+
+impl verify.Temporal<Voice, Talk, TalkWish, TalkLaw> for TalkModel {
+    fn law(_m: Self, a: Talk) -> Option<TalkLaw> {
+        match a {
+            .Silent => .Some(.Silence)
+            .Grace => .Some(.Loss)
+            .ToTheBadge => .Some(.Up)
+            .ToThePhone => .Some(.Down)
+            .Back { restarted } => if restarted { .None } else { .Some(.Link) }
+            .Heard => .Some(.Server)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, l: TalkLaw) -> u8 {
+        match l {
+            .Silence => 0
+            .Loss => 1
+            .Up => 2
+            .Down => 3
+            .Link => 4
+            .Server => 5
+        }
+    }
+    fn holds(_m: Self, p: TalkWish, s: Voice) -> bool {
+        match p {
+            .Lost => !s.linked
+            .ScreenFree => s.screen != S_LISTENING && s.screen != S_WORKING
+            .MicClosed => s.mic == 0
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<TalkWish>>, mut fair: Vec<verify.Fairness<TalkLaw>>) {
+        props.push(.LeadsTo { trigger: TalkWish.Lost, response: TalkWish.ScreenFree })
+        props.push(.LeadsTo { trigger: TalkWish.Lost, response: TalkWish.MicClosed })
+        let laws: Vec<TalkLaw> = [.Silence, .Loss, .Up, .Down, .Link, .Server]
+        for law in laws { fair.push(.Strong { law }) }
+    }
+}
+
+fn talking_model(m: TalkModel) -> verify.Spec<TalkModel, Voice, Talk, verify.Exact<TalkModel, Voice>> {
+    verify.spec<TalkModel, Voice, Talk>(m)
+}
+
+// The real phone.
+
+struct TalkPhone {
+    r: Rig
+    seen: Voice = Voice {}
+    ticks: i64 = 0
+    wall: i64 = 100000000
+    link: u64 = 1
+    session: u64 = 1
+    /// The sentences sent to the call and not yet transcribed: how many so far, and the first one left.
+    items: u64 = 0
+    heard: u64 = 0
+}
+
+fn talk_act(mut p: TalkPhone, a: Talk, before: Voice) needs { Fakes } {
+    match a {
+        .ToThePhone => match before.d1 {
+            .None => {}
+            .Start { turn } => {
+                give(mut p.r, .Received { link: p.link, message: .Start { turn: turn.to_u32() } })
+                give(mut p.r, .Audio { link: p.link, turn: turn.to_u32(), pcm16k: Vec.filled(3200, 0u8) })
+                if p.r.opened[p.r.opened.len() - 1] != p.r.readied { ready(mut p.r) }
+            }
+            .Send { turn } => {
+                if before.mic == turn { p.items += 1 }
+                give(mut p.r, .Received { link: p.link, message: .Send { turn: turn.to_u32() } })
+            }
+            .Discard { turn } => give(mut p.r, .Received { link: p.link, message: .Discard { turn: turn.to_u32() } })
+        }
+        // The sentences left before this one are transcribed first, as the server hears them in order.
+        .Heard => {
+            while p.heard < p.items {
+                p.heard += 1
+                transcribed(mut p.r, "i${p.heard}", "Why?")
+            }
+            serve(mut p.r)
+            voice(mut p.r, p.items.to_u32(), "Because.")
+            voice_done(mut p.r, p.items.to_u32())
+            Device.hear_all()
+            give(mut p.r, .SpeakerIdle)
+        }
+        .Cut => give(mut p.r, .Lost { link: p.link })
+        .Back { restarted } => {
+            p.link += 1
+            if restarted { p.session += 1 }
+            let session = "s${p.session}"
+            give(mut p.r, .Connected { link: p.link, session, trial: false })
+        }
+        .Grace => pass(mut p.r, 10000)
+        _ => {}
+    }
+}
+
+/// What the real phone says of the takes, on the channel.
+fn talk_hear(mut r: Rig, mut s: Voice) {
+    for text in r.badge {
+        let value = json(text)
+        let kind = account.string(value, "type") ?? ""
+        let turn = (account.long(value, "turn") ?? 0).to_u8()
+        let message: ToBadge = match kind {
+            "link" => .Link
+            "answer" => .Answer { turn }
+            "failed" => .Failed { turn }
+            _ => .None
+        }
+        // Nine stands for a channel that the model did not expect to fill.
+        if message != .None && !push_to(mut s, message) { s.screen = 9 }
+    }
+    r.badge.clear()
+}
+
+impl verify.Sut<Voice, Talk> for TalkPhone {
+    fn reset(mut sut: Self) {
+        provide { Device.Fake } {
+            let r = linked()
+            sut.r = move r
+        }
+        sut.seen = Voice {}
+        sut.ticks = 0
+        sut.wall = 100000000
+        sut.link = 1
+        sut.session = 1
+        sut.items = 0
+        sut.heard = 0
+    }
+    fn apply(mut sut: Self, a: Talk) fails { verify.Refused } {
+        let before = sut.seen
+        // The badge and the channel come from the model, what the phone holds and says from the phone.
+        let after = talks(TalkModel {}, before, a) ?? before
+        after.u1 = before.u1
+        after.u2 = before.u2
+        if a is .ToTheBadge {
+            after.u1 = before.u2
+            after.u2 = .None
+        }
+        if a is .Cut | .Back { .. } {
+            after.u1 = .None
+            after.u2 = .None
+        }
+        provide { Device.Fake } {
+            Device.set_ticks(sut.ticks)
+            Device.set_wall(sut.wall)
+            talk_act(mut sut, a, before)
+            if a is .Cut { sut.r.badge.clear() }
+            talk_hear(mut sut.r, mut after)
+            sut.ticks = net.Time.now().ticks_ms
+            sut.wall = net.Time.now().wall_ms
+        }
+        after.mic = 0
+        after.under = 0
+        if sut.r.phone.mic is .Some(uid) { after.mic = sut.r.phone.store[sut.r.phone.at(uid)].number.to_u8() }
+        for uid in sut.r.phone.turns {
+            let i = sut.r.phone.at(uid)
+            if !sut.r.phone.store[i].done && !sut.r.phone.store[i].dropped { after.under = sut.r.phone.store[i].number.to_u8() }
+        }
+        after.last = sut.r.phone.last_start.to_u8()
+        after.expired = sut.r.phone.expired
+        sut.seen = after
+    }
+    fn observe(sut: Self) -> Voice { sut.seen }
+}
+
+fn talk_phone() -> TalkPhone {
+    provide { Device.Fake } {
+        TalkPhone { r: rig() }
+    }
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "5a after a cut the badge leaves its waiting screens and the phone closes the microphone" {
+    let spec = talking_model(TalkModel {})
+    spec.liveness(spec.explore(.{ name: "take" }), .{ name: "take" })
+}
+
+@tag("verify")
+@timeout(ms: 1800000)
+test "the phone follows the takes over a channel that cuts" {
+    let spec = talking_model(TalkModel {})
+    let space = spec.explore(.{ name: "take" })
+    let phone = talk_phone()
+    spec.conform(space, mut phone, .{ name: "take" })
+    let proof = talking_model(TalkModel {}).try_explore(.{ name: "take" }).verdict.clone()
+    let size = match proof {
+        .Proved { stats } => if stats is .Graph { states, edges, .. } { "$states states $edges edges" } else { "?" }
+        _ => "undecided"
+    }
+    assert size == "426 states 1007 edges"
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "the situations that matter are reached by the takes over a channel that cuts" {
+    let m = TalkModel {}
+    let space = talking_model(m).explore(.{ name: "take" })
+    let reached = verify.ReachTracker.new()
+    for i in 0..space.states_len() {
+        let .Some(s) = space.get_cloned(i) else { continue }
+        for a in all_talk() {
+            if verify.Model.step(m, s, a).is_none() { continue }
+            let _ = reached.sometimes("a cut in the middle of a take", a is .Cut && s.mic != 0)
+            let _ = reached.sometimes("a cut after a send", a is .Cut && s.under != 0)
+            let _ = reached.sometimes("a cut with the answer on its way", a is .Cut && s.u1 is .Answer { .. })
+            let _ = reached.sometimes("a loss of more than 10 s", a is .Grace && s.mic != 0)
+            let _ = reached.sometimes("a badge restart with a take under way", a is .Back { restarted: true } && s.under != 0)
+            let _ = reached.sometimes("a number used again after a restart", a is .Pwr && s.rebooted && s.turn == 0)
+        }
+    }
+    reached.assert_all()
+}
+
+fn talk_stuck(flaw: TalkFlaw) -> verify.Proof<Talk> {
+    let spec = talking_model(TalkModel { flaw })
+    spec.try_liveness(spec.try_explore(.{ name: "stuck" }).space, .{ name: "stuck" })
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "each planted error about the takes over a channel that cuts is caught" {
+    verify.assert_all_break([
+        verify.breaks("the badge stays working", talk_stuck(.KeepsWorking), kind: .Some(.Liveness)),
+        verify.breaks("nothing closes the microphone", talk_stuck(.KeepsMic), kind: .Some(.Liveness)),
+    ])
+}
+
+@tag("verify")
+@timeout(ms: 600000)
+test "the phone does not follow a wrong model of the takes over a channel that cuts" {
+    for flaw in [TalkFlaw.IgnoresDiscard, TalkFlaw.NoGrace] {
+        let spec = talking_model(TalkModel { flaw })
+        let phone = talk_phone()
+        // The real phone against the steps of the wrong model.
+        let space = spec.try_explore(.{ name: "wrong" }).space
+        assert spec.try_conform(space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+    }
+}

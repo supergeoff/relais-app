@@ -93,6 +93,8 @@ priv const MODEL_FAILED: str = "Le modèle a échoué"
 priv const CHOICES: u64 = 12
 priv const LABEL_LIMIT: i64 = 80
 priv const DETAIL_LIMIT: i64 = 160
+/// As many chats as [webui.waiting] gives at most.
+priv const WAITING_PAGE: i64 = 50
 
 priv enum Kind {
     /// A request that blocks the chat.
@@ -137,6 +139,17 @@ priv enum Pending {
     }
 }
 
+/// The last numbered gesture that came while an answer to the same request was under way: the badge only takes
+/// the result of its last number, which is therefore the one told.
+priv struct Late {
+    id: str
+    answer: u32
+    /// It did not ask for what is being sent.
+    differs: bool
+    /// Of a dictation, whose result is told through the phone.
+    ticket: Option<u64>
+}
+
 priv enum Delay {
     Settle { chat_id: str }
     Group
@@ -155,7 +168,14 @@ pub struct Alerts {
     priv entries: Vec<Entry> = []
     /// Answered: what is read late must not alert again.
     priv settled: Set<str>
+    /// Answers in flight: the key of each request, and the id of the alert answered.
     priv resolving: Set<str>
+    /// The key of the request of each alert answered, for when the alert is gone.
+    priv sent: std.Map<str, str>
+    /// By key of request.
+    priv late: std.Map<str, Late>
+    /// The number of the answer under way, by key of request.
+    priv sending: std.Map<str, u32>
     priv reading: Set<str>
     priv again: Set<str>
     /// Blocked chats whose next reading is tried once more if it fails.
@@ -192,6 +212,9 @@ pub fn Alerts.new(run: str) -> Alerts {
         timers: Map.new(),
         settled: Set.new(),
         resolving: Set.new(),
+        sent: Map.new(),
+        late: Map.new(),
+        sending: Map.new(),
         reading: Set.new(),
         again: Set.new(),
         retried: Set.new(),
@@ -259,7 +282,12 @@ pub fn Alerts.receive(mut a: Alerts, message: link.ToPhone, now: net.Now, mut ou
 
 /// Answers this question with what was dictated; the text is missing when nothing was understood.
 pub fn Alerts.dictated(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, now: net.Now, mut out: Vec<Effect>) {
-    let outcome = dictate(mut a, ticket, id, question, text, mut out)
+    a.dictated_numbered(ticket, id, question, text, .None, now, mut out)
+}
+
+/// [Alerts.dictated], with the number that the badge gave to this answer, if it did.
+pub fn Alerts.dictated_numbered(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, answer: Option<u32>, now: net.Now, mut out: Vec<Effect>) {
+    let outcome = dictate(mut a, ticket, id, question, text, answer, mut out)
     match outcome {
         .Said { outcome: said } => out.push(.Dictated { ticket, outcome: said })
         .Later => {}
@@ -433,7 +461,13 @@ priv fn finish(mut a: Alerts, move pending: Pending, move done: Done, talking: T
         .Forget { number } => {
             if done is .Waiting { chats: .Some(waiting) } {
                 if by_number(a, number) is .Some(i) {
-                    if !waiting.contains(a.entries[i].chat_id) { drop_entry(mut a, i, mut out) }
+                    if !waiting.contains(a.entries[i].chat_id) {
+                        // Over for good, unless a full list may have left the chat out.
+                        if a.entries[i].kind is .Request { request } {
+                            if waiting.len().to_i64() < WAITING_PAGE { let _ = a.settled.insert(key_of(request)) }
+                        }
+                        drop_entry(mut a, i, mut out)
+                    }
                 }
             }
         }
@@ -759,6 +793,15 @@ priv fn by_number(a: Alerts, number: i64) -> Option<u64> {
     .None
 }
 
+priv fn by_key(a: Alerts, key: str) -> Option<u64> {
+    for i in 0..a.entries.len() {
+        if a.entries[i].kind is .Request { request } {
+            if key_of(request) == key { return .Some(i) }
+        }
+    }
+    .None
+}
+
 /// Requests first, then the newest ones.
 priv fn newer(x: Entry, y: Entry) -> bool {
     let request = x.kind is .Request { .. }
@@ -921,8 +964,58 @@ priv fn open(mut a: Alerts, id: str, mut out: Vec<Effect>) {
     out.push(.Badge { message: alert(a.entries[i], false) })
 }
 
+/// An answer is in flight for this alert, or for the request it shows.
+priv fn answering(a: Alerts, id: str) -> bool {
+    if a.resolving.contains(id.clone()) { return true }
+    let .Some(i) = by_id(a, id) else { return false }
+    let .Request { request } = a.entries[i].kind else { return false }
+    a.resolving.contains(key_of(request))
+}
+
+/// Keeps a numbered gesture on a request whose answer is under way. False without a number: it is ignored.
+priv fn came_late(mut a: Alerts, id: str, number: Option<u32>, differs: bool, ticket: Option<u64>, mut out: Vec<Effect>) -> bool {
+    let .Some(answer) = number else { return false }
+    let key: Option<str> = .None
+    if by_id(a, id) is .Some(i) {
+        if a.entries[i].kind is .Request { request } { key = .Some(key_of(request)) }
+    } else if (try a.sent.get(id.clone())).ok() is .Some(kept) {
+        key = .Some(kept.clone())
+    }
+    let .Some(found) = key else { return false }
+    // A dictation has its number from its start, and comes here once transcribed: it may be older than what was
+    // touched meanwhile. After a restart of the badge, numbered from 1 again, it is told at once, as before.
+    if ticket is .Some(_) {
+        if (try a.sending.get(found.clone())).ok() is .Some(sent) && answer <= sent { return false }
+        if (try a.late.get(found.clone())).ok() is .Some(kept) && answer <= kept.answer { return false }
+    }
+    // The dictation it replaces is told nothing.
+    if a.late.remove(found.clone()) is .Some(before) {
+        if before.ticket is .Some(waiting) { out.push(.Dictated { ticket: waiting, outcome: .None }) }
+    }
+    let _ = a.late.insert(found, Late { id: id.clone(), answer, differs, ticket })
+    true
+}
+
+/// Whether this is the choice already given to the question.
+priv fn given(entry: Entry, question: i64, choice: i64) -> bool {
+    if question < 0 || question >= entry.answers.len().to_i64() { return false }
+    let .Choice { index, .. } = entry.answers[question.to_u64()] else { return false }
+    index == choice
+}
+
+/// Whether the sentence says the answer already given to the question.
+priv fn said_again(entry: Entry, question: i64, text: str) -> bool {
+    let .Some(list) = questions_of(entry) else { return false }
+    if question < 0 || question >= entry.answers.len().to_i64() { return false }
+    heard(list[question.to_u64()], text) == .Some(entry.answers[question.to_u64()].clone())
+}
+
 priv fn choose(mut a: Alerts, id: str, question: i64, choice: i64, number: Option<u32>, mut out: Vec<Effect>) {
-    if a.resolving.contains(id.clone()) { return }
+    if answering(a, id) {
+        let same = if by_id(a, id) is .Some(i) { given(a.entries[i], question, choice) } else { false }
+        let _ = came_late(mut a, id, number, !same, .None, mut out)
+        return
+    }
     let .Some(i) = by_id(a, id) else {
         result(id, .AlreadyHandled, number, mut out)
         return
@@ -947,7 +1040,11 @@ priv fn questions_of(entry: Entry) -> Option<Vec<webui.Question>> {
 }
 
 priv fn decide(mut a: Alerts, id: str, allow: bool, number: Option<u32>, mut out: Vec<Effect>) {
-    if a.resolving.contains(id.clone()) { return }
+    if answering(a, id) {
+        // The badge shows the outcome it is told, not the button touched: the real one is right for both.
+        let _ = came_late(mut a, id, number, false, .None, mut out)
+        return
+    }
     let .Some(i) = by_id(a, id) else {
         result(id, .AlreadyHandled, number, mut out)
         return
@@ -972,9 +1069,13 @@ priv enum Reaction {
     Later
 }
 
-priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, mut out: Vec<Effect>) -> Reaction {
+priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option<str>, number: Option<u32>, mut out: Vec<Effect>) -> Reaction {
     let found = by_id(a, id)
-    if a.resolving.contains(id.clone()) { return .Said { outcome: .Some(.AlreadyHandled) } }
+    if answering(a, id) {
+        let same = if found is .Some(i) { said_again(a.entries[i], question, text.clone() ?? "") } else { false }
+        if came_late(mut a, id, number, !same, .Some(ticket), mut out) { return .Later }
+        return .Said { outcome: .Some(.AlreadyHandled) }
+    }
     let .Some(i) = found else { return .Said { outcome: .Some(.AlreadyHandled) } }
     let .Some(list) = questions_of(a.entries[i]) else { return .Said { outcome: .Some(.Failed) } }
     if question != a.entries[i].answers.len().to_i64() {
@@ -986,7 +1087,7 @@ priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option
     let said = text.clone() ?? ""
     if phone.trim_blank(said).is_empty() { return .Said { outcome: .Some(.NotUnderstood) } }
     let .Some(picked) = heard(list[question.to_u64()], said) else { return .Said { outcome: .Some(.Choose) } }
-    answer(mut a, i, list, picked.clone(), .Some(ticket), .None, mut out)
+    answer(mut a, i, list, picked.clone(), .Some(ticket), number, mut out)
 }
 
 /// The choice that was said, else the sentence itself when the question takes it, else the only choice named
@@ -1055,6 +1156,9 @@ priv fn resolve(
     let asked = request.clone()
     let id = a.entries[at].id.clone()
     let _ = a.resolving.insert(id.clone())
+    let _ = a.resolving.insert(key_of(asked))
+    let _ = a.sent.insert(id.clone(), key_of(asked))
+    if answer is .Some(n) { let _ = a.sending.insert(key_of(asked), n) }
     let pending: Pending = .Resolve {
         number: a.entries[at].number,
         chat_id: a.entries[at].chat_id.clone(),
@@ -1080,7 +1184,23 @@ priv fn resolved(
     mut out: Vec<Effect>,
 ) {
     let _ = a.resolving.remove(id.clone())
-    if ticket.is_none() { result(id, outcome, answer, mut out) }
+    let _ = a.resolving.remove(key.clone())
+    let _ = a.sent.remove(id.clone())
+    let _ = a.sending.remove(key.clone())
+    // A later gesture takes the result, and the first then has none: the badge would drop it anyway.
+    let late = a.late.remove(key.clone())
+    let replaced = late.is_some()
+    let told_late: Option<(u64, link.Outcome)> = .None
+    if move late is .Some(gesture) {
+        let told: link.Outcome = if gesture.differs && outcome == success { .AlreadyHandled } else { outcome }
+        if gesture.ticket is .Some(waiting) {
+            told_late = .Some((waiting, told))
+        } else {
+            result(gesture.id, told, .Some(gesture.answer), mut out)
+        }
+    } else if ticket.is_none() {
+        result(id, outcome, answer, mut out)
+    }
     if outcome != success && outcome != .AlreadyHandled {
         // The last question is asked again.
         if by_number(a, number) is .Some(i) {
@@ -1088,14 +1208,20 @@ priv fn resolved(
         }
     } else {
         let _ = a.settled.insert(key.clone())
-        if by_number(a, number) is .Some(i) {
+        // By now the request may be shown by another alert, when the server changed its content. A chat holds
+        // one entry at most.
+        if by_key(a, key) is .Some(i) {
+            let shown = a.entries[i].id.clone()
             remove(mut a, i, mut out)
-            if outcome == .AlreadyHandled { out.push(.Badge { message: .AlertGone { id: id.clone() } }) }
+            if outcome == .AlreadyHandled || shown != id { out.push(.Badge { message: .AlertGone { id: shown } }) }
             tell_waiting(a, mut out)
         }
         // Another request may follow.
         read(mut a, chat_id, mut out)
     }
     // The phone goes on once all of this is done.
-    if ticket is .Some(waiting) { out.push(.Dictated { ticket: waiting, outcome: .Some(outcome) }) }
+    if ticket is .Some(waiting) {
+        out.push(.Dictated { ticket: waiting, outcome: if replaced { .None } else { .Some(outcome) } })
+    }
+    if told_late is .Some(last) { out.push(.Dictated { ticket: last.0, outcome: .Some(last.1) }) }
 }

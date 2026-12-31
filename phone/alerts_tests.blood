@@ -1555,3 +1555,19 @@ test "R-348 the longest possible time does not overflow" {
         assert !took_long(chat, 9223372036854775807)
     }
 }
+
+test "R-351 a request that a full waiting list may have left out is announced again" {
+    provide { Server.Fake } {
+        waits("c1", permission())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        Server.delete("c1")
+        for i in 0..50 { waits("o$i", permission()) }
+        Server.answer_resolve(404)
+        decide_it(mut r, "a1", true)
+        assert gone(r) == "a1"
+        waits("c1", permission())
+        blocked(mut r, "c1")
+        assert ids(r) == "a1 a2"
+    }
+}
