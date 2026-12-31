@@ -1,7 +1,7 @@
 name: release
 
 # Les tests se jouent pendant le développement. Ils sont rejoués une seule fois ici, au tag v*, avant la publication.
-# Lancé à la main, le workflow fait un essai : il teste et construit, sans rien publier.
+# Lancé à la main, le workflow fait un essai : il teste, construit et signe, sans rien publier.
 on:
   push:
     tags: ['v*']
@@ -51,7 +51,6 @@ jobs:
         run: blood run tools.main -- assemble
 
       - name: Signer l'APK
-        if: github.ref_type == 'tag'
         env:
           KEYSTORE_BASE64: ${{ secrets.RELAIS_KEYSTORE_BASE64 }}
           RELAIS_KEYSTORE: ${{ runner.temp }}/relais.keystore
