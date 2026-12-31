@@ -50,7 +50,7 @@ fn pending_chat(id: str) -> str {
     "{\"id\":\"$id\",\"title\":\"T\",\"updated_at\":4000000000,\"chat\":{\"title\":\"T\",\"history\":{\"currentId\":\"a\",\"messages\":{\"a\":{\"id\":\"a\",\"role\":\"assistant\",\"content\":\"\",\"done\":false,\"output\":[$call]}}}}}"
 }
 
-fn route(method: str, path: str, body: str, fake: std.sync.Shared<std.sync.Mutex<Fake>>,
+fn route(method: str, path: str, bearer: str, body: str, fake: std.sync.Shared<std.sync.Mutex<Fake>>,
     guard: std.sync.Shared<std.sync.Mutex<Guard>>) -> (u64, str) needs { std.sys.Clock } {
     if path == "/api/v1/auths/sessions/requests" {
         std.sync.Shared.with_mutex(fake, { mut f =>
@@ -70,8 +70,10 @@ fn route(method: str, path: str, body: str, fake: std.sync.Shared<std.sync.Mutex
     if path == "/api/v1/auths/sessions/refresh" {
         return (std.sync.Shared.with_mutex(fake, { mut f => f.refresh_status }), "{}")
     }
-    if method == "DELETE" {
-        std.sync.Shared.with_mutex(fake, { mut f => f.revoked.push(path["/api/v1/auths/sessions/".len()..].clone()) })
+    if method == "POST" && path == "/api/v1/auths/signout" {
+        // The session that the refresh token belongs to.
+        let session = if bearer == "refresh" { "old-session" } else { bearer.replace("refresh", "session") }
+        std.sync.Shared.with_mutex(fake, { mut f => f.revoked.push(session.clone()) })
         return (200, "{}")
     }
     if path == "/api/v1/auths/" { return (200, r#"{"name":"Ann"}"#) }
@@ -212,12 +214,14 @@ fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, gu
     let .Some(first) = sock.read_line_str(65536, dl)? else { return }
     let length: u64 = 0
     let key = ""
+    let bearer = ""
     loop {
         let .Some(line) = sock.read_line_str(65536, dl)? else { return }
         if line.is_empty() { break }
         let lower = line.lower()
         if lower.starts_with("content-length: ") { length = std.num.parse_u64(line[16..]) ?? 0 }
         if lower.starts_with("sec-websocket-key: ") { key = line[19..].clone() }
+        if lower.starts_with("authorization: bearer ") { bearer = line[22..].clone() }
     }
     let body = std.bytes.Bytes.new()
     while body.len() < length {
@@ -235,7 +239,7 @@ fn serve_one(move fd: std.os.Fd, fake: std.sync.Shared<std.sync.Mutex<Fake>>, gu
         if path == "/ws/socket.io/" { signals(mut sock, fake) } else { voice_link(mut sock, fake) }
         return
     }
-    let (status, reply) = route(words[0], path, std.text.from_utf8_lossy(body.view_of()), fake, guard)
+    let (status, reply) = route(words[0], path, bearer, std.text.from_utf8_lossy(body.view_of()), fake, guard)
     out.push_str("HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n$reply")
     sock.write_all(out.view_of(), dl)?
 }

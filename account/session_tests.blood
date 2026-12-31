@@ -183,17 +183,17 @@ test "R-081 R-082 a 401 on the account expires without clearing, a missing name 
     }
 }
 
-test "R-083 R-084 signing out revokes, and 401 or 404 mean it is already done" {
+test "R-083 R-084 signing out revokes, and only 200 confirms it" {
     provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds, account.Session.Live } {
         for status in [200u64, 401, 404] {
             Store.save(stored(60))?
             Server.answers(status, "{}")
-            assert account.Session.sign_out()
+            assert account.Session.sign_out() == (status == 200)
             assert Store.load()? == .None
         }
-        assert Server.seen(0).method == .Delete
-        assert Server.seen(0).url == "$SERVER/api/v1/auths/sessions/$SESSION_ID"
-        assert Server.seen(0).bearer == .Some("access-1")
+        assert Server.seen(0).method == .Post
+        assert Server.seen(0).url == "$SERVER/api/v1/auths/signout"
+        assert Server.seen(0).bearer == .Some("refresh-1")
     }
 }
 
@@ -209,13 +209,13 @@ test "R-084 signing out clears even when the server does not confirm" {
     }
 }
 
-test "R-085 revoking renews in memory and touches no store" {
+test "R-085 revoking renews nothing and touches no store" {
     provide { Disk.Fake, Server.Fake, Hands.Fake, FakeIds } {
-        Server.answers(200, renewed("access-2", "refresh-2"))
         Server.answers(200, "{}")
         assert revoke(stored(0))
-        assert Server.seen(1).bearer == .Some("access-2")
-        assert Server.seen(1).stored == .None
+        assert Server.count() == 1
+        assert Server.seen(0).bearer == .Some("refresh-1")
+        assert Server.seen(0).stored == .None
         assert Store.load()? == .None
     }
 }

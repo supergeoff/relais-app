@@ -28,7 +28,7 @@ pub struct SignInAsked {
 
 pub struct Site {
     pub fake: FakeWebUi = FakeWebUi {}
-    /// `METHOD path` of each sign-in and of each request with the token of the session, and each connection cut.
+    /// `METHOD path` of each sign-in, sign-out and request with the token of the session, and each connection cut.
     pub log: Vec<str> = []
     pub asked: Option<SignInAsked> = .None
     /// The app closed its session.
@@ -80,12 +80,14 @@ pub fn Site.handle(mut s: Site, head: Head, body: str, now_s: i64) -> Option<Res
         s.log.push("$method $path")
         return status(200, credentials(s, now_s))
     }
-    if bearer != token_of(s) || s.revoked { return status(401, "{}") }
-    s.log.push("$method $path")
-    if method == "DELETE" && path == "/api/v1/auths/sessions/$SESSION_ID" {
+    // Signing out carries the refresh token, not the token of the session.
+    if method == "POST" && path == "/api/v1/auths/signout" && bearer == "renouveau-${s.renewals}" {
         s.revoked = true
+        s.log.push("$method $path")
         return status(200, "{}")
     }
+    if bearer != token_of(s) || s.revoked { return status(401, "{}") }
+    s.log.push("$method $path")
     if path == "/api/models" { return status(200, "{\"data\":[{\"id\":\"m\"},{\"id\":\"$SITE_MODEL\"}]}") }
     if path == "/api/v1/auths/" { return status(200, "{\"name\":\"$SITE_ACCOUNT\",\"role\":\"user\"}") }
     let reply = s.fake.dispatch(method, target, body)?
