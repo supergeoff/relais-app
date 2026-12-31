@@ -134,7 +134,8 @@ layer Hands.Fake: net.Time, Hands {
     let at: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(1_000_000_000)
 
     fn now() -> net.Now {
-        net.Now { wall_ms: std.sync.Shared.with_mutex(at, { mut v => v }), ticks_ms: 0 }
+        let ms = std.sync.Shared.with_mutex(at, { mut v => v })
+        net.Now { wall_ms: ms, ticks_ms: ms }
     }
 
     fn offset_s(wall_ms: i64) -> i64 { 0 }

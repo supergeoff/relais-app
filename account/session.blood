@@ -126,7 +126,19 @@ pub layer account.Session.Live: account.Session needs { account.Store, net.Http,
             let stored = signed_in()?
             let url = "${stored.server}/api/v1/auths/signout"
             let request = net.Request { method: .Post, url, bearer: .Some(stored.refresh_token.clone()) }
-            send(request)?.status == 200
+            let before = net.Time.now().ticks_ms
+            let reply = try {
+                send(request)?
+            } catch {
+                // A connection kept for reuse may be dead, and signing out twice changes nothing (read in the
+                // source of Open WebUI). Not after a time limit.
+                net.Problem.Unreachable { unsent: false } => {
+                    if net.Time.now().ticks_ms - before >= net.TIMEOUT_MS { fail net.Problem.Unreachable { unsent: false } }
+                    send(request)?
+                },
+                problem => fail problem,
+            }
+            reply.status == 200
         } catch {
             net.Problem.SessionExpired {} => true,
             net.Problem.Unreachable {} | net.Problem.Server {} | net.Problem.Broken {} => false,

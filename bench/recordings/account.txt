@@ -135,6 +135,7 @@ clear
 ! session_expired
 == sign_out_lost
 http POST /api/v1/auths/signout auth=Bearer r1 type=null agent=okhttp/5.3.2
+http POST /api/v1/auths/signout auth=Bearer r1 type=null agent=okhttp/5.3.2
 clear
 = false
 ! session_expired

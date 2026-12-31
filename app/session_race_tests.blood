@@ -439,12 +439,13 @@ test "2a a sign-out during a renewal sends no second one" {
 }
 
 /// The limit that stays: the server then keeps the session until its end.
-test "known: a sign-out without an answer is not sent again and says false" {
+test "known: a sign-out without an answer is sent once more only, and says false" {
     let world = new_world()
     replies(world, 0, 0, "")
+    replies(world, 1, 0, "")
     provide { std.sys.Host, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
         assert !account.revoke(over("s1", "access-1", "refresh-1"))
-        assert read(world, { mut w => w.seen.clone() }) == [SIGNOUT]
+        assert read(world, { mut w => w.seen.clone() }) == [SIGNOUT, SIGNOUT]
     }
     std.sync.Shared.release_mutex(move world)
 }
