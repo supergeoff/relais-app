@@ -468,6 +468,7 @@ fn Phone.handle(mut p: Phone, move message: Msg, now: net.Now, mut out: Vec<Effe
             let .Some(uid) = p.mic else { return }
             let i = p.at(uid)
             if p.link != .Some(link) || p.store[i].number != turn { return }
+            if p.store[i].dropped && p.store[i].dictation is .None { return }
             let held: Option<Vec<u8>> = std.mem.replace(mut p.store[i].held, .None)
             if move held is .Some(voice) {
                 if voice.len() < HELD_LIMIT { voice.push_bytes(pcm16k.view_of()) }
@@ -731,18 +732,21 @@ fn Phone.end_take(mut p: Phone, number: u32, now: net.Now, mut out: Vec<Effect>)
     let open: Option<u64> = .None
     if p.mic is .Some(uid) && p.store[p.at(uid)].number == number { open = .Some(uid) }
     let .Some(uid) = open else {
-        // A repeated `send` does nothing more; one that was never started gets its end.
-        if number != p.last_sent && number != p.refused {
+        // A repeated `send` does nothing more; one that was never started gets its end. Take numbers only grow
+        // until the badge restarts.
+        if number > p.last_sent && number > p.refused {
             p.refused = number
             p.send(.Failed { turn: number, failure: .NotUnderstood }, mut out)
         }
         return
     }
     p.mic = .None
-    p.cue(.Sent, mut out)
     p.last_sent = number
     p.active_at = now.ticks_ms
     let i = p.at(uid)
+    // The changes stopped waiting for this sentence while it was spoken.
+    if p.store[i].dropped && p.store[i].dictation is .None { return }
+    p.cue(.Sent, mut out)
     p.store[i].news_at = p.active_at
     p.store[i].sent = true
     p.store[i].lost = p.close_failure
@@ -1022,8 +1026,9 @@ fn Phone.leave(mut p: Phone, closing: bool, now: net.Now, mut out: Vec<Effect>) 
         let i = p.at(uid)
         if !p.store[i].done && !p.store[i].dropped && !p.store[i].delegated { asking = true }
     }
-    // A dictated take is not of the conversation left.
-    if p.mic is .Some(uid) && p.store[p.at(uid)].dictation is .None {
+    // A sentence being spoken stays with the conversation it began in: the change waits for it, as for a
+    // dictated one. A call closed right after ends it here.
+    if closing && p.mic is .Some(uid) && p.store[p.at(uid)].dictation is .None {
         p.mic = .None
         if p.store[p.at(uid)].held is .None {
             // Closing the call would lose the answer still awaited: the open take is ended and ignored.
@@ -1087,8 +1092,7 @@ fn Phone.advance(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
         // A sentence still being dictated needs the call too, though its take is not among the turns yet.
         let candidates = p.turns.clone()
         if p.mic is .Some(uid) {
-            let i = p.at(uid)
-            if p.store[i].dictation is .Some(_) && p.store[i].held is .None { candidates.push(uid) }
+            if p.store[p.at(uid)].held is .None { candidates.push(uid) }
         }
         let waited: Vec<u64> = []
         for uid in candidates {

@@ -9,7 +9,7 @@ const R3C: u16 = 4
 const R3D: u16 = 8
 const R3E: u16 = 16
 const R3F: u16 = 32
-/// Stricter than the documentation: a sentence sent by the badge is never thrown away by a change.
+/// Stricter than the documentation: a sentence sent by the badge is never lost by a change.
 const WHOLE: u16 = 64
 /// Stricter than the documentation: the silent ends it allows count too.
 const AFTER_CHANGE: u16 = 128
@@ -94,7 +94,20 @@ enum Act {
 }
 
 @derive(Copy, Eq)
-enum Slip { None, NewConversation, SendTwice, KeepsDiscarded, SilentFailure, KeepsOld, DictationWritten, WaitsForever }
+enum Slip {
+    None
+    NewConversation
+    SendTwice
+    KeepsDiscarded
+    SilentFailure
+    KeepsOld
+    DictationWritten
+    WaitsForever
+    // What the phone did before: a change threw away the sentence being spoken, and only the last `send`
+    // and the last refused one were recognized.
+    ThrowsSpoken
+    OnlyLastSend
+}
 
 @derive(Copy)
 struct TakeModel {
@@ -151,7 +164,7 @@ fn hang_up(m: TakeModel, mut s: Takes) {
 }
 
 fn waits(s: Takes, t: Spoken, next: u8, slot: u8) -> bool {
-    t.used && (t.sent || (t.dictated && s.mic == slot && !t.held)) && t.choice < next && t.stage != 3 && !t.dropped
+    t.used && (t.sent || (s.mic == slot && !t.held)) && t.choice < next && t.stage != 3 && !t.dropped
 }
 
 /// The changes of conversation that nothing holds back any more.
@@ -189,8 +202,15 @@ fn throw_away(m: TakeModel, mut s: Takes, slot: u8) {
     }
 }
 
-/// The badge leaves the conversation.
+/// Whether a `send` without open microphone is told as not understood: it was never heard of.
+fn unheard(m: TakeModel, s: Takes, number: u8) -> bool {
+    if m.slip is .OnlyLastSend { return number != s.last_sent && number != s.refused }
+    number > s.last_sent && number > s.refused
+}
+
+/// The badge leaves the conversation: the sentence being spoken stays open.
 fn left(m: TakeModel, mut s: Takes) {
+    if !(m.slip is .ThrowsSpoken) { return }
     let asking = false
     for slot in [1u8, 2u8] {
         let t = slot_of(s, slot)
@@ -258,7 +278,7 @@ fn plays(m: TakeModel, before: Takes, a: Act) -> Takes {
             let t = slot_of(s, slot)
             t.open = false
             if s.mic != slot {
-                if t.number != s.last_sent && t.number != s.refused {
+                if unheard(m, s, t.number) {
                     s.refused = t.number
                     t.fails += 1
                 }
@@ -267,7 +287,10 @@ fn plays(m: TakeModel, before: Takes, a: Act) -> Takes {
                 s.mic = 0
                 t.sent = true
                 s.last_sent = t.number
-                if t.gone && !t.held {
+                if t.dropped && !t.dictated {
+                    // The changes stopped waiting for it while it was spoken.
+                    t.stage = 3
+                } else if t.gone && !t.held {
                     if !t.dictated && t.choice == s.choice { t.fails += 1 }
                     t.stage = 3
                 } else {
@@ -279,7 +302,7 @@ fn plays(m: TakeModel, before: Takes, a: Act) -> Takes {
         .SendAgain { slot } => {
             s.again = true
             let t = slot_of(s, slot)
-            if (t.number != s.last_sent && t.number != s.refused) || m.slip is .SendTwice {
+            if unheard(m, s, t.number) || m.slip is .SendTwice {
                 s.refused = t.number
                 t.fails += 1
                 put(mut s, slot, t)
@@ -427,6 +450,12 @@ fn judge(before: Takes, a: Act, s: Takes) -> u16 {
         if t.old && told { broken |= R3E }
         if t.dictated && (t.written != 0 || t.understood != 0 || t.answers != 0) { broken |= R3F }
         if t.thrown && !t.old && a is .Send { slot: sent } && sent == slot { broken |= WHOLE }
+        // Nor does it end unwritten by what a change sets off, the 30 s bound and a lost call aside.
+        let by_change = a is .Change | .Hear | .Send { .. } | .Start { .. } | .Answer { .. }
+        // A take whose call was already lost does not end by the change.
+        let ended = t.stage == 3 && was.stage != 3 && !was.gone && !t.dropped
+        if by_change && was.used && !t.dictated && !t.expired && t.written == 0 && t.choice != s.choice
+            && ((t.dropped && !was.dropped) || (t.gone && !was.gone) || ended) { broken |= WHOLE }
         if t.sent && !t.cancelled && t.discarded && t.written != 0 { broken |= WRITTEN_DISCARDED }
         if t.sent && !t.dictated && t.stage == 3 && t.answers == 0 && t.fails == 0 {
             if t.old { broken |= AFTER_RESTART }
@@ -617,6 +646,17 @@ fn expire(mut r: Rig) needs { Fakes } {
     }
 }
 
+/// Only one delay expires at a time: the changes still queued wait from now, else their deadlines, a few
+/// actions apart, would pass during the time that the next actions take.
+fn wait_again(mut r: Rig) needs { Fakes } {
+    let deadline = net.Time.now().ticks_ms + SWITCH_WAIT_MS
+    for _ in 0..r.phone.switches.len() {
+        if r.phone.switches.pop_front() is .Some(next) {
+            r.phone.switches.push_back(Switch { choice: next.choice, id: next.id.clone(), deadline })
+        }
+    }
+}
+
 fn act_takes(mut p: TakePhone, a: Act, before: Takes, mut s: Takes) needs { Fakes } {
     match a {
         .Start { dictated } => {
@@ -650,7 +690,12 @@ fn act_takes(mut p: TakePhone, a: Act, before: Takes, mut s: Takes) needs { Fake
             Device.hear_all()
             give(mut p.r, .SpeakerIdle)
         }
-        .Expire => expire(mut p.r)
+        .Expire => {
+            // A call opened late gets its answer before the wait: an opening that times out would end it first.
+            if !p.r.opened.is_empty() && p.r.opened[p.r.opened.len() - 1] != p.r.readied { ready(mut p.r) }
+            expire(mut p.r)
+            wait_again(mut p.r)
+        }
     }
     settle_takes(mut p, mut s)
 }
@@ -734,23 +779,16 @@ fn takes_told(m: TakeModel, p: verify.Proof<Act>) -> str {
 /// No rule judged: the whole world, past every break.
 const WHOLE_WORLD: TakeModel = TakeModel { judged: false }
 
-/// The widest world where 3a to 3f hold, the stricter reading of 3a included: the badge repeats only its last
-/// `send`, and the conversation is never changed while a sentence is spoken.
-const KEPT_WORLD: TakeModel = TakeModel { rules: 127, old_repeats: false, speaking_changes: false }
+/// 3a to 3f and the stricter reading of 3a, in the whole world.
+const ALL_HOLD: TakeModel = TakeModel { rules: 127 }
 
 @timeout(ms: 600000)
-test "3a 3c 3d 3e 3f hold in the whole world, and the phone follows" {
-    let m = TakeModel { rules: 61 }
-    assert takes_told(m, tried_takes(m)) == "proved 70684 states 120921 edges"
+test "3a to 3f hold in the whole world, and the phone follows" {
+    assert takes_told(ALL_HOLD, tried_takes(ALL_HOLD)) == "proved 63483 states 111425 edges"
     let spec = takes(WHOLE_WORLD)
     let space = spec.explore(.{ name: "takes" })
     let phone = take_phone(WHOLE_WORLD)
     spec.conform(space, mut phone, .{ name: "takes" })
-}
-
-@timeout(ms: 600000)
-test "3a to 3f hold when the badge repeats its last send and no change cuts a sentence" {
-    assert takes_told(KEPT_WORLD, tried_takes(KEPT_WORLD)) == "proved 50147 states 82762 edges"
 }
 
 @timeout(ms: 600000)
@@ -765,7 +803,7 @@ test "the situations that matter are reached by the takes" {
     let reached = verify.ReachTracker.new()
     for i in 0..space.states_len() {
         let .Some(s) = space.get_cloned(i) else { continue }
-        let _ = reached.sometimes("a change cuts a sentence", s.a.thrown)
+        let _ = reached.sometimes("a change happens while a sentence is spoken", s.a.open && s.choice > s.a.choice)
         let _ = reached.sometimes("a sentence begins during a change", s.b.held && s.choice > s.applied)
         let _ = reached.sometimes("a send is repeated", s.again)
         let _ = reached.sometimes("the phone is forgotten with a take under way", s.a.forgotten)
@@ -776,6 +814,8 @@ test "the situations that matter are reached by the takes" {
         let _ = reached.sometimes("a sentence answers a question", s.a.dictated && s.a.sent)
         let _ = reached.sometimes("two changes are queued", s.choice - s.applied == 2 && s.changes == 2)
         let _ = reached.sometimes("a delay drops a take that a change waited for", s.a.expired)
+        let _ = reached.sometimes("a sentence cut by a change is written where it began", s.a.sent && s.a.written == s.a.conv && s.choice > s.a.choice)
+        let _ = reached.sometimes("a sentence is still spoken when the wait ends", s.a.open && s.a.expired)
     }
     reached.assert_all()
 }
@@ -793,6 +833,8 @@ test "each planted error about takes is caught" {
         slipped_takes("a lost call says nothing", TakeModel { rules: R3D, slip: .SilentFailure }, "3d"),
         slipped_takes("a restart keeps the old takes", TakeModel { rules: R3E, slip: .KeepsOld }, "3e"),
         slipped_takes("a dictated sentence is written", TakeModel { rules: R3F, slip: .DictationWritten }, "3f"),
+        slipped_takes("a change throws the sentence away", TakeModel { rules: WHOLE, slip: .ThrowsSpoken }, "whole"),
+        slipped_takes("an older send is told again", TakeModel { rules: R3B, slip: .OnlyLastSend }, "3b"),
     ])
     let spec = takes(TakeModel { judged: false, slip: .WaitsForever })
     let space = spec.explore(.{ name: "never" })
@@ -801,7 +843,7 @@ test "each planted error about takes is caught" {
 
 @timeout(ms: 600000)
 test "the phone does not follow a wrong model of the takes" {
-    for slip in [Slip.NewConversation, Slip.SendTwice, Slip.KeepsDiscarded, Slip.SilentFailure, Slip.KeepsOld, Slip.DictationWritten, Slip.WaitsForever] {
+    for slip in [Slip.NewConversation, Slip.SendTwice, Slip.KeepsDiscarded, Slip.SilentFailure, Slip.KeepsOld, Slip.DictationWritten, Slip.WaitsForever, Slip.ThrowsSpoken, Slip.OnlyLastSend] {
         let m = TakeModel { judged: false, slip }
         let spec = takes(m)
         let phone = take_phone(m)
@@ -816,21 +858,21 @@ fn shortest(rules: u16) -> str {
     takes_told(m, tried_takes(m))
 }
 
-test "known: 3b breaks when an older send is repeated" {
-    assert shortest(R3B) == "3b: start, send 1, start, send 2, send 1 again"
+test "3b holds when an older send is repeated" {
+    assert shortest(R3B).starts_with("proved ")
 }
 
-test "known: 3a a change of conversation throws away the sentence being spoken" {
-    assert shortest(WHOLE) == "whole: start, change, send 1"
+test "3a holds when the conversation changes while a sentence is spoken" {
+    assert shortest(WHOLE).starts_with("proved ")
 }
 
 test "known: the silent ends that the documentation allows" {
-    assert shortest(AFTER_CHANGE) == "silent-change: start, send 1, change, delay expired"
+    assert shortest(AFTER_CHANGE) == "silent-change: start, change, send 1, delay expired"
     assert shortest(AFTER_RESTART) == "silent-restart: start, send 1, restart"
     assert shortest(AFTER_FORGET) == "silent-forget: start, send 1, forget"
     assert shortest(AFTER_DISCARD) == "silent-discard: start, send 1, discard 1"
     assert shortest(REPLACED) == "silent-replaced: start, send 1, start, transcribed, send 2, transcribed"
-    assert shortest(EXPIRED) == "silent-expired: start, send 1, change, transcribed, delay expired"
+    assert shortest(EXPIRED) == "silent-expired: start, change, delay expired, send 1"
 }
 
 test "known: a take discarded after its send can stay written" {
@@ -866,7 +908,7 @@ fn written_in_x(mut r: Rig, turn: u32) needs { Fakes } {
     serve_takes(mut r, mut s)
 }
 
-test "known: an older send repeated is told as not understood, then the take goes on" {
+test "an older send repeated is ignored, and a send never started is told once" {
     provide { Device.Fake } {
         let r = in_x()
         speak(mut r, 1)
@@ -874,13 +916,22 @@ test "known: an older send repeated is told as not understood, then the take goe
         speak(mut r, 2)
         r.badge.clear()
         receive(mut r, .Send { turn: 1 })
-        assert said(mut r, "failed") == ["{\"type\":\"failed\",\"turn\":1,\"failure\":\"not_understood\"}"]
+        assert said(mut r, "failed").is_empty()
         transcribed(mut r, "i1", "Why?")
         assert said(mut r, "understood") == ["{\"type\":\"understood\",\"turn\":1,\"text\":\"Why?\"}"]
+        r.badge.clear()
+        receive(mut r, .Send { turn: 3 })
+        receive(mut r, .Send { turn: 3 })
+        assert said(mut r, "failed") == ["{\"type\":\"failed\",\"turn\":3,\"failure\":\"not_understood\"}"]
+        // A badge that restarted counts from 1 again.
+        give(mut r, .Connected { link: 2, session: "s2", trial: false })
+        r.badge.clear()
+        give(mut r, .Received { link: 2, message: .Send { turn: 1 } })
+        assert said(mut r, "failed") == ["{\"type\":\"failed\",\"turn\":1,\"failure\":\"not_understood\"}"]
     }
 }
 
-test "known: the sentence being spoken is thrown away by a change of conversation" {
+test "the sentence being spoken is written where it began, after a change of conversation" {
     provide { Device.Fake } {
         let r = in_x()
         receive(mut r, .Start { turn: 1 })
@@ -889,8 +940,32 @@ test "known: the sentence being spoken is thrown away by a change of conversatio
         receive(mut r, .Select { id: "y" })
         r.badge.clear()
         receive(mut r, .Send { turn: 1 })
-        assert said(mut r, "failed") == ["{\"type\":\"failed\",\"turn\":1,\"failure\":\"not_understood\"}"]
+        transcribed(mut r, "i1", "s1")
+        let s = Takes {}
+        serve_takes(mut r, mut s)
+        // 1 is the conversation "x".
+        assert s.a.written == 1
+        assert said(mut r, "failed").is_empty() && said(mut r, "understood").is_empty()
+        pass(mut r, 31000)
+        assert r.phone.applied == r.phone.choice && nothing_told(mut r)
+    }
+}
+
+test "a sentence still spoken after 30 s of a change is given up without a word" {
+    provide { Device.Fake } {
+        let r = in_x()
+        receive(mut r, .Start { turn: 1 })
+        ready(mut r)
+        receive(mut r, .Select { id: "y" })
+        r.badge.clear()
+        pass(mut r, 31000)
+        assert r.phone.applied == r.phone.choice
+        r.commands.clear()
+        give(mut r, .Audio { link: 1, turn: 1, pcm16k: Vec.filled(9600, 0u8) })
+        assert !r.commands.any({ c => c is .Append { .. } })
+        receive(mut r, .Send { turn: 1 })
         pass(mut r, 3000)
+        assert nothing_told(mut r)
         assert questions_written(r).is_empty()
     }
 }
