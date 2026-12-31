@@ -23,7 +23,7 @@ priv const OLD_SUM: str = "5afe8f7a08e910d52140f85bb26c544dbcd2ea551c6a2a12491d1
 priv const DAY: [str; 2] = ["fini RoboJourney.day\n", "fini RoboBadge.journey\n"]
 
 /// The official packages, and those that they bring.
-priv const PACKAGES: [str; 5] = ["http", "tls", "regex", "ui", "ui.android"]
+priv const PACKAGES: [str; 6] = ["http", "tls", "regex", "ui", "ui.android", "verify"]
 priv const BROUGHT: [str; 12] = [
     "abi", "color", "gpu", "html", "motion", "schedule", "tls.io", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens",
 ]
