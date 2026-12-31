@@ -1,5 +1,5 @@
 /// The site is tried with the real clients of the app, over TLS with the authority it has made.
-namespace bench
+namespace fakes
 
 layer account.Waiting.Forever: account.Waiting {
     fn goes_on() -> bool { true }

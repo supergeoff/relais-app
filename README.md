@@ -29,7 +29,7 @@ L'application est écrite en [Blood](https://github.com/anomalyco/blood), versio
 | `host` | Les fonctions qu'Android appelle, et la vue. |
 | `robo` | Les tests de l'application au-dessus de Robolectric. |
 | `tools` | La construction de l'APK, sa signature et la vérification complète. |
-| `bench` | La comparaison avec la version 2.3 : scénarios, enregistrements, faux serveur. |
+| `fakes` | Les faux serveurs dont `robo` se sert. |
 | `docs` | La maquette et le dossier du passage à Blood. |
 
 ## Vie privée
@@ -58,13 +58,29 @@ Il faut Blood 0.0.28, un JDK 17, le SDK Android 35 (`ANDROID_HOME`), le NDK 27.2
 ```sh
 blood test                            # tests
 blood run tools.main -- apk           # tests, contrôle statique, puis APK signé
-blood run tools.main -- robolectric   # tests au-dessus d'Android simulé
-blood run bench.main -- replay        # comparaison avec la version 2.3
+blood run tools.main -- robolectric   # facultatif : essais au-dessus d'Android simulé
 ```
 
 L'APK est produit dans `build/relais.apk`, pour les téléphones arm64. Il est signé avec `~/.android/debug.keystore`, ou avec la clé que nomme `RELAIS_KEYSTORE`. Quand `RELAIS_SIGN_ON` nomme une machine, l'APK y est envoyé pour être signé avec sa clé, qui ne la quitte pas.
 
 Depuis le Mac, `blood run tools.main -- remote apk` lance la même commande sur la devbox, avec les fichiers du dossier même s'ils ne sont pas commités, puis rapporte l'APK au même endroit. La commande demande un accès SSH à l'hôte `devbox`, où Blood est installé, où le SDK et le NDK sont dans `~/Android/Sdk` et où le JDK est fourni par `mise`.
+
+## Publier
+
+Changer la version dans `tools/build.blood`, `tools/build_tests.blood` et `docs/blood/inventaire/`, fusionner sur `main`, puis pousser un tag annoté dont le message donne les notes :
+
+```sh
+git tag -a v<version> -m "<notes>"
+git push origin v<version>
+```
+
+Le workflow `release` joue les tests rapides, construit l'APK, le signe et publie la release. Un échec arrête la publication. La clé de signature vient du secret `RELAIS_KEYSTORE_BASE64` du dépôt (le trousseau encodé en base64), et une autre clé que celle des versions publiées est refusée.
+
+## Tests
+
+- Pendant le développement : `blood test <paquet>` sur ce qui change, puis `blood test --skip-tag verify`.
+- Avant la production : le tag `v*` rejoue une seule fois les tests rapides.
+- Rien d'autre : aucun contrôle sur les pull requests, aucun rejeu ailleurs.
 
 ## Police
 

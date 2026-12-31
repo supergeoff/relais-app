@@ -1,8 +1,8 @@
-/// The false Open WebUI of the emulator bench: HTTPS and WebSocket over TLS 1.3, one task per connection. The
+/// The false Open WebUI of the tests of `robo`: HTTPS and WebSocket over TLS 1.3, one task per connection. The
 /// chats and the voice are the fakes of the scenarios; the driver runs in the same process.
-namespace bench
+namespace fakes
 
-/// Why a step of the bench cannot go on.
+/// Why a step of the site cannot go on.
 pub struct Broken { pub what: str }
 
 /// The version the app was tried with: it shows no warning.

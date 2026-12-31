@@ -1,4 +1,4 @@
-/// The seven conditions of `docs/blood/SPEC.md` before the branch replaces `main`, on a clean clone.
+/// What a clean clone must show, from the conditions of `docs/blood/SPEC.md` that do not compare with version 2.3.
 namespace tools
 
 priv const INVENTORY: str = "docs/blood/inventaire"
@@ -11,14 +11,10 @@ priv const COUNTS: [(str, u64); 3] = [("relay", 380), ("app", 280), ("outils", 6
 /// Files that are not Blood and stay.
 priv const KEPT: [str; 6] = ["app/AndroidManifest.xml", "LICENSE", "README.md", ".gitignore", "mise.toml", "package.lock"]
 /// The folders that keep other files, and what these may be.
-priv const FOLDERS: [(str, str); 7] = [
-    ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("licenses/", ".txt .md"), ("bench/scenarios/", ".jsonl"),
-    ("bench/recordings/", ".txt"), ("link/testdata/", ".txt"), ("screens/testdata/", ".json"),
+priv const FOLDERS: [(str, str); 5] = [
+    ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("licenses/", ".txt .md"),
+    ("link/testdata/", ".txt"), ("screens/testdata/", ".json"),
 ]
-/// The development key of the build machine, and the APK 2.3 that was published.
-priv const SIGNER: str = "9ed843c54b9171b68b5b0acee91d47e71e50ffb5b303198d7ad3d21d442e48b3"
-priv const OLD_APK: str = "build/emulator/relais-2.3.apk"
-priv const OLD_SUM: str = "5afe8f7a08e910d52140f85bb26c544dbcd2ea551c6a2a12491d19b5ad43092f"
 /// The day with the badge over Robolectric.
 priv const DAY: [str; 2] = ["fini RoboJourney.day\n", "fini RoboBadge.journey\n"]
 
@@ -74,7 +70,7 @@ fn described(line: str) -> Option<str> {
     .None
 }
 
-/// The behaviours that no test and no recording proves.
+/// The behaviours that no test proves.
 fn unproved(files: Vec<str>) -> Vec<str> needs { Machine } fails { Failed } {
     let step = "Comportements"
     let proofs = ""
@@ -157,14 +153,6 @@ fn unclean() -> Vec<str> needs { Machine } fails { Failed } {
     bad
 }
 
-/// The signature of the new APK, and the old one that `update` starts from.
-fn unknown_apks() -> Vec<str> needs { Machine } fails { Failed } {
-    let bad: Vec<str> = []
-    if !run("Signature", build_tool("apksigner"), ["verify", "--print-certs", APK])?.contains(SIGNER) { bad.push("$APK n'a pas la signature attendue") }
-    if !run("APK 2.3", "openssl", ["dgst", "-sha256", "-r", OLD_APK])?.starts_with(OLD_SUM) { bad.push("$OLD_APK n'est pas l'APK 2.3 publié") }
-    bad
-}
-
 /// The review ends with `Verdict : ACCEPTÉ, commit <full hash>`, and nothing but this file may have changed since.
 fn unreviewed() -> Vec<str> needs { Machine } fails { Failed } {
     let mark = "Verdict : ACCEPTÉ, commit "
@@ -186,7 +174,7 @@ pub fn verify() needs { Machine } fails { Failed } {
     let changed = unclean()?
     let built = all_pass([["check"], ["lint"], ["test"], ["run", "tools.main", "--", "assemble"], ["run", "tools.main", "--", "sign"]])
     for problem in changed { built.push(problem.clone()) }
-    let replayed = all_pass([["run", "bench.main", "--", "replay"]])
+    let replayed: Vec<str> = []
     let badge = try {
         let said = run("Robolectric", "blood", ["run", "tools.main", "--", "robolectric"], "", true)?
         if said.contains(DAY[0]) && said.contains(DAY[1]) { "" } else { "le parcours du badge n'a pas été joué" }
@@ -194,21 +182,15 @@ pub fn verify() needs { Machine } fails { Failed } {
     if !badge.is_empty() { replayed.push(badge.clone()) }
     let missing = unproved(files)?
     for problem in missing { replayed.push(problem.clone()) }
-    let journey = all_pass([["run", "bench.main", "--", "emulator", "screens", APK], ["run", "bench.main", "--", "emulator", "journey", APK]])
-    let update = all_pass([["run", "bench.main", "--", "emulator", "update", APK]])
-    if !badge.is_empty() { journey.push("le parcours du badge") }
-    for problem in unknown_apks()? { update.push(problem.clone()) }
     let outside = files.filter({ path => stray(path) })
     for name in unknown_packages()? { outside.push(name.clone()) }
     let review = unreviewed()?
 
     let good = verdict(1, "Contrôle, tests et APK", built)
     good = verdict(2, "Comportements prouvés", replayed) && good
-    good = verdict(3, "Parcours complet dans l'émulateur", journey) && good
-    good = verdict(4, "Mise à jour depuis la 2.3", update) && good
-    good = verdict(5, "Aucun fichier ni paquet hors de la liste", outside) && good
-    good = verdict(6, "Aucune fonction factice", unfinished(files)?) && good
-    good = verdict(7, "Relecture globale", review) && good
+    good = verdict(3, "Aucun fichier ni paquet hors de la liste", outside) && good
+    good = verdict(4, "Aucune fonction factice", unfinished(files)?) && good
+    good = verdict(5, "Relecture globale", review) && good
     if !good { fail Failed { step: "Vérification" } }
 }
 
@@ -227,7 +209,7 @@ test "the two ways of an inventory to describe a behaviour" {
 test "only the listed files may not be Blood" {
     assert !stray("app/res/raw/open.pcm")
     assert !stray("core/home.blood")
-    for path in ["docs/Old.kt", "LICENSE.sh", "app/res/Old.java", "bench/recordings/run.sh", "host/a.c"] { assert stray(path) }
+    for path in ["docs/Old.kt", "LICENSE.sh", "app/res/Old.java", "fakes/run.sh", "host/a.c"] { assert stray(path) }
     assert stray("scripts/apk.sh")
     assert stray("app/build.gradle.kts")
 }

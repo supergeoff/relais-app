@@ -1,4 +1,4 @@
-namespace bench
+namespace fakes
 
 test "the hash is FNV-1a 64 with the length" {
     assert hash(std.bytes.of_str("")) == "0:cbf29ce484222325"

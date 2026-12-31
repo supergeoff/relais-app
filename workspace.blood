@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["jni", "net", "link", "account", "webui", "call", "phone", "core", "droid", "app", "host", "robo", "bench", "bench/main", "screens", "tools"]
+    members: ["jni", "net", "link", "account", "webui", "call", "phone", "core", "droid", "app", "host", "robo", "fakes", "screens", "tools"]
     grants: [
         Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]

@@ -1,5 +1,5 @@
 /// The words that both drivers share: reading operations, writing lines, hashing and noise.
-namespace bench
+namespace fakes
 
 pub fn parse(text: str) -> std.json.Value {
     match (try std.json.Value.parse(text)) {

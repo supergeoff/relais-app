@@ -33,7 +33,7 @@ priv fn opened() -> Option<str> needs { droid.Java } fails { droid.Thrown } {
 priv fn signed_in(p: Phone) -> bool { model(p) is .Some(m) && m.account is .In { name, .. } && name == "Ann" }
 
 /// The whole day, the server being served at `address`.
-priv fn day(engine: u64, address: str, site: std.sync.Mutex<bench.Site>)
+priv fn day(engine: u64, address: str, site: std.sync.Mutex<fakes.Site>)
     needs { droid.Java, std.sys.Clock, std.sys.Net } fails { droid.Thrown } {
     bluetooth_on()?
     let controller = screen()?
@@ -64,7 +64,7 @@ priv fn day(engine: u64, address: str, site: std.sync.Mutex<bench.Site>)
     browse(redirect, path)
     reach(mut p, mut b, "compte connecté") { p, _ => signed_in(p) }?
     assert file_of_session()?
-    assert model(p) is .Some(m) && m.version == .Some(bench.SITE_VERSION.clone())
+    assert model(p) is .Some(m) && m.version == .Some(fakes.SITE_VERSION.clone())
 
     // The badge, then the live signals that it wants.
     click(p, .Open { page: .Home })
@@ -82,14 +82,14 @@ priv fn day(engine: u64, address: str, site: std.sync.Mutex<bench.Site>)
     b.speak(1, 25)?
     b.say(r#"{"type":"send","turn":1}"#)?
     for _ in 0..20 { turn_once(mut p, mut b)? }
-    site.with { mut s => s.utterance = .Some(bench.HEARD.clone()) }
+    site.with { mut s => s.utterance = .Some(fakes.HEARD.clone()) }
     reach(mut p, mut b, "réponse sur le badge") { _, b => b.find(r#""type":"answer","turn":1"#).is_some() }?
-    assert b.find(bench.ANSWER) is .Some(_)
+    assert b.find(fakes.ANSWER) is .Some(_)
     assert b.find("\"type\":\"understood\"") is .Some(_)
-    assert model(p) is .Some(m) && m.version == .Some(bench.SITE_VERSION.clone())
+    assert model(p) is .Some(m) && m.version == .Some(fakes.SITE_VERSION.clone())
 
     // A chat that nobody reads is over: the phone and the badge are told.
-    let now = bench.now_s()
+    let now = fakes.now_s()
     site.with { mut s => s.finish_answer("chat-veille", "Jardin", "Les tomates sont arrosées.", now) }
     reach(mut p, mut b, "alerte notifiée") { _, _ => try { shown_titles()?.any({ t => t.contains("Jardin") }) } catch { e => droid.died(e) } }?
     reach(mut p, mut b, "alerte sur le badge") { _, b => b.find("\"type\":\"alert\"").is_some() }?
@@ -98,7 +98,7 @@ priv fn day(engine: u64, address: str, site: std.sync.Mutex<bench.Site>)
     // A-015 read elsewhere, the chat is no longer told: its alert leaves the phone.
     site.with { mut s => s.read_elsewhere("chat-veille", "Jardin", "Les tomates sont arrosées.", now) }
     reach(mut p, mut b, "alerte retirée") { _, _ => try { !shown_titles()?.any({ t => t.contains("Jardin") }) } catch { e => droid.died(e) } }?
-    let later = bench.now_s()
+    let later = fakes.now_s()
     site.with { mut s => s.finish_answer("chat-soir", "Cuisine", "Le four est éteint.", later) }
     reach(mut p, mut b, "seconde alerte") { _, _ => try { shown_titles()?.any({ t => t.contains("Cuisine") }) } catch { e => droid.died(e) } }?
 
@@ -127,7 +127,7 @@ pub fn journey_day(env: u64, _this: u64) {
                 let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
                 defer std.sys.Net.close_quiet(move listener)
                 let address = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
-                let site: std.sync.Mutex<bench.Site> = std.sync.Mutex.new(bench.Site.new())
+                let site: std.sync.Mutex<fakes.Site> = std.sync.Mutex.new(fakes.Site.new())
                 let failed: Option<str> = .None
                 scope {
                     let server = fork { serve_plain(listener, site) }
@@ -168,7 +168,7 @@ priv fn lapse(mut p: Phone, mut b: Badge) needs { droid.Java, std.sys.Clock } fa
     assert false
 }
 
-priv fn watched(engine: u64, site: std.sync.Mutex<bench.Site>) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
+priv fn watched(engine: u64, site: std.sync.Mutex<fakes.Site>) needs { droid.Java, std.sys.Clock } fails { droid.Thrown } {
     let p = Phone { engine }
     let b = Badge.make()?
     b.pair()?
@@ -224,7 +224,7 @@ pub fn journey_vigil(env: u64, _this: u64) {
                 seed_account("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
                 seed_badge()
                 let engine = relaunch(env)?
-                let site: std.sync.Mutex<bench.Site> = std.sync.Mutex.new(bench.Site.new())
+                let site: std.sync.Mutex<fakes.Site> = std.sync.Mutex.new(fakes.Site.new())
                 let failed: Option<str> = .None
                 scope {
                     let server = fork { serve_plain(listener, site) }

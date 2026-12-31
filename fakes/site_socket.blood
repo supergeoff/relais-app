@@ -1,5 +1,5 @@
 /// The two WebSockets of the site: the live signals (socket.io) and the voice link of a call.
-namespace bench
+namespace fakes
 
 /// How often the site looks at what the driver asked, and how often it pings the live signals.
 priv const TICK_MS: u64 = 20

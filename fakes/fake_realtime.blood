@@ -1,5 +1,5 @@
 /// The port of `FakeRealtime`: the server's side of one call, without a socket.
-namespace bench
+namespace fakes
 
 /// What the server does towards the client, in order.
 pub enum FromServer { Event { event: std.json.Value }, Close }

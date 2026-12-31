@@ -1,5 +1,5 @@
 /// What the whole application is driven with: Android as it delivers the starts of the service and the answers of
-/// the Bluetooth stack, a badge played over the shadows of Robolectric, and the false Open WebUI of the bench over
+/// the Bluetooth stack, a badge played over the shadows of Robolectric, and the false Open WebUI of `fakes` over
 /// plain HTTP, which the app takes on 127.0.0.1.
 namespace robo
 
@@ -364,11 +364,11 @@ fn greet(mut p: Phone, mut b: Badge, old: bool) needs { droid.Java, std.sys.Cloc
 
 // --- The false Open WebUI ---
 
-priv fn serve_one(move fd: std.os.Fd, site: std.sync.Mutex<bench.Site>)
+priv fn serve_one(move fd: std.os.Fd, site: std.sync.Mutex<fakes.Site>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     try {
         let sock = http.Socket.from_fd(move fd)?
-        defer sock.close_before(bench.after_ms(1000))
+        defer sock.close_before(fakes.after_ms(1000))
         answer(mut sock, site)?
     } catch {
         std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
@@ -383,16 +383,16 @@ priv fn line(mut sock: http.Socket) -> Option<str> needs { std.sys.Net, std.sys.
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     loop {
         try {
-            return sock.read_line_str(16384u64, bench.after_ms(1))?
+            return sock.read_line_str(16384u64, fakes.after_ms(1))?
         } catch {
             std.sys.IoError { path, kind } => if !(kind is .TimedOut) { fail std.sys.IoError { path, kind } }
             _ => ?
         }
-        if !bench.nap(5) { return .None }
+        if !fakes.nap(5) { return .None }
     }
 }
 
-priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<bench.Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
+priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<fakes.Site>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
     loop {
         let .Some(first) = line(mut sock)? else { return }
@@ -414,26 +414,26 @@ priv fn answer(mut sock: http.Socket, site: std.sync.Mutex<bench.Site>) needs { 
         let socket = words[1].starts_with("/ws/socket.io/")
         if socket || words[1].starts_with("/api/v1/audio/realtime") {
             let out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
-            sock.write_all(std.bytes.of_str(out).view_of(), bench.after_ms(10000))?
-            if socket { bench.serve_live(mut sock, site)? } else { bench.serve_voice(mut sock, site)? }
+            sock.write_all(std.bytes.of_str(out).view_of(), fakes.after_ms(10000))?
+            if socket { fakes.serve_live(mut sock, site)? } else { fakes.serve_voice(mut sock, site)? }
             return
         }
         let body = std.bytes.Bytes.new()
         while body.len() < length {
-            if sock.read(mut body, length - body.len(), bench.after_ms(10000))? == 0 { return }
+            if sock.read(mut body, length - body.len(), fakes.after_ms(10000))? == 0 { return }
         }
         let text = std.text.from_utf8_lossy(body.view_of())
-        let now = bench.now_s()
-        let head = bench.Head.of(words[0], words[1], bearer)
+        let now = fakes.now_s()
+        let head = fakes.Head.of(words[0], words[1], bearer)
         let found = site.with { mut s => s.handle(head, text, now) }
         let .Some(reply) = found else { return }
         let out = "HTTP/1.1 ${reply.status} OK\r\nContent-Type: application/json\r\nContent-Length: ${reply.body.len()}\r\n\r\n${reply.body}"
-        sock.write_all(std.bytes.of_str(out).view_of(), bench.after_ms(10000))?
+        sock.write_all(std.bytes.of_str(out).view_of(), fakes.after_ms(10000))?
     }
 }
 
 /// Serves until its task is cancelled.
-fn serve_plain(listener: std.os.Fd, site: std.sync.Mutex<bench.Site>)
+fn serve_plain(listener: std.os.Fd, site: std.sync.Mutex<fakes.Site>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     scope {
         let servers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -442,7 +442,7 @@ fn serve_plain(listener: std.os.Fd, site: std.sync.Mutex<bench.Site>)
                 while !std.tasks.scope_cancelled() {
                     match move try std.sys.Net.accept_nonblocking(listener) {
                         .Ok(fd) => serve_one(move fd, site)
-                        .Err(_) => if !bench.nap(5) { break }
+                        .Err(_) => if !fakes.nap(5) { break }
                     }
                 }
             })
