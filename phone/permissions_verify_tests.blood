@@ -588,17 +588,22 @@ fn follows(m: PermissionModel) needs { std.test.Asserts } {
     spec.conform(space, mut phone, .{ name: "permissions" })
 }
 
+@tag("verify")
 test "1a 1b 1c 1d 1e hold for a server that never changes a request, and the phone follows" { follows(STEADY) }
 
+@tag("verify")
 @timeout(ms: 120000)
 test "1a 1b 1c 1d 1e hold for a server that changes a request, and the phone follows" { follows(CHANGING) }
 
+@tag("verify")
 @timeout(ms: 120000)
 test "1a 1b 1c 1d 1e hold for a server that loses the chat, and the phone follows" { follows(DELETING) }
 
+@tag("verify")
 @timeout(ms: 240000)
 test "1a 1b 1c 1d 1e hold for a server that does both, and the phone follows" { follows(BOTH) }
 
+@tag("verify")
 test "the situations that matter are reached" {
     let space = permissions(PermissionModel { changes: true, deletes: true, rules: 11 }).explore(.{ name: "permissions" })
     let reached = verify.ReachTracker.new()
@@ -617,6 +622,7 @@ test "the situations that matter are reached" {
     reached.assert_all()
 }
 
+@tag("verify")
 test "each planted error is caught" {
     verify.assert_all_break([
         broke("an old id accepts", Bug.OldIdAccepted, "1a"),
@@ -641,6 +647,7 @@ fn broke_in(world: PermissionModel, name: str, bug: Bug, rule: str) -> verify.Br
     verify.breaks(name, tried(PermissionModel { changes: world.changes, deletes: world.deletes, bug, rules }), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
+@tag("verify")
 test "the phone does not follow a wrong model" {
     for bug in [Bug.OldIdAccepted, Bug.CutAllowed, Bug.NoLock, Bug.SentAgain, Bug.NotSettled] {
         let m = PermissionModel { bug, rules: 0 }
@@ -652,6 +659,7 @@ test "the phone does not follow a wrong model" {
     }
 }
 
+@tag("verify")
 test "the phone does not follow what it did before" {
     let before = [
         PermissionModel { changes: true, bug: Bug.LocksTheAlert, rules: 0 },
@@ -668,21 +676,25 @@ test "the phone does not follow what it did before" {
 
 // The rules that a change or a deletion broke, and what stays with the server.
 
+@tag("verify")
 @timeout(ms: 120000)
 test "1c holds when the server changes a request being answered" {
     follows(PermissionModel { changes: true, rules: TWO_ANSWERS })
 }
 
+@tag("verify")
 @timeout(ms: 120000)
 test "1e holds when the server changes a request being answered" {
     follows(PermissionModel { changes: true, rules: TOLD_AGAIN })
 }
 
+@tag("verify")
 @timeout(ms: 120000)
 test "1e holds when a chat is deleted during a reading" {
     follows(PermissionModel { deletes: true, rules: TOLD_AGAIN })
 }
 
+@tag("verify")
 test "known: the server may take an answer for a content that was never shown" {
     assert told_of(tried(PermissionModel { changes: true, rules: UNSEEN }))
         == "1a-server: blocked, server reads chat, change, reading back, allow 1, server takes 1"

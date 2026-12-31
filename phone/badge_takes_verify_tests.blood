@@ -421,12 +421,14 @@ fn talk_phone() -> TalkPhone {
     }
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "5a after a cut the badge leaves its waiting screens and the phone closes the microphone" {
     let spec = talking_model(TalkModel {})
     spec.liveness(spec.explore(.{ name: "take" }), .{ name: "take" })
 }
 
+@tag("verify")
 @timeout(ms: 1800000)
 test "the phone follows the takes over a channel that cuts" {
     let spec = talking_model(TalkModel {})
@@ -441,6 +443,7 @@ test "the phone follows the takes over a channel that cuts" {
     assert size == "426 states 1007 edges"
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the situations that matter are reached by the takes over a channel that cuts" {
     let m = TalkModel {}
@@ -466,6 +469,7 @@ fn talk_stuck(flaw: TalkFlaw) -> verify.Proof<Talk> {
     spec.try_liveness(spec.try_explore(.{ name: "stuck" }).space, .{ name: "stuck" })
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "each planted error about the takes over a channel that cuts is caught" {
     verify.assert_all_break([
@@ -474,6 +478,7 @@ test "each planted error about the takes over a channel that cuts is caught" {
     ])
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the phone does not follow a wrong model of the takes over a channel that cuts" {
     for flaw in [TalkFlaw.IgnoresDiscard, TalkFlaw.NoGrace] {

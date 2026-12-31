@@ -438,18 +438,22 @@ fn summed(p: verify.Proof<Deed>) -> str {
 
 const ALWAYS: u8 = OLDER_TOKEN | AFTER_SIGN_OUT | ON_NEW_ACCOUNT
 
+@tag("verify")
 test "2c 2d 2e hold in every order" {
     let _ = accounts(SessionModel { rules: ALWAYS }).explore(.{ name: "session" })
 }
 
+@tag("verify")
 test "2a to 2e hold in the whole world, and an answered sign-out leaves no session open" {
     assert summed(attempted(SessionModel {})) == "proved 61390 states 187546 edges depth 47"
 }
 
+@tag("verify")
 test "2a to 2e hold for an account that is never left" {
     let _ = accounts(SessionModel { leaves: false }).explore(.{ name: "session" })
 }
 
+@tag("verify")
 test "the situations that matter are reached by the session" {
     let space = accounts(SessionModel { rules: ALWAYS }).explore(.{ name: "session" })
     let reached = verify.ReachTracker.new()
@@ -475,6 +479,7 @@ fn flawed(name: str, flaw: Flaw, rule: str, bit: u8) -> verify.BreakVerdict {
     verify.breaks(name, proof, op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
+@tag("verify")
 test "each planted error about the session is caught" {
     verify.assert_all_break([
         flawed("no lock", .NoLock, "2a", TWO_IN_FLIGHT),
@@ -491,22 +496,26 @@ test "each planted error about the session is caught" {
 
 // The former sign-out, with the shortest way to break each rule.
 
+@tag("verify")
 test "the former sign-out breaks 2a when the account is left during a renewal" {
     assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: TWO_IN_FLIGHT }))
         == "2a: A asks, A locks, A loads, A saves id, A sends, sign-out, revoke loads, revoke saves id, revoke sends"
 }
 
+@tag("verify")
 test "the former sign-out breaks 2a with two ids when the account is left before the id is saved" {
     assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: TWO_IDS }))
         == "2a-ids: A asks, A locks, A loads, sign-out, A saves id, A sends, revoke loads, revoke saves id, revoke sends"
 }
 
+@tag("verify")
 test "the former sign-out breaks 2b, it asks with another id after a lost reply" {
     assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: NEW_ID }))
         == "2b: A asks, A locks, A loads, sign-out, A saves id, A sends, reply to A lost, revoke loads, revoke saves id, revoke sends"
 }
 
 /// With the assumed server, the reuse of a token closes the session: the former sign-out left none open.
+@tag("verify")
 test "the former sign-out left no session open with this server" {
     assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: LEFT_OPEN })) == "proved 204684 states 643761 edges depth 51"
 }

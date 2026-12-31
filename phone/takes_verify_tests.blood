@@ -795,6 +795,7 @@ const WHOLE_WORLD: TakeModel = TakeModel { judged: false }
 /// 3a to 3f, the stricter reading of 3a and the freed microphone, in the whole world.
 const ALL_HOLD: TakeModel = TakeModel { rules: 127 | 16384 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "3a to 3f hold in the whole world, and the phone follows" {
     assert takes_told(ALL_HOLD, tried_takes(ALL_HOLD)) == "proved 62150 states 110671 edges"
@@ -804,12 +805,14 @@ test "3a to 3f hold in the whole world, and the phone follows" {
     spec.conform(space, mut phone, .{ name: "takes" })
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "3g the queue of conversation changes always empties" {
     let spec = takes(WHOLE_WORLD)
     spec.liveness(spec.explore(.{ name: "takes" }), .{ name: "takes" })
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the situations that matter are reached by the takes" {
     let space = takes(WHOLE_WORLD).explore(.{ name: "takes" })
@@ -837,6 +840,7 @@ fn slipped_takes(name: str, m: TakeModel, rule: str) -> verify.BreakVerdict {
     verify.breaks(name, tried_takes(m), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "each planted error about takes is caught" {
     verify.assert_all_break([
@@ -855,6 +859,7 @@ test "each planted error about takes is caught" {
     assert spec.try_liveness(space, .{ name: "never" }) is .Violated { .. }
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the phone does not follow a wrong model of the takes" {
     for slip in [Slip.NewConversation, Slip.SendTwice, Slip.KeepsDiscarded, Slip.SilentFailure, Slip.KeepsOld, Slip.DictationWritten, Slip.WaitsForever, Slip.ThrowsSpoken, Slip.OnlyLastSend, Slip.KeepsMic] {
@@ -872,14 +877,17 @@ fn shortest(rules: u16) -> str {
     takes_told(m, tried_takes(m))
 }
 
+@tag("verify")
 test "3b holds when an older send is repeated" {
     assert shortest(R3B).starts_with("proved ")
 }
 
+@tag("verify")
 test "3a holds when the conversation changes while a sentence is spoken" {
     assert shortest(WHOLE).starts_with("proved ")
 }
 
+@tag("verify")
 test "known: the silent ends that the documentation allows" {
     assert shortest(AFTER_CHANGE) == "silent-change: start, change, send 1, delay expired"
     assert shortest(AFTER_RESTART) == "silent-restart: start, send 1, restart"
@@ -889,6 +897,7 @@ test "known: the silent ends that the documentation allows" {
     assert shortest(EXPIRED) == "silent-expired: start, change, delay expired, send 1"
 }
 
+@tag("verify")
 test "known: a take discarded after its send can stay written" {
     assert shortest(WRITTEN_DISCARDED) == "discard-written: start, send 1, transcribed, discard 1"
 }

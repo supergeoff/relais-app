@@ -422,6 +422,7 @@ fn question_phone() -> QuestionPhone {
     QuestionPhone { alerts: Alerts.new("a"), chats: [two_questions(NOTHING), two_questions(FIRST), two_questions(CHANGED)] }
 }
 
+@tag("verify")
 @timeout(ms: 120000)
 test "1d 1f 1g 1h hold, every dictation ends, and the phone follows" {
     let spec = questions(QuestionModel {})
@@ -431,6 +432,7 @@ test "1d 1f 1g 1h hold, every dictation ends, and the phone follows" {
     spec.conform(space, mut phone, .{ name: "questions" })
 }
 
+@tag("verify")
 test "the situations that matter are reached by the questions" {
     let space = questions(QuestionModel {}).explore(.{ name: "questions" })
     let reached = verify.ReachTracker.new()
@@ -452,6 +454,7 @@ fn slipped(name: str, slip: Slip, rule: str) -> verify.BreakVerdict {
     verify.breaks(name, proof, op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
+@tag("verify")
 test "each planted error about questions is caught" {
     verify.assert_all_break([
         slipped("an answer to any question", .AnyQuestion, "1f"),
@@ -464,6 +467,7 @@ test "each planted error about questions is caught" {
     ])
 }
 
+@tag("verify")
 test "the phone does not follow a wrong model of the questions" {
     for slip in [Slip.AnyQuestion, Slip.SentEarly, Slip.AllForgotten, Slip.NoneForgotten, Slip.LostSilently, Slip.LockedSilently, Slip.SentAgain] {
         let spec = questions(QuestionModel { slip, judged: false })

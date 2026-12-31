@@ -671,12 +671,14 @@ fn found_by(m: BleModel) -> str { told_of(m, tried(m)) }
 
 // The rules.
 
+@tag("verify")
 @timeout(ms: 600000)
 test "4a one link, a new attempt and its refusals, 4b and 4c hold in the whole world" {
     let m = BleModel { rules: ONE | ATTEMPT | REFUSED | FORGOTTEN | CANCELLED }
     assert found_by(m) == "proved 19560 states 224825 edges"
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the link follows the model in the whole world" {
     let m = BleModel { judged: false }
@@ -687,11 +689,13 @@ test "the link follows the model in the whole world" {
     spec.conform(space, mut phone, .{ name: "link" })
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "4a 4b 4c hold when Android says nothing of an ended attempt" {
     assert found_by(BleModel { stale: false }) == "proved 12099 states 112599 edges"
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "known: 4a the shortest ways a late broadcast changes the link" {
     assert found_by(BleModel { rules: OLD }) == "4a-old: associate; badge found; cancel; BOND_NONE"
@@ -699,6 +703,7 @@ test "known: 4a the shortest ways a late broadcast changes the link" {
     assert found_by(BleModel { rules: OLD_KEY, doubles: false }) == "4a-attempt-key: service start; connected; key lost; associate; badge found; BOND_NONE; KEY_MISSING"
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the situations that matter are reached by the link" {
     let m = BleModel { judged: false }
@@ -726,6 +731,7 @@ fn slipped(name: str, m: BleModel, rule: str) -> verify.BreakVerdict {
     verify.breaks(name, tried(m), op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "each planted error about the link is caught" {
     verify.assert_all_break([
@@ -738,6 +744,7 @@ test "each planted error about the link is caught" {
     ])
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the link does not follow a wrong model" {
     for slip in [Slip.KeepsOldLink, Slip.NoNumberCheck, Slip.KeepsBadge, Slip.CancelKeepsAttempt, Slip.TakesAny, Slip.DropsAll] {

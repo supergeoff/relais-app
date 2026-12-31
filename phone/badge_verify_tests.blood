@@ -831,6 +831,7 @@ fn follow(m: PairModel) -> str needs { std.tasks.Tasks } {
 
 // The rules.
 
+@tag("verify")
 @timeout(ms: 1800000)
 test "5b 5c a decision is applied once and Autorisé means accepted, and the phone follows" {
     assert pairs_told(tried_pairs(PairModel {})) == "proved 935914 states 5063181 edges"
@@ -839,12 +840,14 @@ test "5b 5c a decision is applied once and Autorisé means accepted, and the pho
     }
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "5a after a cut the badge does not stay waiting for a result, nor the phone for the server" {
     let spec = pairs(PairModel {})
     spec.liveness(spec.explore(.{ name: "decision" }), .{ name: "decision" })
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the situations that matter are reached by the decision" {
     let m = PairModel {}
@@ -869,6 +872,7 @@ test "the situations that matter are reached by the decision" {
     reached.assert_all()
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "each planted error about the decision is caught" {
     let spec = pairs(PairModel { flaw: .NeverGivesBack })
@@ -882,6 +886,7 @@ test "each planted error about the decision is caught" {
     ])
 }
 
+@tag("verify")
 @timeout(ms: 600000)
 test "the phone does not follow a wrong model of the decision" {
     for flaw in [Flaw.NoLock, Flaw.SilentUnknown, Flaw.NoNetworkAsAllowed, Flaw.KeepsAnswered] {

@@ -212,6 +212,7 @@ fn cut_phone() -> CutPhone {
 
 // The rule.
 
+@tag("verify")
 test "4d the fragments of two messages do not mix, and the link follows" {
     let spec = cuts(CutModel {})
     let proof = spec.try_explore(.{ name: "cut" }).verdict.clone()
@@ -221,6 +222,7 @@ test "4d the fragments of two messages do not mix, and the link follows" {
     spec.conform(spec.explore(.{ name: "cut" }), mut phone, .{ name: "cut" })
 }
 
+@tag("verify")
 test "the situations that matter are reached by the fragments" {
     let space = cuts(CutModel {}).explore(.{ name: "cut" })
     let reached = verify.ReachTracker.new()
@@ -234,6 +236,7 @@ test "the situations that matter are reached by the fragments" {
     reached.assert_all()
 }
 
+@tag("verify")
 test "a late fragment taken from the closed link is caught, and the link does not do it" {
     let wrong = CutModel { takes_old: true }
     verify.assert_all_break([
