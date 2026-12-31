@@ -226,3 +226,30 @@ test "answer number: allowing a request that was cut fails with its number" {
         assert Server.resolved().is_empty()
     }
 }
+
+test "answer number: an older dictation does not take the place of a later touch" {
+    provide { Server.Fake } {
+        let r = choosing()
+        send(mut r, .NumberedChoose { answer: 3u32, id: "a1", question: 0, choice: 0 })
+        say(mut r, 7, "Car", 2u32)
+        assert r.outcomes == [.Some(.AlreadyHandled)]
+        release(mut r)
+        assert numbered(r) == "a1 Sent 3"
+        assert r.outcomes == [.Some(.AlreadyHandled)]
+    }
+}
+
+test "answer number: a dictation numbered below the dictated answer under way is told at once" {
+    provide { Server.Fake } {
+        waits("c1", two_choices())
+        let r = rig("a")
+        blocked(mut r, "c1")
+        r.holding = true
+        say(mut r, 7, "Train", 5u32)
+        // As after a restart of the badge, whose numbers start again at 1.
+        say(mut r, 8, "Train", 1u32)
+        assert r.outcomes == [.Some(.AlreadyHandled)]
+        release(mut r)
+        assert r.outcomes == [.Some(.AlreadyHandled), .Some(.Sent)]
+    }
+}

@@ -174,6 +174,8 @@ pub struct Alerts {
     priv sent: std.Map<str, str>
     /// By key of request.
     priv late: std.Map<str, Late>
+    /// The number of the answer under way, by key of request.
+    priv sending: std.Map<str, u32>
     priv reading: Set<str>
     priv again: Set<str>
     /// Blocked chats whose next reading is tried once more if it fails.
@@ -212,6 +214,7 @@ pub fn Alerts.new(run: str) -> Alerts {
         resolving: Set.new(),
         sent: Map.new(),
         late: Map.new(),
+        sending: Map.new(),
         reading: Set.new(),
         again: Set.new(),
         retried: Set.new(),
@@ -979,6 +982,12 @@ priv fn came_late(mut a: Alerts, id: str, number: Option<u32>, differs: bool, ti
         key = .Some(kept.clone())
     }
     let .Some(found) = key else { return false }
+    // A dictation has its number from its start, and comes here once transcribed: it may be older than what was
+    // touched meanwhile. After a restart of the badge, numbered from 1 again, it is told at once, as before.
+    if ticket is .Some(_) {
+        if (try a.sending.get(found.clone())).ok() is .Some(sent) && answer <= sent { return false }
+        if (try a.late.get(found.clone())).ok() is .Some(kept) && answer <= kept.answer { return false }
+    }
     // The dictation it replaces is told nothing.
     if a.late.remove(found.clone()) is .Some(before) {
         if before.ticket is .Some(waiting) { out.push(.Dictated { ticket: waiting, outcome: .None }) }
@@ -1078,7 +1087,7 @@ priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option
     let said = text.clone() ?? ""
     if phone.trim_blank(said).is_empty() { return .Said { outcome: .Some(.NotUnderstood) } }
     let .Some(picked) = heard(list[question.to_u64()], said) else { return .Said { outcome: .Some(.Choose) } }
-    answer(mut a, i, list, picked.clone(), .Some(ticket), .None, mut out)
+    answer(mut a, i, list, picked.clone(), .Some(ticket), number, mut out)
 }
 
 /// The choice that was said, else the sentence itself when the question takes it, else the only choice named
@@ -1149,6 +1158,7 @@ priv fn resolve(
     let _ = a.resolving.insert(id.clone())
     let _ = a.resolving.insert(key_of(asked))
     let _ = a.sent.insert(id.clone(), key_of(asked))
+    if answer is .Some(n) { let _ = a.sending.insert(key_of(asked), n) }
     let pending: Pending = .Resolve {
         number: a.entries[at].number,
         chat_id: a.entries[at].chat_id.clone(),
@@ -1176,6 +1186,7 @@ priv fn resolved(
     let _ = a.resolving.remove(id.clone())
     let _ = a.resolving.remove(key.clone())
     let _ = a.sent.remove(id.clone())
+    let _ = a.sending.remove(key.clone())
     // A later gesture takes the result, and the first then has none: the badge would drop it anyway.
     let late = a.late.remove(key.clone())
     let replaced = late.is_some()
