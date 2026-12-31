@@ -30,7 +30,10 @@ L'application est écrite en [Blood](https://github.com/anomalyco/blood), versio
 | `robo` | Les tests de l'application au-dessus de Robolectric. |
 | `tools` | La construction de l'APK, sa signature et la vérification complète. |
 | `fakes` | Les faux serveurs dont `robo` se sert. |
-| `docs` | La maquette et le dossier du passage à Blood. |
+| `design` | La maquette des écrans, `relais-app.bleed`. |
+| `docs` | Le dossier du passage à Blood. |
+
+La maquette `design/relais-app.bleed` s'ouvre avec [Bleed](https://github.com/anomalyco/bleed). Le code fait foi, et un changement d'écran se reporte dans ce fichier.
 
 ## Vie privée
 

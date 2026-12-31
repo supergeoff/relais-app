@@ -11,8 +11,8 @@ priv const COUNTS: [(str, u64); 3] = [("relay", 380), ("app", 280), ("outils", 6
 /// Files that are not Blood and stay.
 priv const KEPT: [str; 6] = ["app/AndroidManifest.xml", "LICENSE", "README.md", ".gitignore", "mise.toml", "package.lock"]
 /// The folders that keep other files, and what these may be.
-priv const FOLDERS: [(str, str); 6] = [
-    ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("licenses/", ".txt .md"),
+priv const FOLDERS: [(str, str); 7] = [
+    ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("design/", ".bleed"), ("licenses/", ".txt .md"),
     ("link/testdata/", ".txt"), ("screens/testdata/", ".json"), (".github/workflows/", ".yml"),
 ]
 /// The day with the badge over Robolectric.
@@ -209,6 +209,7 @@ test "the two ways of an inventory to describe a behaviour" {
 test "only the listed files may not be Blood" {
     assert !stray("app/res/raw/open.pcm")
     assert !stray("core/home.blood")
+    assert !stray("design/relais-app.bleed")
     for path in ["docs/Old.kt", "LICENSE.sh", "app/res/Old.java", "fakes/run.sh", "host/a.c"] { assert stray(path) }
     assert stray("scripts/apk.sh")
     assert stray("app/build.gradle.kts")
