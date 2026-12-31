@@ -16,7 +16,7 @@ fn sources() -> Vec<str> needs { Machine } fails { Failed } {
 /// Written between quotes for the distant shell.
 fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
 
-/// Replaces the distant sources, keeps the distant caches, runs the command there, then brings the APK back.
+/// Replaces the distant sources, lists them in a new Git index that the tests read, keeps the distant caches, runs the command there, then brings the APK back.
 pub fn remote(args: Vec<str>) needs { Machine } fails { Failed } {
     let step = "Construction distante"
     let _ = run(step, "mkdir", ["-p", OUT])?
@@ -26,7 +26,7 @@ pub fn remote(args: Vec<str>) needs { Machine } fails { Failed } {
     let _ = run(step, "ssh", [HOST, "mkdir -p ~/$FAR"])?
     let _ = run(step, "scp", ["-q", archive, "$HOST:$FAR/.sources.tar"])?
     let clean = "find . -type f -not -path './build/*' -not -path './.blood/*' -not -name .sources.tar -delete"
-    let _ = run(step, "ssh", [HOST, "cd ~/$FAR && $clean && tar -xf .sources.tar && rm .sources.tar"])?
+    let _ = run(step, "ssh", [HOST, "cd ~/$FAR && $clean && tar -xf .sources.tar && rm .sources.tar && rm -rf .git && git init -q && git add -A"])?
 
     let words = std.text.join(args.map({ a => quoted(a) }), " ")
     let tools = "export ANDROID_HOME=\"$$HOME/Android/Sdk\" ANDROID_NDK_HOME=\"$$HOME/Android/Sdk/ndk/27.2.12479018\" PATH=\"$$HOME/.blood/bin:$$PATH\""

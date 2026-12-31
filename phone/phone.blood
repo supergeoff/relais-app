@@ -94,7 +94,12 @@ priv const ALERTS: u64 = 1u64 << 61
 priv const TALK: u64 = 1u64 << 62
 
 /// The question that a dictated take answers.
-priv struct Dictation { id: str, question: i64 }
+priv struct Dictation {
+    id: str
+    question: i64
+    /// The number that the badge gave to this answer.
+    answer: Option<u32> = .None
+}
 
 priv struct Turn {
     /// The number given to [call.talk.Talk], unlike `number` never used twice.
@@ -147,12 +152,12 @@ priv enum Msg {
     Opened
     Closed { number: i64, cause: Option<call.Cause> }
     SyncPhone
-    Dictated { session: Option<str>, id: str, outcome: link.Outcome }
+    Dictated { session: Option<str>, id: str, outcome: link.Outcome, answer: Option<u32> }
     Refreshed { read: u64, chats: Option<Vec<webui.ChatSummary>>, chat: Option<std.json.Value> }
 }
 
 /// The dictation that the alerts have not answered yet, and the badge that asked.
-priv struct Awaited { ticket: u64, session: Option<str>, id: str }
+priv struct Awaited { ticket: u64, session: Option<str>, id: str, answer: Option<u32> }
 
 pub struct Phone {
     priv talk: call.talk.Talk
@@ -408,7 +413,12 @@ fn Phone.relay(mut p: Phone, move effects: Vec<alerts.Effect>, mut out: Vec<Effe
                 for i in 0..p.awaited.len() {
                     if p.awaited[i].ticket != ticket { continue }
                     if outcome is .Some(told) {
-                        p.inbox.push_back(.Dictated { session: p.awaited[i].session.clone(), id: p.awaited[i].id.clone(), outcome: told })
+                        p.inbox.push_back(.Dictated {
+                            session: p.awaited[i].session.clone(),
+                            id: p.awaited[i].id.clone(),
+                            outcome: told,
+                            answer: p.awaited[i].answer,
+                        })
                     }
                     p.awaited.retain({ a => a.ticket != ticket })
                     break
@@ -498,8 +508,8 @@ fn Phone.handle(mut p: Phone, move message: Msg, now: net.Now, mut out: Vec<Effe
         }
         .Closed { number, cause } => p.closed(number, move cause, mut out)
         .SyncPhone => p.sync_phone(mut out)
-        .Dictated { session, id, outcome } => {
-            if p.session == session { p.send(.AlertResult { id, outcome }, mut out) }
+        .Dictated { session, id, outcome, answer } => {
+            if p.session == session { p.send(link.alert_result(id, outcome, answer), mut out) }
         }
         .Refreshed { read, chats, chat } => p.refreshed(read, move chats, move chat, now, mut out)
     }
@@ -561,6 +571,13 @@ fn Phone.received(mut p: Phone, move message: link.ToPhone, now: net.Now, mut ou
         .Choose { id, question, choice } => p.receive_alert(.Choose { id, question, choice }, now, mut out)
         .Decide { id, allow } => p.receive_alert(.Decide { id, allow }, now, mut out)
         .Dictate { turn, id, question } => p.start(turn, .Some(Dictation { id, question }), now, mut out)
+        .NumberedChoose { answer, id, question, choice } => {
+            p.receive_alert(.NumberedChoose { answer, id, question, choice }, now, mut out)
+        }
+        .NumberedDecide { answer, id, allow } => p.receive_alert(.NumberedDecide { answer, id, allow }, now, mut out)
+        .NumberedDictate { answer, turn, id, question } => {
+            p.start(turn, .Some(Dictation { id, question, answer: .Some(answer) }), now, mut out)
+        }
         .Awake { on } => {
             if on {
                 // The timer may have been stopped meanwhile.
@@ -805,12 +822,13 @@ fn Phone.dictation_taken(mut p: Phone, uid: u64, move take: call.Take, now: net.
     let .Some(dictation) = p.store[i].dictation else { return }
     let id = dictation.id.clone()
     let question = dictation.question
+    let answer = dictation.answer
     if take is .Unavailable {
-        p.send(.AlertResult { id, outcome: outcome_of(p.store[i].lost ?? .VoiceUnavailable) }, mut out)
+        p.send(link.alert_result(id, outcome_of(p.store[i].lost ?? .VoiceUnavailable), answer), mut out)
     } else {
         let text: Option<str> = .None
         if take is .Understood { text: said, .. } { text = .Some(said.clone()) }
-        p.awaited.push(Awaited { ticket: uid, session: p.session.clone(), id: id.clone() })
+        p.awaited.push(Awaited { ticket: uid, session: p.session.clone(), id: id.clone(), answer })
         let effects: Vec<alerts.Effect> = []
         p.alerts.dictated(uid, id, question, text, now, mut effects)
         p.relay(move effects, mut out)
@@ -1104,7 +1122,7 @@ fn Phone.advance(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
             let i = p.at(uid)
             p.store[i].dropped = true
             if p.store[i].dictation is .Some(dictation) {
-                p.send(.AlertResult { id: dictation.id.clone(), outcome: .Failed }, mut out)
+                p.send(link.alert_result(dictation.id, .Failed, dictation.answer), mut out)
             } else if p.mic == .Some(uid) {
                 // A sentence still spoken is ended and ignored, and the microphone is free again. What the badge
                 // says of it later gets no message.
@@ -1222,7 +1240,7 @@ fn Phone.tick(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Around }
         let i = p.at(uid)
         if p.store[i].done || p.store[i].dropped || p.store[i].delegated || !long_since(.Some(p.store[i].news_at), NO_NEWS_MS, now) { continue }
         if p.store[i].dictation is .Some(dictation) {
-            p.send(.AlertResult { id: dictation.id.clone(), outcome: .Failed }, mut out)
+            p.send(link.alert_result(dictation.id, .Failed, dictation.answer), mut out)
         } else {
             p.finish(uid, .Failed { turn: p.store[i].number, failure: .VoiceUnavailable }, now, mut out)
         }

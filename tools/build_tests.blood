@@ -135,7 +135,7 @@ test "A-001 O-006 what the APK is" {
         let (_, all) = ran(["apk"], "")
         let link = all[place(all, "aapt2 link").to_u64()].clone()
         assert has(link, [
-            "--manifest app/AndroidManifest.xml", "--min-sdk-version 31 ", "--target-sdk-version 35 ", "--version-code 10 ", "--version-name 2.5.0 ", "--debug-mode ",
+            "--manifest app/AndroidManifest.xml", "--min-sdk-version 31 ", "--target-sdk-version 35 ", "--version-code 11 ", "--version-name 2.5.1 ", "--debug-mode ",
         ])
         assert read("Test", "app/AndroidManifest.xml")?.contains("package=\"top.supergeoff.relais\"")
     }
@@ -148,6 +148,8 @@ test "O-003 O-004 the distant folder gets these files and keeps its caches, then
         let clean = all[place(all, "-delete").to_u64()].clone()
         assert clean.starts_with("ssh devbox cd ~/.cache/relais-app-build && find . -type f ")
         assert has(clean, ["-not -path './build/*'", "-not -path './.blood/*'", "tar -xf .sources.tar"])
+        // The tests ask Git for the files of the project.
+        assert has(clean, ["rm .sources.tar && rm -rf .git && git init -q && git add -A"])
         assert place(all, "scp -q build/sources.tar devbox:.cache/relais-app-build/.sources.tar") < place(all, "-delete")
         assert place(all, "tools.main -- 'apk'") > place(all, "-delete")
         assert place(all, "scp -q devbox:.cache/relais-app-build/build/relais.apk build/relais.apk") > place(all, "tools.main -- 'apk'")
