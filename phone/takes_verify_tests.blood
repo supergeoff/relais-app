@@ -19,6 +19,8 @@ const REPLACED: u16 = 1024
 const EXPIRED: u16 = 2048
 const WRITTEN_DISCARDED: u16 = 4096
 const AFTER_FORGET: u16 = 8192
+/// The microphone is free once the wait for a sentence still spoken has ended.
+const FREED: u16 = 16384
 
 /// One take. `stage`: 0 spoken, 1 sent to the call and not transcribed, 2 voice asked, 3 over.
 @derive(Copy, Eq, Hash)
@@ -107,6 +109,8 @@ enum Slip {
     // and the last refused one were recognized.
     ThrowsSpoken
     OnlyLastSend
+    /// The microphone stayed held after the wait had ended.
+    KeepsMic
 }
 
 @derive(Copy)
@@ -281,6 +285,9 @@ fn plays(m: TakeModel, before: Takes, a: Act) -> Takes {
                 if unheard(m, s, t.number) {
                     s.refused = t.number
                     t.fails += 1
+                } else if t.expired && !t.dictated {
+                    // Sent all the same, after the phone had given it up.
+                    t.sent = true
                 }
                 put(mut s, slot, t)
             } else {
@@ -425,6 +432,11 @@ fn plays(m: TakeModel, before: Takes, a: Act) -> Takes {
                     if waits(s, t, s.applied + 1, slot) {
                         t.dropped = true
                         t.expired = true
+                        if s.mic == slot && !t.dictated && !(m.slip is .KeepsMic) {
+                            s.mic = 0
+                            s.refused = t.number
+                            t.stage = 3
+                        }
                         put(mut s, slot, t)
                     }
                 }
@@ -442,6 +454,7 @@ fn judge(before: Takes, a: Act, s: Takes) -> u16 {
         let t = slot_of(s, slot)
         let was = slot_of(before, slot)
         if !t.used { continue }
+        if t.expired && !t.dictated && s.mic == slot { broken |= FREED }
         let told = t.understood != was.understood || t.answers != was.answers || t.fails != was.fails
         if t.written != 0 && t.written != t.conv { broken |= R3A }
         if a is .SendAgain { slot: again } && again == slot && (told || t.written != was.written) { broken |= R3B }
@@ -497,7 +510,7 @@ impl verify.Model<Takes, Act> for TakeModel {
             (R3A, "3a"), (R3B, "3b"), (R3C, "3c"), (R3D, "3d"), (R3E, "3e"), (R3F, "3f"), (WHOLE, "whole"),
             (AFTER_CHANGE, "silent-change"), (AFTER_RESTART, "silent-restart"), (AFTER_DISCARD, "silent-discard"),
             (REPLACED, "silent-replaced"), (EXPIRED, "silent-expired"), (WRITTEN_DISCARDED, "discard-written"),
-            (AFTER_FORGET, "silent-forget"),
+            (AFTER_FORGET, "silent-forget"), (FREED, "microphone-freed"),
         ]
         for rule in names {
             if (s.broken & rule.0) != 0 { broken.push(verify.FailureId.invariant(rule.1, .Custom("rule"))) }
@@ -779,12 +792,12 @@ fn takes_told(m: TakeModel, p: verify.Proof<Act>) -> str {
 /// No rule judged: the whole world, past every break.
 const WHOLE_WORLD: TakeModel = TakeModel { judged: false }
 
-/// 3a to 3f and the stricter reading of 3a, in the whole world.
-const ALL_HOLD: TakeModel = TakeModel { rules: 127 }
+/// 3a to 3f, the stricter reading of 3a and the freed microphone, in the whole world.
+const ALL_HOLD: TakeModel = TakeModel { rules: 127 | 16384 }
 
 @timeout(ms: 600000)
 test "3a to 3f hold in the whole world, and the phone follows" {
-    assert takes_told(ALL_HOLD, tried_takes(ALL_HOLD)) == "proved 63483 states 111425 edges"
+    assert takes_told(ALL_HOLD, tried_takes(ALL_HOLD)) == "proved 62150 states 110671 edges"
     let spec = takes(WHOLE_WORLD)
     let space = spec.explore(.{ name: "takes" })
     let phone = take_phone(WHOLE_WORLD)
@@ -835,6 +848,7 @@ test "each planted error about takes is caught" {
         slipped_takes("a dictated sentence is written", TakeModel { rules: R3F, slip: .DictationWritten }, "3f"),
         slipped_takes("a change throws the sentence away", TakeModel { rules: WHOLE, slip: .ThrowsSpoken }, "whole"),
         slipped_takes("an older send is told again", TakeModel { rules: R3B, slip: .OnlyLastSend }, "3b"),
+        slipped_takes("the microphone stays held", TakeModel { rules: FREED, slip: .KeepsMic }, "microphone-freed"),
     ])
     let spec = takes(TakeModel { judged: false, slip: .WaitsForever })
     let space = spec.explore(.{ name: "never" })
@@ -843,7 +857,7 @@ test "each planted error about takes is caught" {
 
 @timeout(ms: 600000)
 test "the phone does not follow a wrong model of the takes" {
-    for slip in [Slip.NewConversation, Slip.SendTwice, Slip.KeepsDiscarded, Slip.SilentFailure, Slip.KeepsOld, Slip.DictationWritten, Slip.WaitsForever, Slip.ThrowsSpoken, Slip.OnlyLastSend] {
+    for slip in [Slip.NewConversation, Slip.SendTwice, Slip.KeepsDiscarded, Slip.SilentFailure, Slip.KeepsOld, Slip.DictationWritten, Slip.WaitsForever, Slip.ThrowsSpoken, Slip.OnlyLastSend, Slip.KeepsMic] {
         let m = TakeModel { judged: false, slip }
         let spec = takes(m)
         let phone = take_phone(m)
@@ -967,6 +981,57 @@ test "a sentence still spoken after 30 s of a change is given up without a word"
         pass(mut r, 3000)
         assert nothing_told(mut r)
         assert questions_written(r).is_empty()
+    }
+}
+
+test "a sentence still spoken after 30 s of a change frees the microphone: the alert rings and the call closes" {
+    provide { Device.Fake } {
+        let r = in_x()
+        receive(mut r, .Start { turn: 1 })
+        ready(mut r)
+        give(mut r, .Audio { link: 1, turn: 1, pcm16k: Vec.filled(3200, 0u8) })
+        receive(mut r, .Select { id: "y" })
+        r.phone.waiting = 1
+        r.phone.alert_held = true
+        r.badge.clear()
+        r.cues.clear()
+        pass(mut r, 31000)
+        assert r.cues == [.Alert]
+        assert said(mut r, "call_closed") == ["{\"type\":\"call_closed\",\"turn\":1}"]
+        // What the badge says of this take afterwards is not answered.
+        r.badge.clear()
+        receive(mut r, .Send { turn: 1 })
+        receive(mut r, .Discard { turn: 1 })
+        pass(mut r, 3000)
+        assert nothing_told(mut r) && r.cues == [.Alert]
+        assert questions_written(r).is_empty()
+    }
+}
+
+test "a start during a change ends the take left open: the response that waited is asked" {
+    provide { Device.Fake } {
+        let r = in_x()
+        a_response_waits(mut r)
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Audio { link: 1, turn: 2, pcm16k: Vec.filled(3200, 0u8) })
+        receive(mut r, .Select { id: "y" })
+        assert asked_to_respond(r) == 0
+        // The `send` of take 2 never came.
+        receive(mut r, .Start { turn: 3 })
+        give(mut r, .Audio { link: 1, turn: 3, pcm16k: Vec.filled(3200, 0u8) })
+        // The server transcribes what it heard of take 2; the call asks nothing before that.
+        transcribed(mut r, "i2", "noise")
+        assert asked_to_respond(r) == 1
+        // Take 3 is of the conversation chosen when it began.
+        receive(mut r, .Send { turn: 3 })
+        r.jobs.clear()
+        pass(mut r, 31000)
+        ready(mut r)
+        transcribed(mut r, "i3", "s2")
+        let s = Takes {}
+        serve_takes(mut r, mut s)
+        // 2 is the conversation "y".
+        assert s.b.written == 2
     }
 }
 
