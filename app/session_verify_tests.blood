@@ -1,8 +1,9 @@
 /// The account session, explored in every order: two tasks of the worker of one account, the revocation that a
 /// sign-out or a new sign-in starts with its own copy and its own lock, the server, the store and a stop of the
 /// application.
-/// Assumed: the server gives the same reply to a consumed refresh token with the same request id, and 401 to
-/// it with another one, without closing the session.
+/// Assumed (read in the source of Open WebUI 0.14.3, not run): the server gives the same reply to a consumed
+/// refresh token with the same request id while that rotation is the last one, else it answers 401 and closes
+/// the session. Its sign-out takes any refresh token of the session, even a consumed one, and closes it.
 namespace app
 
 // The rules, as bits.
@@ -13,7 +14,7 @@ const AFTER_SIGN_OUT: u8 = 8
 const ON_NEW_ACCOUNT: u8 = 16
 /// Narrower than 2a: two renewals in flight with different ids.
 const TWO_IDS: u8 = 32
-/// Not a rule: what follows from 2a with the assumed server. The revocation ends on 401, the session still open.
+/// Not one of the rules 2: the revocation got an answer and the session is still open.
 const LEFT_OPEN: u8 = 64
 
 // The phases of a task.
@@ -88,15 +89,21 @@ enum Deed {
 }
 
 @derive(Copy, Eq)
-enum Flaw { None, NoLock, NewId, Unguarded, UnguardedClear }
+enum Flaw {
+    None
+    NoLock
+    NewId
+    Unguarded
+    UnguardedClear
+    /// The former sign-out: the revocation renews, then deletes the session.
+    RenewsToRevoke
+    /// The sign-out carries the access token, which is over: the server answers and closes nothing.
+    SendsAccessToken
+}
 
 @derive(Copy)
 struct SessionModel {
     flaw: Flaw = Flaw.None
-    /// False for a world where the access token of a left session still lasts: its revocation renews nothing.
-    renews: bool = true
-    /// False for a world where no session is left between the load of a renewal and the save of its id.
-    window: bool = true
     /// False for a world where the account is never left.
     leaves: bool = true
     rules: u8 = 127
@@ -128,13 +135,16 @@ fn finish(mut s: Account, who: u8) {
 /// A caller writes through the guard of the first account; the revocation writes to its own memory.
 fn guarded(m: SessionModel, s: Account) -> bool { s.current == 1 || m.flaw is .Unguarded }
 
+/// The revocation renews only in the former sign-out: else it sends the sign-out alone.
+fn renews(m: SessionModel, who: u8) -> bool { who < REVOKER || m.flaw is .RenewsToRevoke }
+
 /// The rules, from what the actions did to the server, the requests and the store.
-fn weigh(before: Account, a: Deed, mut s: Account) {
+fn weigh(m: SessionModel, before: Account, a: Deed, mut s: Account) {
     let flying: u8 = 0
     let ids: Vec<u8> = []
     for who in [0u8, 1u8, REVOKER] {
         let r = renewal(s, who)
-        if flies(r) {
+        if flies(r) && renews(m, who) {
             flying += 1
             ids.push(r.pending)
         }
@@ -145,12 +155,12 @@ fn weigh(before: Account, a: Deed, mut s: Account) {
             if id != ids[0] { s.broken |= TWO_IDS }
         }
     }
-    if a is .Send { who } {
+    if a is .Send { who } && renews(m, who) {
         let r = renewal(s, who)
         if nibble(before.lost, r.token) != NONE && nibble(before.lost, r.token) != r.pending { s.broken |= NEW_ID }
     }
     if a is .Keep { who } {
-        if who == REVOKER && renewal(before, who).reply == REFUSED && !s.revoked { s.broken |= LEFT_OPEN }
+        if who == REVOKER && !s.revoked { s.broken |= LEFT_OPEN }
     }
     // A stop and a sign-in replace what the store holds on purpose.
     if a is .SignOut | .SignIn | .Stop { return }
@@ -161,27 +171,24 @@ fn weigh(before: Account, a: Deed, mut s: Account) {
     if before.current == 2 { s.broken |= ON_NEW_ACCOUNT }
 }
 
-/// A caller holds a copy of the session and has not yet saved its request id.
-fn unsaved(s: Account) -> bool { s.a.phase == LOADED || s.b.phase == LOADED }
-
 fn open_to(m: SessionModel, s: Account, a: Deed) -> bool {
     match a {
         .Ask { who } => who < REVOKER && s.current == 1 && renewal(s, who).phase == IDLE
         .Lock { who } => renewal(s, who).phase == WAITING && (s.lock == 0 || m.flaw is .NoLock)
         .Load { who } => renewal(s, who).phase == LOCKED
-        .Enough { who } => renewal(s, who).phase == LOADED
-        .SaveId { who } => renewal(s, who).phase == LOADED && (who < REVOKER || m.renews)
+        .Enough { who } => renewal(s, who).phase == LOADED && renews(m, who)
+        .SaveId { who } => renewal(s, who).phase == LOADED && renews(m, who)
         // Only a write that reaches the store can fail; the memory of the revocation never does.
         .SaveFails { who } => who < REVOKER && renewal(s, who).phase == LOADED && guarded(m, s)
-        .Send { who } => renewal(s, who).phase == SAVED
+        .Send { who } => renewal(s, who).phase == (if renews(m, who) { SAVED } else { LOADED })
         .Take { who } => renewal(s, who).phase == SENT
         .Reply { who } => renewal(s, who).phase == TAKEN
         .Lose { who } => flies(renewal(s, who))
         .Keep { who } => renewal(s, who).phase == REPLIED
         .KeepFails { who } => who < REVOKER && renewal(s, who).phase == REPLIED && renewal(s, who).reply != REFUSED && guarded(m, s)
-        .SignOut => m.leaves && s.current == 1 && (m.window || !unsaved(s))
+        .SignOut => m.leaves && s.current == 1
         // A second account signs in once, after a sign-out or over the first one.
-        .SignIn => m.leaves && s.current != 2 && (m.window || !unsaved(s))
+        .SignIn => m.leaves && s.current != 2
         .Stop => !s.stopped
     }
 }
@@ -245,15 +252,21 @@ fn plays(m: SessionModel, before: Account, a: Deed) -> Account {
         .Take { who } => {
             let r = renewal(s, who)
             r.phase = TAKEN
-            r.reply = if s.revoked {
+            r.reply = if !renews(m, who) {
+                // The sign-out: any value but [REFUSED] stands for its 200.
+                if !(m.flaw is .SendsAccessToken) { s.revoked = true }
+                r.token
+            } else if s.revoked {
                 REFUSED
             } else if r.token == s.server {
                 s.used = with_id(s.used, r.token, r.pending)
                 s.server += 1
                 s.server
-            } else if nibble(s.used, r.token) == r.pending {
-                r.token + 1
+            } else if nibble(s.used, r.token) == r.pending && r.token + 1 == s.server {
+                s.server
             } else {
+                // A consumed token used again closes the session.
+                s.revoked = true
                 REFUSED
             }
             put(mut s, who, r)
@@ -265,8 +278,9 @@ fn plays(m: SessionModel, before: Account, a: Deed) -> Account {
         }
         .Lose { who } => {
             let r = renewal(s, who)
-            lose(mut s, r)
-            if r.again {
+            if renews(m, who) { lose(mut s, r) }
+            // A POST is not sent again: only a renewal is.
+            if r.again || !renews(m, who) {
                 finish(mut s, who)
             } else {
                 r.again = true
@@ -281,7 +295,9 @@ fn plays(m: SessionModel, before: Account, a: Deed) -> Account {
         }
         .Keep { who } => {
             let r = renewal(s, who)
-            if r.reply == REFUSED {
+            if !renews(m, who) {
+                // Nothing to keep after the sign-out.
+            } else if r.reply == REFUSED {
                 if who < REVOKER && (s.current == 1 || m.flaw is .UnguardedClear) {
                     s.owner = 0
                     s.token = 0
@@ -354,7 +370,7 @@ impl verify.Model<Account, Deed> for SessionModel {
     fn step(m: Self, s: Account, a: Deed) -> Option<Account> {
         if !open_to(m, s, a) { return .None }
         let after = plays(m, s, a)
-        weigh(s, a, mut after)
+        weigh(m, s, a, mut after)
         after.broken &= m.rules
         .Some(after)
     }
@@ -426,16 +442,12 @@ test "2c 2d 2e hold in every order" {
     let _ = accounts(SessionModel { rules: ALWAYS }).explore(.{ name: "session" })
 }
 
-test "2a to 2e hold when the access token of a left session still lasts" {
-    let _ = accounts(SessionModel { renews: false }).explore(.{ name: "session" })
+test "2a to 2e hold in the whole world, and an answered sign-out leaves no session open" {
+    assert summed(attempted(SessionModel {})) == "proved 61390 states 187546 edges depth 47"
 }
 
 test "2a to 2e hold for an account that is never left" {
     let _ = accounts(SessionModel { leaves: false }).explore(.{ name: "session" })
-}
-
-test "2a-ids 2b hold, and no session stays open, when none is left before a renewal saved its id" {
-    let _ = accounts(SessionModel { window: false, rules: ALWAYS | TWO_IDS | NEW_ID | LEFT_OPEN }).explore(.{ name: "session" })
 }
 
 test "the situations that matter are reached by the session" {
@@ -451,13 +463,15 @@ test "the situations that matter are reached by the session" {
         let _ = reached.sometimes("a stop between the reply and its save", s.cut)
         let _ = reached.sometimes("after the stop the same id gets the same reply", s.cut && s.a.phase == TAKEN && s.a.reply != REFUSED && s.a.reply <= s.server && s.a.token < s.server)
         let _ = reached.sometimes("a save fails", s.failed)
-        let _ = reached.sometimes("the revocation renews", s.rev.phase == SENT)
+        let _ = reached.sometimes("a sign-out leaves during a renewal", s.rev.phase == SENT && flies(s.a))
+        // The limit that stays: with no network, the server keeps the session until its end.
+        let _ = reached.sometimes("a lost sign-out leaves the session open", s.leaving && s.rev.phase == DONE && !s.revoked)
     }
     reached.assert_all()
 }
 
 fn flawed(name: str, flaw: Flaw, rule: str, bit: u8) -> verify.BreakVerdict {
-    let proof = attempted(SessionModel { flaw, renews: false, rules: bit })
+    let proof = attempted(SessionModel { flaw, rules: bit })
     verify.breaks(name, proof, op: .Some(rule.clone()), kind: .Some(.Custom("rule")))
 }
 
@@ -468,27 +482,31 @@ test "each planted error about the session is caught" {
         flawed("a copy saved over a newer token", .NoLock, "2c", OLDER_TOKEN),
         flawed("a late save not guarded", .Unguarded, "2d", AFTER_SIGN_OUT),
         flawed("a late 401 not guarded", .UnguardedClear, "2e", ON_NEW_ACCOUNT),
+        flawed("the former sign-out, two requests", .RenewsToRevoke, "2a", TWO_IN_FLIGHT),
+        flawed("the former sign-out, two ids", .RenewsToRevoke, "2a-ids", TWO_IDS),
+        flawed("the former sign-out, a new id", .RenewsToRevoke, "2b", NEW_ID),
+        flawed("a sign-out with the access token", .SendsAccessToken, "left open", LEFT_OPEN),
     ])
 }
 
-// What breaks, with the shortest way to it. The real code does it in session_race_tests.blood.
+// The former sign-out, with the shortest way to break each rule.
 
-test "known: 2a breaks when the account is left during a renewal" {
-    assert summed(attempted(SessionModel { rules: TWO_IN_FLIGHT }))
+test "the former sign-out breaks 2a when the account is left during a renewal" {
+    assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: TWO_IN_FLIGHT }))
         == "2a: A asks, A locks, A loads, A saves id, A sends, sign-out, revoke loads, revoke saves id, revoke sends"
 }
 
-test "known: 2a breaks with two ids when the account is left before the id of a renewal is saved" {
-    assert summed(attempted(SessionModel { rules: TWO_IDS }))
+test "the former sign-out breaks 2a with two ids when the account is left before the id is saved" {
+    assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: TWO_IDS }))
         == "2a-ids: A asks, A locks, A loads, sign-out, A saves id, A sends, revoke loads, revoke saves id, revoke sends"
 }
 
-test "known: 2b breaks, the revocation asks with another id after a lost reply" {
-    assert summed(attempted(SessionModel { rules: NEW_ID }))
+test "the former sign-out breaks 2b, it asks with another id after a lost reply" {
+    assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: NEW_ID }))
         == "2b: A asks, A locks, A loads, sign-out, A saves id, A sends, reply to A lost, revoke loads, revoke saves id, revoke sends"
 }
 
-test "known: the revocation gets 401 and leaves the session open" {
-    assert summed(attempted(SessionModel { rules: LEFT_OPEN }))
-        == "left open: A asks, A locks, A loads, sign-out, A saves id, A sends, server takes A, revoke loads, revoke saves id, revoke sends, server takes revoke, reply to revoke, revoke keeps reply"
+/// With the assumed server, the reuse of a token closes the session: the former sign-out left none open.
+test "the former sign-out left no session open with this server" {
+    assert summed(attempted(SessionModel { flaw: .RenewsToRevoke, rules: LEFT_OPEN })) == "proved 204684 states 643761 edges depth 51"
 }

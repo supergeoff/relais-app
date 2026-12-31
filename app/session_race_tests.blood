@@ -8,6 +8,8 @@ namespace app
 const GATE_MS: i64 = 10000
 const NOW_S: i64 = 1000000
 const REFRESH: str = "POST /api/v1/auths/sessions/refresh"
+/// The sign-out of the first session, with its refresh token.
+const SIGNOUT: str = "POST /api/v1/auths/signout bearer refresh-1"
 
 /// The answer of the server; status 0 loses it.
 struct Answer { status: u64, text: str }
@@ -81,7 +83,9 @@ layer app.RaceHttp(move world: std.sync.Shared<std.sync.Mutex<World>>): net.Http
             .Some(text) => " ${text}"
             .None => ""
         }
-        let line = "$method ${request.url.replace(SERVER, "")}$body"
+        // Only the sign-out shows what it carries.
+        let carried = if request.url.ends_with("/signout") { " bearer ${request.bearer ?? "none"}" } else { "" }
+        let line = "$method ${request.url.replace(SERVER, "")}$body$carried"
         let at = std.sync.Shared.with_mutex(world, { mut w =>
             w.seen.push(line.clone())
             w.inside += 1
@@ -380,7 +384,7 @@ test "2e a new sign-in while an old renewal waits: an old 401 leaves the new ses
     }
 }
 
-test "known: a sign-out before the request id is saved lets two renewals fly with two ids, and the session is not revoked" {
+test "2a a sign-out before the request id is saved renews nothing, and the session is closed" {
     let world = new_world()
     let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
     let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
@@ -396,23 +400,21 @@ test "known: a sign-out before the request id is saved lets two renewals fly wit
             let revoker = fork { account.revoke(left.clone()) }
             assert reaches(world, { mut w => w.inside == 1 })
             std.sync.Shared.with_mutex(world, { mut w => w.hold_id = 0 })
-            // Both are inside the server: neither has an answer.
             assert reaches(world, { mut w => w.inside == 2 })
-            assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-2"), sent_as("request-1")]
-            // The server takes the one of the worker first: the other consumed token gets 401.
-            replies(world, 1, 200, renewed())
-            assert std.tasks.Task.join_ok(move worker) == "access-2"
-            replies(world, 0, 401, "")
-            // The revocation reads 401 as a session already closed.
+            // One renewal only, the one of the worker.
+            assert read(world, { mut w => w.seen.clone() }) == [SIGNOUT, sent_as("request-1")]
+            replies(world, 0, 200, "")
             assert std.tasks.Task.join_ok(move revoker)
+            // The server has closed the session.
+            replies(world, 1, 401, "")
+            assert std.tasks.Task.join_ok(move worker) == "expired"
         }
     }
-    // No DELETE left, and the new token of the worker is nowhere.
     assert read(world, { mut w => w.seen.len() == 2 && w.saves.is_empty() && w.stored.is_none() })
     end_scene(move world, move guard, move tell, move events)
 }
 
-test "known: a sign-out during a renewal lets the same request fly twice" {
+test "2a a sign-out during a renewal sends no second one" {
     let world = new_world()
     let guard = std.sync.Shared.new_mutex<Guard>(Guard {})
     let events: std.sync.Channel<RelayEvent> = std.sync.Channel.unbounded()
@@ -425,14 +427,24 @@ test "known: a sign-out during a renewal lets the same request fly twice" {
             assert left.pending_request_id == .Some("request-1")
             let revoker = fork { account.revoke(left.clone()) }
             assert reaches(world, { mut w => w.inside == 2 })
-            assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-1"), sent_as("request-1")]
+            assert read(world, { mut w => w.seen.clone() }) == [sent_as("request-1"), SIGNOUT]
+            replies(world, 1, 200, "")
             replies(world, 0, 200, renewed())
-            replies(world, 1, 200, renewed())
-            replies(world, 2, 200, "")
             assert std.tasks.Task.join_ok(move worker) == "access-2"
             assert std.tasks.Task.join_ok(move revoker)
         }
     }
-    assert read(world, { mut w => w.seen[2].clone() }) == "DELETE /api/v1/auths/sessions/s1"
+    assert read(world, { mut w => w.seen.len() == 2 && w.stored.is_none() })
     end_scene(move world, move guard, move tell, move events)
+}
+
+/// The limit that stays: the server then keeps the session until its end.
+test "known: a sign-out without an answer is not sent again and says false" {
+    let world = new_world()
+    replies(world, 0, 0, "")
+    provide { std.sys.Host, app.RaceTime, app.RaceStore(world.share()), app.RaceHttp(world.share()), app.RaceIds(world.share()) } {
+        assert !account.revoke(over("s1", "access-1", "refresh-1"))
+        assert read(world, { mut w => w.seen.clone() }) == [SIGNOUT]
+    }
+    std.sync.Shared.release_mutex(move world)
 }

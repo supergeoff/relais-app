@@ -117,15 +117,16 @@ pub layer account.Session.Live: account.Session needs { account.Store, net.Http,
     }
 
     fn sign_out() -> bool {
-        // The lock is not held during the request: `token` takes it for itself.
+        // The lock is not held during the request: a renewal under way goes on, and `forget` waits for it.
         defer forget(lock)
         try {
-            let id = signed_in()?.session_id.clone()
-            let token = guarded_token(lock, 30)?
-            let url = "${signed_in()?.server}/api/v1/auths/sessions/$id"
-            let status = send(net.Request { method: .Delete, url, bearer: .Some(token) })?.status
-            // 401: the server already closed it.
-            status == 200 || status == 401 || status == 404
+            // No renewal first, which could run beside one under way. Assumed of the server (read in the source
+            // of Open WebUI 0.14.3, not run): it takes a refresh token here, even a consumed one, and closes its
+            // session.
+            let stored = signed_in()?
+            let url = "${stored.server}/api/v1/auths/signout"
+            let request = net.Request { method: .Post, url, bearer: .Some(stored.refresh_token.clone()) }
+            send(request)?.status == 200
         } catch {
             net.Problem.SessionExpired {} => true,
             net.Problem.Unreachable {} | net.Problem.Server {} | net.Problem.Broken {} => false,
@@ -243,7 +244,7 @@ layer account.Store.Memory: account.Store {
     }
 }
 
-/// Revokes a session that no store keeps. A renewal that it needs first stays in memory.
+/// Revokes a session that no store keeps.
 pub fn revoke(session: Stored) -> bool needs { net.Http, net.Time, net.Ids } {
     provide { account.Store.Memory, account.Session.Live } {
         try {
