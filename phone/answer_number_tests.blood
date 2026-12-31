@@ -42,3 +42,29 @@ test "answer number: a dictated sentence whose call breaks fails with its number
         assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":9}"]
     }
 }
+
+test "answer number: a dictated sentence given up for a change of conversation fails with its number" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 5u32, turn: 1u32, id: "a-1", question: 0 })
+        receive(mut r, .Send { turn: 1 })
+        receive(mut r, .NewConversation)
+        r.badge.clear()
+        Device.set_ticks(31000)
+        pass(mut r, 500)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":5}"]
+    }
+}
+
+test "answer number: a dictated sentence left without news fails with its number" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .NumberedDictate { answer: 6u32, turn: 1u32, id: "a-1", question: 0 })
+        ready(mut r)
+        receive(mut r, .Send { turn: 1 })
+        r.badge.clear()
+        Device.set_ticks(181000)
+        pass(mut r, 500)
+        assert said(mut r, "alert_result") == ["{\"type\":\"alert_result\",\"id\":\"a-1\",\"outcome\":\"failed\",\"answer\":6}"]
+    }
+}

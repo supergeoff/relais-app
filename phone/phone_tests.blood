@@ -1435,3 +1435,36 @@ test "R-288 the call that survives a lost link closes once idle" {
         assert r.hung == r.opened
     }
 }
+
+/// The end of a take still spoken: what it holds of less than a block leaves then.
+fn flushed(r: Rig) -> bool { r.commands.any({ c => c is .Append { .. } }) }
+
+test "R-311 a sentence still spoken when the change is given up after 30 s is ended" {
+    provide { Device.Fake } {
+        let r = linked()
+        receive(mut r, .Start { turn: 1 })
+        ready(mut r)
+        give(mut r, .Audio { link: 1, turn: 1, pcm16k: Vec.filled(3200, 0u8) })
+        receive(mut r, .NewConversation)
+        r.commands.clear()
+        Device.set_ticks(29000)
+        pass(mut r, 500)
+        assert !flushed(r)
+        Device.set_ticks(2000)
+        pass(mut r, 500)
+        assert r.phone.applied == 1
+        assert flushed(r)
+    }
+}
+
+test "R-311 a sentence still spoken is ended when the call closes with an answer awaited" {
+    provide { Device.Fake } {
+        let r = linked()
+        asked(mut r, 1)
+        receive(mut r, .Start { turn: 2 })
+        give(mut r, .Audio { link: 1, turn: 2, pcm16k: Vec.filled(3200, 0u8) })
+        r.commands.clear()
+        receive(mut r, .ForgetPhone)
+        assert flushed(r)
+    }
+}

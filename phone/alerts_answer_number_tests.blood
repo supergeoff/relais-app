@@ -206,3 +206,23 @@ test "answer number: a gesture after a dictated answer ends its ticket without a
         assert r.outcomes == [.None]
     }
 }
+
+test "answer number: a decision on an alert that is gone is concluded with its number" {
+    provide { Server.Fake } {
+        let r = rig("a")
+        send(mut r, .NumberedDecide { answer: 3u32, id: "a9", allow: true })
+        assert numbered(r) == "a9 AlreadyHandled 3"
+    }
+}
+
+test "answer number: allowing a request that was cut fails with its number" {
+    provide { Server.Fake } {
+        let long = std.text.join(Vec.filled(phone.TEXT_LIMIT.to_u64() + 1, "a"), "")
+        waits("c1", call("c", "send_mail", "{\"to\":\"$long\"}"))
+        let r = rig("a")
+        blocked(mut r, "c1")
+        send(mut r, .NumberedDecide { answer: 4u32, id: "a1", allow: true })
+        assert numbered(r) == "a1 Failed 4"
+        assert Server.resolved().is_empty()
+    }
+}
