@@ -721,15 +721,118 @@ fn pair_phone() -> PairPhone {
     }
 }
 
+// The same replays as [verify.Spec.conform], shared among threads: the real phone takes nearly all the time, and
+// the library replays the edges one at a time.
+
+/// The graph in the order of a breadth-first walk. `from` and `by` give the shortest way to each state.
+struct PairGraph {
+    states: Vec<Pair>
+    from: Vec<u32>
+    by: Vec<Move>
+}
+
+fn pair_graph(m: PairModel) -> PairGraph {
+    let g = PairGraph { states: [Pair {}], from: [0u32], by: [Move.Cut] }
+    let seen: Set<Pair> = Set.new<Pair>()
+    let _ = seen.insert(Pair {})
+    let i: u64 = 0
+    while i < g.states.len() {
+        let s = g.states[i]
+        let offered: Vec<Move> = []
+        verify.Model.actions(m, s, mut offered)
+        for a in offered {
+            let .Some(t) = verify.Model.step(m, s, a) else { continue }
+            if seen.insert(t) {
+                g.states.push(t)
+                g.from.push(i.to_u32())
+                g.by.push(a)
+            }
+        }
+        i += 1
+    }
+    g
+}
+
+/// Applies `a` to the real phone and compares all that it shows with the model.
+fn follows_step(mut phone: PairPhone, a: Move, want: Pair) -> bool {
+    let done = try verify.Sut.apply(mut phone, a)
+    done is .Ok(_) && verify.Sut.observe(phone) == want
+}
+
+const PART: u64 = 2000
+const FOLLOWED: u64 = 0xffff_ffff_ffff_ffff
+
+/// The moves from the first state to state `at`, as the states they reach.
+fn way_to(g: PairGraph, state: u64) -> Vec<u64> {
+    let at = state
+    let way: Vec<u64> = []
+    while at != 0 {
+        way.push(at)
+        at = g.from[at].to_u64()
+    }
+    way.reverse()
+    way
+}
+
+/// Every edge out of the states `start .. start + PART`, each from a fresh reset along the shortest way to its
+/// state, counted into `replayed`. The state where the phone differs from the model, else [FOLLOWED].
+fn follow_part(m: PairModel, g: PairGraph, start: u64, replayed: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> u64 {
+    let phone = pair_phone()
+    let edges: u64 = 0
+    for i in start..std.num.min(start + PART, g.states.len()) {
+        if stop.load(.Relaxed) { break }
+        let way = way_to(g, i)
+        let s = g.states[i]
+        let offered: Vec<Move> = []
+        verify.Model.actions(m, s, mut offered)
+        for a in offered {
+            let .Some(t) = verify.Model.step(m, s, a) else { continue }
+            verify.Sut.reset(mut phone)
+            let same = verify.Sut.observe(phone) == g.states[0]
+            for j in way {
+                if !same { break }
+                same = follows_step(mut phone, g.by[j], g.states[j])
+            }
+            if !same || !follows_step(mut phone, a, t) {
+                stop.store(true, .Relaxed)
+                return i
+            }
+            edges += 1
+        }
+    }
+    let _ = replayed.fetch_add(edges, .Relaxed)
+    FOLLOWED
+}
+
+/// "follows N states M edges" when the real phone did every edge as the model says, M being those it replayed.
+fn follow(m: PairModel) -> str needs { std.tasks.Tasks } {
+    let g = pair_graph(m)
+    let starts: Vec<u64> = []
+    let start: u64 = 0
+    while start < g.states.len() {
+        starts.push(start)
+        start += PART
+    }
+    let replayed = std.sync.Atomic<u64>.new(0)
+    let stop = std.sync.Atomic<bool>.new(false)
+    let found = std.tasks.par_map_dynamic(starts, 1, { from => follow_part(m, g, from, replayed, stop) })
+    for i in found {
+        if i == FOLLOWED { continue }
+        let way: Vec<str> = []
+        for j in way_to(g, i) { way.push(verify.Named.action_name(m, g.by[j])) }
+        return "differs on a move that follows: ${std.text.join(way, ", ")}"
+    }
+    "follows ${g.states.len()} states ${replayed.load(.Relaxed)} edges"
+}
+
 // The rules.
 
 @timeout(ms: 1800000)
 test "5b 5c a decision is applied once and Autorisé means accepted, and the phone follows" {
-    let spec = pairs(PairModel {})
-    let space = spec.explore(.{ name: "decision" })
     assert pairs_told(tried_pairs(PairModel {})) == "proved 935914 states 5063181 edges"
-    let phone = pair_phone()
-    spec.conform(space, mut phone, .{ name: "decision" })
+    provide { std.tasks.PoolTasks } {
+        assert follow(PairModel {}) == "follows 935914 states 5063181 edges"
+    }
 }
 
 @timeout(ms: 600000)
@@ -781,6 +884,10 @@ test "the phone does not follow a wrong model of the decision" {
         let spec = pairs(PairModel { flaw, rules: 0 })
         let phone = pair_phone()
         assert spec.try_conform(spec.try_explore(.{ name: "wrong" }).space, mut phone, .{ name: "wrong" }) is .Violated { .. }
+        provide { std.tasks.PoolTasks } {
+            // The threaded replays see it too, on the smaller graph without a second request or a restart.
+            assert follow(PairModel { flaw, rules: 0, follows: false, restarts: false }).starts_with("differs")
+        }
     }
 }
 
