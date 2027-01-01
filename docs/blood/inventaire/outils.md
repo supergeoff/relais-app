@@ -7,4 +7,4 @@ Ces comportements viennent de `scripts/`, `mise.toml` et des fichiers Gradle, en
 - **O-003** La construction distante envoie sur l'hôte SSH `devbox` les fichiers suivis et les fichiers non suivis non ignorés, commités ou non, puis rapporte l'APK (`scripts/gradle.sh`).
 - **O-004** Le dossier distant est `~/.cache/relais-app-build`. Ses fichiers sources sont remplacés à chaque envoi, ses caches de construction sont gardés (`scripts/gradle.sh`).
 - **O-005** Une commande sans argument obligatoire affiche son usage sur stderr et rend le code 2 (`scripts/gradle.sh`).
-- **O-006** L'APK porte l'identifiant `top.supergeoff.relais`, la version 2.5.2, le code 12, le SDK minimum 31 et le SDK cible 35. Il est débogable (`app/build.gradle.kts`).
+- **O-006** L'APK porte l'identifiant `top.supergeoff.relais`, la version 2.5.3, le code 13, le SDK minimum 31 et le SDK cible 35. Il est débogable (`app/build.gradle.kts`).
