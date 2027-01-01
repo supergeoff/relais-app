@@ -1,0 +1,141 @@
+# Alertes de blood-scanner relues et acceptées. Une entrée cesse de valoir après sa date.
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "droid/java.blood"
+reason = "Lit l'environnement JNI donné par Android"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "host/callbacks.blood"
+reason = "Méthodes natives appelées par Android, qui exigent std.Unsafe pour JNI"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "host/exports.blood"
+reason = "Méthodes natives appelées par Android, qui exigent std.Unsafe pour JNI"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "jni/jni.blood"
+reason = "Copie du paquet officiel jni, qui lit la table JNI"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/allowed.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/badge.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/journey.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/keys.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/life.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/notices.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/pages.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/service.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/site.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/sound.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/store.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/thread_life.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/threads.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/vault.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "UNSAFE_CODE"
+path = "robo/wake.blood"
+reason = "Tests Robolectric, qui appellent Java par JNI. Absents de l'APK"
+owner = "supergeoff"
+expires = "2027-12-31"
+
+[[suppress]]
+rule = "SHELL_WRAPPER"
+path = "tools/robo.blood"
+reason = "Script fixe qui extrait classes.jar. Les chemins sont passés en arguments, hors du script"
+owner = "supergeoff"
+expires = "2027-12-31"
