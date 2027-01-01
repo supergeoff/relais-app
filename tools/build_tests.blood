@@ -135,7 +135,7 @@ test "A-001 O-006 what the APK is" {
         let (_, all) = ran(["apk"], "")
         let link = all[place(all, "aapt2 link").to_u64()].clone()
         assert has(link, [
-            "--manifest app/AndroidManifest.xml", "--min-sdk-version 31 ", "--target-sdk-version 35 ", "--version-code 12 ", "--version-name 2.5.2 ", "--debug-mode ",
+            "--manifest app/AndroidManifest.xml", "--min-sdk-version 31 ", "--target-sdk-version 35 ", "--version-code 13 ", "--version-name 2.5.3 ", "--debug-mode ",
         ])
         assert read("Test", "app/AndroidManifest.xml")?.contains("package=\"top.supergeoff.relais\"")
     }

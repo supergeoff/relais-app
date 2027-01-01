@@ -102,7 +102,7 @@ fn resources(apk: str) needs { Machine } fails { Failed } {
     let _ = run(step, build_tool("aapt2"), ["compile", "--dir", "app/res", "-o", "$dir/res.zip"])?
     let _ = run(step, build_tool("aapt2"), [
         "link", "-I", android_jar(), "--manifest", "app/AndroidManifest.xml", "-o", apk.clone(),
-        "--min-sdk-version", "31", "--target-sdk-version", "35", "--version-code", "12", "--version-name", "2.5.2", "--debug-mode",
+        "--min-sdk-version", "31", "--target-sdk-version", "35", "--version-code", "13", "--version-name", "2.5.3", "--debug-mode",
         "-0", "pcm", "-0", "ttf", "-A", "$dir/assets", "$dir/res.zip",
     ])?
 }

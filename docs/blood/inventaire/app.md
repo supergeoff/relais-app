@@ -5,7 +5,7 @@ Code de la version 2.3. Fichiers Kotlin cités par leur nom : dans `app/src/main
 
 ## Démarrage, identité et manifeste
 
-- **A-001** Paquet et applicationId `top.supergeoff.relais`, minSdk 31, targetSdk 35, compileSdk 35, versionCode 8, versionName `2.3.0` (12 et `2.5.2` depuis la version 2.5.2) — `app/build.gradle.kts:9-17`
+- **A-001** Paquet et applicationId `top.supergeoff.relais`, minSdk 31, targetSdk 35, compileSdk 35, versionCode 8, versionName `2.3.0` (13 et `2.5.3` depuis la version 2.5.3) — `app/build.gradle.kts:9-17`
 - **A-002** Bluetooth LE est une fonction matérielle requise (`android.hardware.bluetooth_le`, required=true) — `AndroidManifest.xml:4`
 - **A-003** Application `.App`, libellé `RELAIS`, icône `@mipmap/ic_launcher`, thème `@style/Relais`, `enableOnBackInvokedCallback=true` — `AndroidManifest.xml:20-27`
 - **A-004** Aucune sauvegarde : `allowBackup=false` et règles d'extraction excluant les 9 domaines (root, file, database, sharedpref, external et device_root/file/database/sharedpref) en cloud et en transfert — `AndroidManifest.xml:22-24, data_extraction_rules.xml:4-25`
