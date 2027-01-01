@@ -94,7 +94,7 @@ Ces défauts ont été trouvés avec `pkg/verify`. `docs/blood/corrections.md` l
 - `app/AndroidManifest.xml` et `app/res/` : manifeste, icônes, thèmes, police, sons.
 - `LICENSE`, `licenses/`, `README.md`, `docs/`.
 - La maquette des écrans, `design/relais-app.bleed`.
-- Les données de test : vecteurs partagés avec le firmware, `tokens.json`.
+- Les données de test : vecteurs partagés avec le firmware.
 - `.gitignore`, `mise.toml` et les fichiers de verrouillage produits par Blood.
 
 Tout autre fichier non Blood fait échouer la vérification. Le dépôt ne contient aucune source Kotlin, Java, C ou shell.
@@ -108,10 +108,11 @@ Tout autre fichier non Blood fait échouer la vérification. Le dépôt ne conti
 | `http`, `tls` | Paquets officiels | OkHttp, mockwebserver |
 | `regex` | Paquet officiel, seulement si `std` ne suffit pas | `kotlin.text.Regex` |
 | `ui`, `ui.android` | Paquets officiels | `android.widget` |
+| `stack_ui` | Design system [Stack UI](https://github.com/supergeoff/stack-ui), version dans `screens/package.blood` | Couleurs et composants recopiés dans `screens` |
 | `verify` | Paquet officiel, pour les tests seulement : il n'entre pas dans l'APK | |
 | `jni` | Copie du paquet officiel dans le dépôt (licence MIT) | Appels Kotlin à Android |
 
-Aucun paquet tiers n'est retenu. Si un besoin apparaît, le seuil reste de 50 étoiles, avec les autres conditions du projet.
+Aucun autre paquet n'est retenu. Si un besoin apparaît, le seuil reste de 50 étoiles, avec les autres conditions du projet.
 
 ### Exceptions natives acceptées
 

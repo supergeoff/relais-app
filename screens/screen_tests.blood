@@ -47,7 +47,7 @@ fn touch(mut s: screens.Screen, wanted: str) needs { ui.WindowHost } {
 
 /// Where the quads of the color `argb` are, in the last frame.
 fn painted(s: screens.Screen, argb: u32) -> Vec<ui.Rect> {
-    let c = screens.color(argb)
+    let c = stack_ui.color(argb)
     let want = [c.r * c.a, c.g * c.a, c.b * c.a, c.a]
     let out: Vec<ui.Rect> = []
     let quads = s.surface.inner.shell.core.fb.quads.view_of()
@@ -113,7 +113,7 @@ test "A-276 before the first model only the background is drawn" {
         let requests = tick(mut s)
         assert (requests & ui.android.REQ_BACK) == 0u32
         assert texts(s.surface.inner.window) == []
-        assert painted(s, screens.theme(false).background).len() == 1u64
+        assert painted(s, stack_ui.palette(false).background).len() == 1u64
     }
 }
 
@@ -132,14 +132,14 @@ test "A-227 Back is kept while a sheet is open or away from home" {
 
 test "A-236 A-277 the pressed color shows under the finger, on a button, a line and a choice" {
     provide { ui.WindowHost } {
-        let light = screens.theme(false)
+        let light = stack_ui.palette(false)
         let s = started(signed_out())
-        assert painted(s, light.primary_pressed).len() == 0u64
+        assert painted(s, light.button_primary_bg_hover).len() == 0u64
         let button = at(s, "b:Se connecter")
         press(mut s, button.x + button.w / 2.0, button.y + button.h / 2.0, ui.engine.EV_DOWN)
-        assert painted(s, light.primary_pressed).len() == 1u64
+        assert painted(s, light.button_primary_bg_hover).len() == 1u64
         press(mut s, button.x + button.w / 2.0, button.y + button.h / 2.0, ui.engine.EV_UP)
-        assert painted(s, light.primary_pressed).len() == 0u64
+        assert painted(s, light.button_primary_bg_hover).len() == 0u64
         assert s.asked == [.SignIn]
 
         let home = started(sample(.Home))
@@ -170,11 +170,11 @@ fn faced(s: screens.Screen, wanted: str, argb: u32) -> bool {
 
 test "A-277 the three kinds of button are 36 dp to the eye in 48 dp to the finger" {
     provide { ui.WindowHost } {
-        let light = screens.theme(false)
+        let light = stack_ui.palette(false)
         let badge = started(sample(.Badge))
         assert faced(badge, "b:Oublier", light.destructive_surface)
         let account = started(sample(.Account))
-        assert faced(account, "b:Se déconnecter", light.secondary)
+        assert faced(account, "b:Se déconnecter", light.button_secondary_bg)
         let out = started(signed_out())
         assert faced(out, "b:Se connecter", light.primary)
     }
@@ -211,7 +211,7 @@ fn ink(s: screens.Screen, wanted: str) -> u32 {
 
 test "A-247 the example of the empty field is muted, and what is typed is not" {
     provide { ui.WindowHost } {
-        let light = screens.theme(false)
+        let light = stack_ui.palette(false)
         let s = started(signed_out())
         assert ink(s, "https://chat.exemple.fr") == light.muted_foreground
         touch(mut s, "f:Adresse d'Open WebUI")
@@ -267,7 +267,7 @@ test "A-229 opening a sheet keeps the scroll of the page, and the sheet starts a
 /// The 1 dp rules of the last frame between `above` and `below`.
 fn rules(s: screens.Screen, above: f32, below: f32) -> u64 {
     let n: u64 = 0
-    for r in painted(s, screens.theme(false).border) {
+    for r in painted(s, stack_ui.palette(false).border) {
         if r.h == 1.0 && r.y >= above && r.y < below { n += 1u64 }
     }
     n

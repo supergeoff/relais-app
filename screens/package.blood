@@ -3,6 +3,8 @@ Package {
     name: "screens"
     deps: [
         Dep { name: "core", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stack_ui", source: .Git { url: "https://github.com/supergeoff/stack-ui", rev: "116ed5a227dd125def7fef14a421813eea03d79f", path: "blood/stack_ui" },
+            allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.android", source: .Blood, allow_ffi: true }
     ]
