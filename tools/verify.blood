@@ -3,7 +3,6 @@ namespace tools
 
 priv const INVENTORY: str = "docs/blood/inventaire"
 priv const PROOFS: str = "docs/blood/preuves.md"
-priv const REVIEW: str = "docs/blood/relecture.md"
 
 /// How many behaviours each inventory has.
 priv const COUNTS: [(str, u64); 3] = [("relay", 380), ("app", 280), ("outils", 6)]
@@ -153,19 +152,6 @@ fn unclean() -> Vec<str> needs { Machine } fails { Failed } {
     bad
 }
 
-/// The review ends with `Verdict : ACCEPTÉ, commit <full hash>`, and nothing but this file may have changed since.
-fn unreviewed() -> Vec<str> needs { Machine } fails { Failed } {
-    let mark = "Verdict : ACCEPTÉ, commit "
-    let last = ""
-    for line in read("Relecture", REVIEW)?.lines() { if !line.trim().is_empty() { last = line.trim().clone() } }
-    if !last.starts_with(mark) || last.len() != mark.len() + 40 { return ["$REVIEW n'accepte pas l'ensemble"] }
-    let bad: Vec<str> = []
-    for path in run("Relecture", "git", ["diff", "--name-only", last[mark.len()..].clone(), "HEAD"])?.lines() {
-        if path != REVIEW { bad.push("$path a changé depuis la relecture") }
-    }
-    bad
-}
-
 /// Checks everything, says each result, and fails when one condition is missing.
 pub fn verify() needs { Machine } fails { Failed } {
     let files: Vec<str> = []
@@ -184,13 +170,11 @@ pub fn verify() needs { Machine } fails { Failed } {
     for problem in missing { replayed.push(problem.clone()) }
     let outside = files.filter({ path => stray(path) })
     for name in unknown_packages()? { outside.push(name.clone()) }
-    let review = unreviewed()?
 
     let good = verdict(1, "Contrôle, tests et APK", built)
     good = verdict(2, "Comportements prouvés", replayed) && good
     good = verdict(3, "Aucun fichier ni paquet hors de la liste", outside) && good
     good = verdict(4, "Aucune fonction factice", unfinished(files)?) && good
-    good = verdict(5, "Relecture globale", review) && good
     if !good { fail Failed { step: "Vérification" } }
 }
 

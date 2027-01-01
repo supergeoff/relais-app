@@ -1,4 +1,4 @@
-/// The Stack UI components of the pages, with the measures of dictee. Every size is in dp.
+/// The Stack UI components of the pages, with the measures for touch. Every size is in dp.
 namespace screens
 
 /// What every component needs. `curve` turns sp into dp: see `ui.android.scaled_size`.

@@ -12,7 +12,7 @@ RELAIS est l'application Android d'un badge vocal. Le badge capte la voix, l'env
 - Elle retrouve chaque conversation dans l'historique d'Open WebUI.
 - Elle permet d'essayer un appel avec le micro du téléphone, sans badge.
 
-Le badge doit avoir le firmware de son firmware en version 1.0.0 ou plus récente. Les alertes demandent la version 1.1.0 ; le reste fonctionne à partir de la 1.0.0. Si sa voix manque après une mise à jour du badge, oublie-le dans RELAIS puis associe-le de nouveau.
+Le badge doit avoir son firmware RELAIS en version 1.0.0 ou plus récente. Les alertes demandent la version 1.1.0 ; le reste fonctionne à partir de la 1.0.0. Si sa voix manque après une mise à jour du badge, oublie-le dans RELAIS puis associe-le de nouveau.
 
 ## Contenu du dépôt
 
@@ -66,7 +66,7 @@ blood run tools.main -- robolectric   # facultatif : essais au-dessus d'Android 
 
 L'APK est produit dans `build/relais.apk`, pour les téléphones arm64. Il est signé avec `~/.android/debug.keystore`, ou avec la clé que nomme `RELAIS_KEYSTORE`. Quand `RELAIS_SIGN_ON` nomme une machine, l'APK y est envoyé pour être signé avec sa clé, qui ne la quitte pas.
 
-Depuis le Mac, `blood run tools.main -- remote apk` lance la même commande sur la devbox, avec les fichiers du dossier même s'ils ne sont pas commités, puis rapporte l'APK au même endroit. La commande demande un accès SSH à l'hôte `devbox`, où Blood est installé, où le SDK et le NDK sont dans `~/Android/Sdk` et où le JDK est fourni par `mise`.
+`blood run tools.main -- remote apk` lance la même commande sur une machine distante, avec les fichiers du dossier même s'ils ne sont pas commités, puis rapporte l'APK au même endroit. La commande demande un accès SSH à un hôte nommé `devbox`, où Blood est installé, où le SDK et le NDK sont dans `~/Android/Sdk` et où le JDK est fourni par `mise`.
 
 ## Publier
 
@@ -83,7 +83,7 @@ Le workflow `release` joue les tests rapides, construit l'APK, le signe et publi
 
 - Pendant le développement : `blood test <paquet>` sur ce qui change, puis `blood test --skip-tag verify`.
 - Avant la production : le tag `v*` rejoue une seule fois les tests rapides.
-- Rien d'autre : aucun contrôle sur les pull requests, aucun rejeu ailleurs.
+- Sur une pull request, seul le contrôle de sécurité `securite` tourne. Aucun test n'y est rejoué, ni ailleurs.
 
 `--skip-tag verify` laisse de côté les tests qui explorent ou rejouent les modèles `pkg/verify`, que `blood test --tag verify` lance.
 

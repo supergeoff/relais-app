@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The mark of the header: the icon on a tilted square, inverted in the dark theme, as in dictee. -->
+<!-- The mark of the header: the icon on a tilted square, inverted in the dark theme. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="32dp"
     android:height="32dp"

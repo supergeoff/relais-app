@@ -2,7 +2,7 @@
 /// The badge takes two turns at most in each of its lives, and restarts once at most.
 ///
 /// The phone side is tied to the real [Phone.step] by `conform`. The badge and the channel are a model
-/// made from reading le firmware du badge (badge/state.blood, badge/session.blood): nothing ties them to the badge
+/// made from reading its firmware (badge/state.blood, badge/session.blood): nothing ties them to the badge
 /// code. Not modelled: a take started without a link, dictation, an approval, a change of conversation.
 namespace phone
 

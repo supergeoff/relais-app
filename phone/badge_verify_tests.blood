@@ -3,7 +3,7 @@
 /// only if the server accepted).
 ///
 /// The phone side is tied to the real [Phone.step] by `conform`. The server is assumed. The badge and the
-/// channel are a model made from reading le firmware du badge (badge/alerts.blood, badge/state.blood,
+/// channel are a model made from reading its firmware (badge/alerts.blood, badge/state.blood,
 /// badge/session.blood): nothing ties them to the badge code. The server never changes a request under its
 /// key nor loses a chat: those defects are corrections 1 to 3 and are left out here.
 namespace phone

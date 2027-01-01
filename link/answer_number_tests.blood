@@ -1,4 +1,4 @@
-//! The number of an answer, read from the badge and given back. The firmware le firmware du badge checks
+//! The number of an answer, read from the badge and given back. The firmware of the badge checks
 //! the same texts.
 namespace link
 
