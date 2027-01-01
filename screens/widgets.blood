@@ -1,176 +1,94 @@
-/// The Stack UI components of the pages, with the measures for touch. Every size is in dp.
+/// The components of Stack UI as the pages use them, and the few that only this app has. Every size is in dp.
 namespace screens
 
 /// What every component needs. `curve` turns sp into dp: see `ui.android.scaled_size`.
-struct Kit { theme: screens.Theme, curve: Vec<u8> }
+struct Kit { stack: stack_ui.Kit, curve: Vec<u8> }
+
+fn kit(dark: bool, curve: Vec<u8>) -> screens.Kit {
+    let stack = stack_ui.kit(dark, .Touch, FIGTREE, |sp| ui.android.scaled_size(curve.view_of(), sp))
+    screens.Kit { stack: move stack, curve: curve.clone() }
+}
 
 /// A text of `sp` size: `weight` is 400 to 700, `line` the line height and `tracking` the letter spacing, both
 /// relative to the size.
 fn font(k: Kit, sp: f32, weight: u16, line: f32, tracking: f32) -> ui.Font {
-    let size = ui.android.scaled_size(k.curve.view_of(), sp)
-    let face = ((weight - 400u16) / 100u16).to_u8()
-    ui.Font {
-        size_pt: size, scale: size / 13.0, face, explicit_face: true, line_height: size * line,
-        trim_line_height: false, letter_spacing: size * tracking,
-    }
+    let style = stack_ui.TextStyle { size: sp, weight, line: sp * line, tracking: sp * tracking }
+    stack_ui.font(style, FIGTREE, |size| ui.android.scaled_size(k.curve.view_of(), size))
 }
 
 fn text_style(mut v: ui.View<core.Action>, k: Kit, sp: f32, weight: u16, ink: u32, line: f32) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(screens.color(ink)), font: font(k, sp, weight, line, 0.0) })
+    v.style(ui.Style { color: .Some(stack_ui.color(ink)), font: font(k, sp, weight, line, 0.0) })
 }
 
 /// A text that wraps in the width of its container.
 fn para(mut v: ui.View<core.Action>, k: Kit, key: str, content: str, sp: f32, weight: u16, ink: u32, line: f32) {
-    let style = text_style(mut v, k, sp, weight, ink, line)
-    v.text_box(key, content, .Fill, .Hug, style)
+    stack_ui.paragraph(mut v, key, content, font(k, sp, weight, line, 0.0), ink)
 }
 
 fn centred(mut v: ui.View<core.Action>, k: Kit, key: str, content: str, sp: f32, weight: u16, ink: u32, line: f32) {
-    let style = v.style(ui.Style {
-        color: .Some(screens.color(ink)), font: font(k, sp, weight, line, 0.0), text_align: .Some(.Center),
-    })
-    v.text_box(key, content, .Fill, .Hug, style)
+    stack_ui.paragraph(mut v, key, content, font(k, sp, weight, line, 0.0), ink, true)
 }
 
 /// A box filled with one color.
 fn fill(mut v: ui.View<core.Action>, key: str, w: ui.Sizing, h: ui.Sizing, ink: u32, radius: f32) {
-    let style = v.style(ui.Style { bg: .Some(screens.color(ink)), radius })
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(ink)), radius })
     v.rect(key, ui.Box { w, h, style })
 }
 
-@derive(Copy)
-enum Look { Primary, Secondary, Danger }
-
-/// 36 dp high in a touch target of 48 dp, more when the label wraps. A button that waits sends nothing and is
-/// at 40 % of opacity.
-fn button(mut v: ui.View<core.Action>, k: Kit, key: str, label: str, look: Look, move action: core.Action,
+/// 36 dp high in a touch target of 48 dp. A button that waits sends nothing.
+fn button(mut v: ui.View<core.Action>, k: Kit, key: str, label: str, look: stack_ui.Look, move action: core.Action,
     w: ui.Sizing, waiting: bool = false) {
-    let t = k.theme
-    let (face, pressed, ink) = match look {
-        .Primary => (t.primary, t.primary_pressed, t.primary_foreground)
-        .Secondary => (t.secondary, t.secondary_pressed, t.foreground)
-        .Danger => (t.destructive_surface, t.destructive_pressed, t.destructive)
-    }
-    let outer = v.style(ui.Style { opacity: if waiting { 0.4 } else { 1.0 } })
-    v.stack(key, ui.Box { w, min_h: 48.0, style: outer }) { mut v =>
-        v.on_click(move action)
-        if waiting { v.describe(ui.DISABLED, "") }
-        v.col("face", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
-            let style = v.style(ui.Style {
-                bg: .Some(screens.color(face)), pressed_bg: .Some(screens.color(pressed)), inherit_hover: true,
-                radius: 10.0,
-            })
-            v.rect("fill", ui.Box { h: .Fill, style })
-        }
-        v.col("text", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-            centred(mut v, k, "label", label, 13.0, 600u16, ink, 1.1)
-        }
+    stack_ui.button(mut v, k.stack, key, label, look, move action, .Small, w, !waiting)
+}
+
+fn tone(shown: core.Tone) -> stack_ui.Tone {
+    match shown {
+        .Success => .Success
+        .Danger => .Danger
+        .Warning => .Warning
+        .Neutral => .Neutral
     }
 }
 
-fn switch(mut v: ui.View<core.Action>, k: Kit, key: str, label: str, on: bool) {
-    let t = k.theme
-    v.stack(key, ui.Box { w: .Fixed { pt: 44.0 }, min_h: 48.0 }) { mut v =>
-        v.col("track", ui.Box { h: .Fill, justify: .Center }) { mut v =>
-            fill(mut v, "fill", .Fill, .Fixed { pt: 24.0 }, if on { t.primary } else { t.switch_bg_off }, 12.0)
-        }
-        v.row("thumb", ui.Box { h: .Fill, align: .Center, justify: if on { .End } else { .Start },
-            pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
-            fill(mut v, "fill", .Fixed { pt: 18.0 }, .Fixed { pt: 18.0 }, t.card, 9.0)
-        }
-        let style = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
-        v.button_box("press", label, .Fill, .Fill, style, .KeepLink { on: !on })
-        v.describe_switch(on)
-    }
-}
-
-/// Choices side by side, each one 48 dp high to the finger and 40 to the eye. TalkBack reads the name of the
-/// group with each choice, as `ui` cannot name a group.
-fn segmented(mut v: ui.View<core.Action>, k: Kit, key: str, group: str, options: [str], selected: Option<u64>,
-    action: |u64| -> core.Action) {
-    let t = k.theme
-    let track = v.style(ui.Style { bg: .Some(screens.color(t.muted)), radius: 12.0 })
-    v.row(key, ui.Box { pad: ui.Insets.xy(4.0, 0.0), style: track }) { mut v =>
-        for i in 0..options.len() {
-            let on = selected == .Some(i)
-            v.stack_ix(i, ui.Box { min_h: 48.0 }) { mut v =>
-                v.col("face", ui.Box { h: .Fill, pad: ui.Insets.xy(2.0, 4.0) }) { mut v =>
-                    if on {
-                        let style = v.style(ui.Style {
-                            bg: .Some(screens.color(t.card)), radius: 8.0, border_w: 1.0,
-                            border: .Some(screens.color(t.border)),
-                        })
-                        v.rect("fill", ui.Box { h: .Fill, style })
-                    }
-                }
-                v.col("text", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
-                    let ink = if on { t.foreground } else { t.muted_foreground }
-                    centred(mut v, k, "label", options[i], 13.0, 600u16, ink, 1.1)
-                    v.decorative()
-                }
-                // The name of the button is not drawn: a tiny font keeps it from making the choice taller.
-                let style = v.style(ui.Style {
-                    color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), font: ui.Font.sized(1.0, 0u8),
-                })
-                v.button_box("press", "${group}, ${options[i]}", .Fill, .Fill, style, action(i))
-                v.describe_radio(on)
-            }
-        }
-    }
-}
-
-/// The short word of a status, on one line. `dot` is that of the badge, full when it is linked and hollow
-/// otherwise.
-fn pill(mut v: ui.View<core.Action>, k: Kit, key: str, shown: core.Pill, dot: bool = false) {
-    let t = k.theme
+/// The state of the badge in the header, with a dot that is full when it is linked and hollow otherwise.
+fn badge_pill(mut v: ui.View<core.Action>, k: Kit, key: str, shown: core.Pill) {
+    let p = k.stack.palette
     let (face, ink) = match shown.tone {
-        .Success => (t.success_surface, t.success)
-        .Danger => (t.destructive_surface, t.destructive)
-        .Neutral | .Warning => (t.muted, t.muted_foreground)
+        .Success => (p.success_surface, p.success)
+        .Danger => (p.destructive_surface, p.destructive)
+        .Neutral | .Warning => (p.muted, p.muted_foreground)
     }
-    let style = v.style(ui.Style { bg: .Some(screens.color(face)), radius: 13.0 })
+    let style = v.style(ui.Style { bg: .Some(stack_ui.color(stack_ui.over(face, p.background))), radius: 13.0 })
     v.row(key, ui.Box { w: .Hug, min_h: 26.0, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 3.0), style }) { mut v =>
-        if dot {
-            let hollow = shown.tone == .Neutral
-            let round = v.style(ui.Style {
-                bg: .Some(if hollow { ui.Color.clear() } else { screens.color(ink) }), radius: 3.5,
-                border_w: if hollow { 1.5 } else { 0.0 }, border: .Some(screens.color(ink)),
-            })
-            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: round })
-        }
+        let hollow = shown.tone == .Neutral
+        let round = v.style(ui.Style {
+            bg: .Some(if hollow { ui.Color.clear() } else { stack_ui.color(ink) }), radius: 3.5,
+            border_w: if hollow { 1.5 } else { 0.0 }, border: .Some(stack_ui.color(ink)),
+        })
+        v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: round })
         // One line tall: `ui` ends with an ellipsis the line that does not fit.
         let text = text_style(mut v, k, 12.0, 600u16, ink, 1.2)
-        v.text_box("word", shown.word, .Hug, .Fixed { pt: font(k, 12.0, 600u16, 1.2, 0.0).line_height }, text)
+        v.text_box("word", shown.word, .Hug, .Fixed { pt: k.stack.texts.status.line_height }, text)
     }
 }
 
 /// A message over the page. Its button is under it, so that a large font never cuts a label.
-fn notice(mut v: ui.View<core.Action>, k: Kit, key: str, shown: core.NoticeText) {
-    let t = k.theme
-    let (face, edge) = match shown.tone {
-        .Warning => (t.warning_surface, t.warning_border)
-        .Danger => (t.destructive_surface, t.destructive_border)
-        .Neutral | .Success => (t.muted, t.muted)
-    }
-    let style = v.style(ui.Style {
-        bg: .Some(screens.color(face)), radius: 12.0, border_w: 1.0, border: .Some(screens.color(edge)),
-    })
-    let bottom: f32 = if shown.fix is .None { 14.0 } else { 8.0 }
-    let pad = ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom }
-    v.col(key, ui.Box { gap: 6.0, pad, style }) { mut v =>
-        para(mut v, k, "text", shown.text, 14.0, 400u16, t.foreground, 1.45)
+fn notice(mut v: ui.View<core.Action>, k: Kit, key: str, shown: core.NoticeText, ground: u32) {
+    // The button brings its own 6 dp below.
+    let bottom: Option<f32> = if shown.fix is .None { .None } else { .Some(8.0) }
+    stack_ui.notice(mut v, k.stack, key, shown.text, tone(shown.tone), { mut v =>
         if shown.fix is .Some(fix) {
-            let look: Look = if fix == .TryCall { .Secondary } else { .Primary }
+            let look: stack_ui.Look = if fix == .TryCall { .Secondary } else { .Primary }
             button(mut v, k, "fix", fix.label(), look, .Fix { fix }, .Hug)
         }
-    }
+    }, .Some(ground), bottom)
 }
 
 /// What stands at the end of a line.
 enum End {
     Nothing
     Chevron
-    Button { label: str, look: Look, action: core.Action }
+    Button { label: str, look: stack_ui.Look, action: core.Action }
     Pill { shown: core.Pill }
     Switch { on: bool }
     Value { text: str, weight: u16, ink: u32 }
@@ -192,14 +110,14 @@ fn fitted(mut v: ui.View<core.Action>, name: str, f: ui.Font) -> str {
 }
 
 /// The end of a line. `key` names the control, which a switch takes from the title of its line.
-fn ending(mut v: ui.View<core.Action>, k: Kit, title: str, move end: End) {
-    let t = k.theme
-    match move end {
+fn ending(mut v: ui.View<core.Action>, k: Kit, title: str, end: End) {
+    let t = k.stack.palette
+    match end {
         .Nothing => {}
-        .Chevron => chevron_icon(mut v, "chevron", screens.color(t.muted_foreground))
-        .Button { label, look, action } => button(mut v, k, "button", label, look, move action, .Hug)
-        .Pill { shown } => pill(mut v, k, "pill", shown)
-        .Switch { on } => switch(mut v, k, "switch", title, on)
+        .Chevron => chevron_icon(mut v, "chevron", stack_ui.color(t.muted_foreground))
+        .Button { label, look, action } => button(mut v, k, "button", label, look, action.clone(), .Hug)
+        .Pill { shown } => stack_ui.status(mut v, k.stack, "pill", shown.word, tone(shown.tone))
+        .Switch { on } => stack_ui.switch(mut v, k.stack, "switch", title, on, .KeepLink { on: !on })
         .Value { text, weight, ink } => {
             let style = text_style(mut v, k, 14.0, weight, ink, 1.3)
             v.text("value", text, style)
@@ -208,58 +126,40 @@ fn ending(mut v: ui.View<core.Action>, k: Kit, title: str, move end: End) {
             let style = text_style(mut v, k, 14.0, 500u16, t.muted_foreground, 1.3)
             let cut = fitted(mut v, name, font(k, 14.0, 500u16, 1.3, 0.0))
             v.text("name", cut, style)
-            chevron_icon(mut v, "chevron", screens.color(t.muted_foreground))
+            chevron_icon(mut v, "chevron", stack_ui.color(t.muted_foreground))
         }
     }
 }
 
 /// A line of a card. With `tap`, the whole line is a button.
-fn line(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, detail: Option<str>, move end: End,
+fn line(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, detail: Option<str>, end: End,
     move tap: Option<core.Action> = .None) {
-    let t = k.theme
     // A button, and the switch which is one for Android, bring their own 6 dp above and below.
     let vertical: f32 = if end is .Button { label: _, look: _, action: _ } || end is .Switch { on: _ } {
         6.0
     } else {
         12.0
     }
-    let face = if tap is .Some(_) {
-        ui.Style { pressed_bg: .Some(screens.color(t.accent)) }
-    } else {
-        ui.Style {}
-    }
-    let style = v.style(face)
-    let pad = ui.Insets.xy(14.0, vertical)
-    v.row(key, ui.Box { min_h: 48.0, gap: 12.0, align: .Center, pad, style }) { mut v =>
-        if tap is .Some(action) { v.on_click(move action) }
+    stack_ui.list_row(mut v, k.stack, key, move tap, { mut v =>
         v.col("texts", ui.Box { pad: ui.Insets.xy(0.0, 12.0 - vertical) }) { mut v =>
-            para(mut v, k, "title", title, 15.0, 500u16, t.foreground, 1.3)
-            if detail is .Some(under) {
-                para(mut v, k, "detail", under, 13.0, 500u16, t.muted_foreground, 1.45)
-            }
+            stack_ui.row_texts(mut v, k.stack, "lines", title, detail ?? "")
         }
-        ending(mut v, k, title, move end)
-    }
+        ending(mut v, k, title, end)
+    }, .Some(vertical))
 }
 
-fn divider(mut v: ui.View<core.Action>, k: Kit, ix: u64) {
-    fill(mut v, "rule${ix}", .Fill, .Fixed { pt: 1.0 }, k.theme.border, 0.0)
-}
+fn divider(mut v: ui.View<core.Action>, k: Kit, ix: u64) { stack_ui.divider(mut v, k.stack, "rule${ix}") }
 
 /// A card of lines, under its name when `name` is not empty. `body` draws the lines and their dividers.
 fn section(mut v: ui.View<core.Action>, k: Kit, key: str, name: str, body: |mut ui.View<core.Action>| -> ()) {
-    let t = k.theme
+    let t = k.stack.palette
     v.col(key, ui.Box { gap: 8.0 }) { mut v =>
         if name.len() > 0u64 {
-            let style = v.style(ui.Style {
-                color: .Some(screens.color(t.muted_foreground)), font: font(k, 12.0, 700u16, 1.2, 0.06),
-                pad: ui.Insets.xy(4.0, 0.0),
-            })
-            v.text_box("name", name, .Fill, .Hug, style)
-            v.describe_heading()
+            stack_ui.group_title(mut v, k.stack, "name", name)
         }
         let style = v.style(ui.Style {
-            bg: .Some(screens.color(t.card)), radius: 16.0, border_w: 1.0, border: .Some(screens.color(t.border)),
+            bg: .Some(stack_ui.color(t.card)), radius: 16.0, border_w: 1.0,
+            border: .Some(stack_ui.color(stack_ui.over(t.border, t.card))),
             clip_children: true, shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.12,
         })
         v.col("card", ui.Box { style }) { mut v => body(mut v) }
@@ -274,14 +174,14 @@ fn block(mut v: ui.View<core.Action>, key: str, body: |mut ui.View<core.Action>|
 /// One choice of the list of the sheet, with its round mark.
 fn choice(mut v: ui.View<core.Action>, k: Kit, ix: u64, name: str, detail: Option<str>, selected: bool,
     move action: core.Action) {
-    let t = k.theme
-    let style = v.style(ui.Style { pressed_bg: .Some(screens.color(t.accent)) })
+    let t = k.stack.palette
+    let style = v.style(ui.Style { pressed_bg: .Some(stack_ui.color(t.accent)) })
     v.row_ix(ix, ui.Box { min_h: 52.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0), style }) { mut v =>
         v.on_click(move action)
         v.describe_radio(selected)
         let mark = v.style(ui.Style {
             radius: 10.0, border_w: if selected { 6.0 } else { 2.0 },
-            border: .Some(screens.color(if selected { t.foreground } else { t.muted_foreground })),
+            border: .Some(stack_ui.color(if selected { t.foreground } else { t.muted_foreground })),
         })
         v.rect("mark", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, style: mark })
         v.col("texts", ui.Box {}) { mut v =>

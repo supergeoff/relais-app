@@ -20,7 +20,7 @@ impl ui.App<core.Action> for screens.Shown {
             screens.draw(model, s.around, s.editor, mut v)
             return
         }
-        let back = v.style(ui.Style { bg: .Some(screens.color(screens.theme(s.around.dark).background)) })
+        let back = v.style(ui.Style { bg: .Some(stack_ui.color(stack_ui.palette(s.around.dark).background)) })
         v.rect("screen", ui.Box { h: .Fill, style: back })
     }
 
@@ -59,7 +59,7 @@ pub fn Screen.new() -> screens.Screen {
 
 /// The size and the colors of the native field follow the phone.
 priv fn restyle(mut shown: screens.Shown) {
-    let t = screens.theme(shown.around.dark)
+    let t = stack_ui.palette(shown.around.dark)
     let size = ui.android.scaled_size(shown.around.curve.view_of(), 15.0)
     shown.editor.size = size
     shown.editor.line_height = size * 1.3

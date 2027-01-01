@@ -12,14 +12,14 @@ pub struct Around {
     pub curve: Vec<u8>
 }
 
-/// Draws the whole screen: the header, the page and the sheet over it, in the colors of `screens.theme`.
+/// Draws the whole screen: the header, the page and the sheet over it, in the colors of Stack UI.
 pub fn draw(model: core.ScreenModel, around: screens.Around, editor: ui.android.Editor, mut v: ui.View<core.Action>) {
     // Escape is what Android sends for Back. The sheet, which blocks the page, has its own.
     if model.sheet is .None && model.page != .Home {
         v.key(.Escape, ui.Mods {}, .Open { page: .Home })
     }
-    let k = Kit { theme: screens.theme(around.dark), curve: around.curve.clone() }
-    let back = v.style(ui.Style { bg: .Some(screens.color(k.theme.background)) })
+    let k = kit(around.dark, around.curve)
+    let back = v.style(ui.Style { bg: .Some(stack_ui.color(k.stack.palette.background)) })
     v.stack("screen", ui.Box { h: .Fill, style: back }) { mut v =>
         v.col("main", ui.Box { h: .Fill, pad: around.insets }) { mut v =>
             header(mut v, k, model)
@@ -44,19 +44,19 @@ fn page_key(page: core.Page) -> str {
 }
 
 fn header(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
-    let t = k.theme
+    let t = k.stack.palette
     if model.page == .Home {
         let pad = ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 12.0 }
         v.row("header", ui.Box { align: .Center, pad }) { mut v =>
-            mark_icon(mut v, "mark", screens.color(t.foreground), screens.color(t.background))
+            mark_icon(mut v, "mark", stack_ui.color(t.foreground), stack_ui.color(t.background))
             v.col("name", ui.Box { pad: ui.Insets { left: 12.0 } }) { mut v =>
                 let style = v.style(ui.Style {
-                    color: .Some(screens.color(t.foreground)), font: font(k, 16.0, 700u16, 1.25, 0.08),
+                    color: .Some(stack_ui.color(t.foreground)), font: font(k, 16.0, 700u16, 1.25, 0.08),
                 })
                 v.text("text", "RELAIS", style)
                 v.describe_heading()
             }
-            pill(mut v, k, "status", model.home.pill, true)
+            badge_pill(mut v, k, "status", model.home.pill)
         }
         return
     }
@@ -64,18 +64,18 @@ fn header(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
     v.row("header", ui.Box { align: .Center, gap: 4.0, pad }) { mut v =>
         v.stack("back", ui.Box { w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 48.0 } }) { mut v =>
             let ripple = v.style(ui.Style {
-                bg: .Some(ui.Color.clear()), pressed_bg: .Some(screens.color(t.accent)), inherit_hover: true,
+                bg: .Some(ui.Color.clear()), pressed_bg: .Some(stack_ui.color(t.accent)), inherit_hover: true,
                 radius: 24.0,
             })
             v.rect("ripple", ui.Box { h: .Fill, style: ripple })
             v.col("icon", ui.Box { h: .Fill, pad: ui.Insets.all(13.0) }) { mut v =>
-                back_icon(mut v, "arrow", screens.color(t.foreground))
+                back_icon(mut v, "arrow", stack_ui.color(t.foreground))
             }
             let style = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()) })
             v.button_box("press", "Retour", .Fill, .Fill, style, .Open { page: .Home })
         }
         let style = v.style(ui.Style {
-            color: .Some(screens.color(t.foreground)), font: font(k, 18.0, 700u16, 1.3, -0.01),
+            color: .Some(stack_ui.color(t.foreground)), font: font(k, 18.0, 700u16, 1.3, -0.01),
         })
         v.text_box("title", model.page.title(), .Fill, .Hug, style)
         v.describe_heading()

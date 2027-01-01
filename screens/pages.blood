@@ -21,9 +21,9 @@ fn home_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, edito
     let step = model.home.step
     // While pairing, the problem is said on the line of the badge.
     if step == .Pair {
-        if model.home.notice is .Some(n) { notice(mut v, k, "notice", n) }
+        if model.home.notice is .Some(n) { notice(mut v, k, "notice", n, k.stack.palette.background) }
     } else if core.problem_notice(model.home.notice, model.problem) is .Some(n) {
-        notice(mut v, k, "notice", n)
+        notice(mut v, k, "notice", n, k.stack.palette.background)
     }
     let lines = core.home_lines(step, model.has_badge)
     match step {
@@ -70,14 +70,14 @@ fn links(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, key: str,
 }
 
 fn welcome(mut v: ui.View<core.Action>, k: Kit) {
-    let t = k.theme
+    let t = k.stack.palette
     let pad = ui.Insets { left: 16.0, top: 32.0, right: 16.0, bottom: 8.0 }
     v.col("welcome", ui.Box { gap: 8.0, align: .Center, pad }) { mut v =>
         v.col("disc", ui.Box { h: .Fixed { pt: 84.0 }, w: .Fixed { pt: 72.0 },
             pad: ui.Insets { bottom: 12.0 } }) { mut v =>
-            let style = v.style(ui.Style { bg: .Some(screens.color(t.muted)), radius: 36.0 })
+            let style = v.style(ui.Style { bg: .Some(stack_ui.color(t.muted)), radius: 36.0 })
             v.col("face", ui.Box { h: .Fill, pad: ui.Insets.all(22.0), style }) { mut v =>
-                badge_icon(mut v, "badge", 28.0, screens.color(t.foreground))
+                badge_icon(mut v, "badge", 28.0, stack_ui.color(t.foreground))
             }
         }
         centred(mut v, k, "title", "Relie ton compte Open WebUI", 18.0, 700u16, t.foreground, 1.3)
@@ -88,7 +88,7 @@ fn welcome(mut v: ui.View<core.Action>, k: Kit) {
 
 /// The account: signed in, waiting for the browser, or to sign in.
 fn account(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor: ui.android.Editor, heading: str) {
-    let t = k.theme
+    let t = k.stack.palette
     section(mut v, k, "account", heading) { mut v =>
         match model.account {
             .In { name, server } => {
@@ -135,18 +135,19 @@ fn account(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor:
 
 fn sign_in_error(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
     if model.sign_in_error is .Some(text) {
-        notice(mut v, k, "error", core.NoticeText { text: text.clone(), tone: .Danger })
+        notice(mut v, k, "error", core.NoticeText { text: text.clone(), tone: .Danger }, k.stack.palette.card)
     }
 }
 
 /// The field of the address, edited by the native editor of Android. `Editor.declare` would paint the
 /// example of an empty field in the color of the text.
 fn address_field(mut v: ui.View<core.Action>, k: Kit, editor: ui.android.Editor) {
-    let t = k.theme
+    let t = k.stack.palette
     let ink = if editor.value.is_empty() { t.muted_foreground } else { t.foreground }
     let style = v.style(ui.Style {
-        bg: .Some(screens.color(t.secondary)), radius: 10.0, border_w: 1.0, border: .Some(screens.color(t.border)),
-        pad: ui.Insets.xy(14.0, 10.0), color: .Some(screens.color(ink)),
+        bg: .Some(stack_ui.color(t.button_secondary_bg)), radius: 10.0, border_w: 1.0,
+        border: .Some(stack_ui.color(stack_ui.over(t.border, t.button_secondary_bg))),
+        pad: ui.Insets.xy(14.0, 10.0), color: .Some(stack_ui.color(ink)),
     })
     let spec = ui.FieldSpec { h: .Fixed(editor.height), font: .Some(ui.Font.sized(editor.size, editor.face)), style }
     v.platform_field_with_hint("address", "Adresse d'Open WebUI", editor.placeholder, editor.value,
@@ -158,9 +159,9 @@ fn pairing(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, above: 
     section(mut v, k, "pairing", "BADGE") { mut v =>
         let cancel: End = .Button { label: "Annuler", look: .Secondary, action: .CancelAssociation }
         if model.associating && model.status == .Searching {
-            line(mut v, k, "badge", "Recherche du badge", .Some("Allume le badge"), move cancel)
+            line(mut v, k, "badge", "Recherche du badge", .Some("Allume le badge"), cancel)
         } else if model.associating {
-            line(mut v, k, "badge", "Badge trouvé", .Some("En attente du code"), move cancel)
+            line(mut v, k, "badge", "Badge trouvé", .Some("En attente du code"), cancel)
         } else {
             let detail = match model.problem {
                 .Some(problem) => problem.clone()
@@ -171,21 +172,21 @@ fn pairing(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, above: 
             } else {
                 .Button { label: "Associer", look: .Primary, action: .Associate }
             }
-            line(mut v, k, "badge", "Aucun badge associé", .Some(move detail), move end)
+            line(mut v, k, "badge", "Aucun badge associé", .Some(move detail), end)
         }
     }
 }
 
 fn badge_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
-    let t = k.theme
+    let t = k.stack.palette
     if !model.has_badge || model.needs_repair || model.associating {
         let fix = match model.pairing_notice { .Some(n) => n.fix, .None => Option<core.Fix>.None }
-        if model.pairing_notice is .Some(n) { notice(mut v, k, "notice", n) }
+        if model.pairing_notice is .Some(n) { notice(mut v, k, "notice", n, k.stack.palette.background) }
         pairing(mut v, k, model, fix)
         return
     }
     if model.problem is .Some(problem) {
-        notice(mut v, k, "notice", core.NoticeText { text: problem.clone(), tone: .Danger })
+        notice(mut v, k, "notice", core.NoticeText { text: problem.clone(), tone: .Danger }, k.stack.palette.background)
     }
     let battery = match model.battery { .Some(percent) => "${percent} %", .None => "Inconnue" }
     let since: Option<str> = if model.status == .Linked { .None } else { .Some("Au dernier réveil") }
@@ -202,7 +203,9 @@ fn badge_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
 
 fn account_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, editor: ui.android.Editor) {
     if !(model.account is .In { name: _, server: _ }) {
-        if model.account is .Expired && model.home.notice is .Some(n) { notice(mut v, k, "notice", n) }
+        if model.account is .Expired && model.home.notice is .Some(n) {
+            notice(mut v, k, "notice", n, k.stack.palette.background)
+        }
         account(mut v, k, model, editor, "")
         return
     }
@@ -211,24 +214,24 @@ fn account_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, ed
     account(mut v, k, model, editor, "")
     section(mut v, k, "server", "") { mut v =>
         line(mut v, k, "version", "Version du serveur", detail,
-            .Value { text: version.clone(), weight: 500u16, ink: k.theme.muted_foreground })
+            .Value { text: version.clone(), weight: 500u16, ink: k.stack.palette.muted_foreground })
     }
 }
 
 /// A setting with its choices under its name.
 fn choices(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, detail: str, options: [str],
     selected: Option<u64>, action: |u64| -> core.Action) {
-    let t = k.theme
+    let t = k.stack.palette
     v.col(key, ui.Box { gap: 10.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
         para(mut v, k, "title", title, 15.0, 500u16, t.foreground, 1.3)
         para(mut v, k, "detail", detail, 13.0, 500u16, t.muted_foreground, 1.45)
-        segmented(mut v, k, "options", title, options, selected, action)
+        stack_ui.segmented(mut v, k.stack, "options", title, options, selected, action)
     }
 }
 
 fn conversation_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
     if core.voice_notice(model.answer, model.has_badge, model.badge_without_voice) is .Some(n) {
-        notice(mut v, k, "notice", n)
+        notice(mut v, k, "notice", n, k.stack.palette.background)
     }
     section(mut v, k, "conversation", "") { mut v =>
         let name = match model.model { .Some(name) => name.clone(), .None => core.ACCOUNT_MODEL.clone() }
@@ -278,7 +281,7 @@ fn diagnostic_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel)
         } else {
             .Button { label: "Essayer", look: .Secondary, action: .TryLink }
         }
-        line(mut v, k, "link", "Liaison Bluetooth", .Some(move result), move again)
+        line(mut v, k, "link", "Liaison Bluetooth", .Some(move result), again)
         divider(mut v, k, 2u64)
         line(mut v, k, "error", "Dernière erreur", .Some(model.last_error.clone()), .Nothing)
     }
@@ -287,8 +290,8 @@ fn diagnostic_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel)
 /// What the phone understood or answered, with the time it took.
 fn exchange(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, text: str) {
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
-        para(mut v, k, "title", title, 13.0, 500u16, k.theme.muted_foreground, 1.3)
-        para(mut v, k, "text", text, 15.0, 400u16, k.theme.foreground, 1.5)
+        para(mut v, k, "title", title, 13.0, 500u16, k.stack.palette.muted_foreground, 1.3)
+        para(mut v, k, "text", text, 15.0, 400u16, k.stack.palette.foreground, 1.5)
     }
 }
 
@@ -357,7 +360,7 @@ fn levels(mut v: ui.View<core.Action>, k: Kit, heard: Vec<i64>) {
         let kept = std.num.min<u64>(heard.len(), BARS)
         for i in 0..BARS {
             let level = if i < BARS - kept { 0 } else { heard[heard.len() + i - BARS] }
-            fill(mut v, "bar${i}", .Fixed { pt: 4.0 }, .Fixed { pt: bar_height(level) }, k.theme.foreground, 2.0)
+            fill(mut v, "bar${i}", .Fixed { pt: 4.0 }, .Fixed { pt: bar_height(level) }, k.stack.palette.foreground, 2.0)
         }
     }
 }
@@ -369,7 +372,7 @@ fn checked(mut v: ui.View<core.Action>, k: Kit, key: str, title: str, right: boo
     } else {
         .Button { label: fix.label(), look: .Primary, action: .Fix { fix } }
     }
-    line(mut v, k, key, title, .None, move end)
+    line(mut v, k, key, title, .None, end)
 }
 
 fn help_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
@@ -401,7 +404,7 @@ fn help_page(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel) {
 
 /// The list open over a page, rising from the bottom. A tap above it closes it.
 fn sheet_over(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, sheet: core.Sheet, around: screens.Around) {
-    let t = k.theme
+    let t = k.stack.palette
     let veil = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
     let most = std.num.max<f32>(v.vp().h - around.insets.top - around.insets.bottom, 48.0)
     v.col("veil", ui.Box { h: .Fill, justify: .End, style: veil }) { mut v =>
@@ -410,7 +413,7 @@ fn sheet_over(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, shee
         v.decorative()
         v.key(.Escape, ui.Mods {}, .Sheet { sheet: .None })
         let panel = v.style(ui.Style {
-            bg: .Some(screens.color(t.card)),
+            bg: .Some(stack_ui.color(t.card)),
             radii: .Some(ui.CornerRadii { tl: 24.0, tr: 24.0, br: 0.0, bl: 0.0 }),
         })
         let pad = ui.Insets { left: around.insets.left, right: around.insets.right, bottom: around.insets.bottom }
@@ -421,12 +424,12 @@ fn sheet_over(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, shee
 }
 
 fn options(mut v: ui.View<core.Action>, k: Kit, model: core.ScreenModel, sheet: core.Sheet) {
-    let t = k.theme
+    let t = k.stack.palette
     let pad = ui.Insets { left: 16.0, top: 20.0, right: 16.0, bottom: 28.0 }
     v.col("options", ui.Box { gap: 12.0, pad }) { mut v =>
         let title = match sheet { .Model => "Modèle des nouvelles conversations", .Device => "Appareil de sortie" }
         let style = v.style(ui.Style {
-            color: .Some(screens.color(t.foreground)), font: font(k, 18.0, 700u16, 1.3, -0.01),
+            color: .Some(stack_ui.color(t.foreground)), font: font(k, 18.0, 700u16, 1.3, -0.01),
             pad: ui.Insets.xy(4.0, 0.0),
         })
         v.text_box("title", title, .Fill, .Hug, style)
