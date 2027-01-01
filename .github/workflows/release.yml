@@ -62,6 +62,13 @@ jobs:
           # Une autre clé empêcherait la mise à jour des téléphones qui ont déjà l'application.
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs build/relais.apk | grep -qF 9ed843c54b9171b68b5b0acee91d47e71e50ffb5b303198d7ad3d21d442e48b3
 
+      - name: Signaler une version plus récente de Stack UI
+        continue-on-error: true
+        run: |
+          epinglee=$(sed -n 's|.*supergeoff/stack-ui", tag: "\([^"]*\)".*|\1|p' screens/package.blood)
+          derniere=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/supergeoff/stack-ui 'v*' | sed -n '1s|.*refs/tags/||p')
+          [ "$epinglee" = "$derniere" ] || echo "::warning::Stack UI $derniere existe, RELAIS utilise $epinglee"
+
       - name: Publier la release
         if: github.ref_type == 'tag'
         env:
