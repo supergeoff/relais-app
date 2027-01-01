@@ -64,7 +64,8 @@ Lock {
       name: "stack_ui"
       url: "https://github.com/supergeoff/stack-ui"
       version: "1.0.1"
-      commit: "116ed5a227dd125def7fef14a421813eea03d79f"
+      ref: "refs/tags/v1.0.1"
+      commit: "b56b6bc969b730b67746e79a8015f11948574f6f"
       hash: "blake3:1c328bfe2c5affa59f9c47dabd4f2958b06386336a9c0b575809f2fbe1813158"
       path: "blood/stack_ui"
       deps: ["ui"]
