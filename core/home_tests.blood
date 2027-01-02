@@ -313,11 +313,6 @@ test "A-237 A-254 the message of the badge page, none while an association is un
     assert !associating(.Connecting, settings)
 }
 
-test "A-240 a message is announced when its text is new" {
-    assert new_messages(["a"], ["a", "b"]) == ["b"]
-    assert new_messages(["a", "b"], ["b"]).is_empty()
-}
-
 test "A-251 a button goes under its text when the text is large" {
     assert !stacked(1.0)
     assert !stacked(1.15)

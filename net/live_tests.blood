@@ -105,7 +105,7 @@ test "R-057 R-058 R-059 R-061 one request with its headers, no redirect and no c
         assert results[1] is .Ok(Reply { status: 200, .. })
         if results[1] is .Ok(reply) { assert reply.text == "é" }
         assert seen[0].starts_with("POST /a HTTP/1.1\r\n")
-        assert seen[0].contains("User-Agent: okhttp/5.3.2\r\n")
+        assert seen[0].contains("User-Agent: RELAIS\r\n")
         assert seen[0].contains("Authorization: Bearer t\r\n")
         assert seen[0].contains("Content-Type: application/json; charset=utf-8\r\n")
         assert seen[0].ends_with("\r\n\r\n{\"k\":1}")
@@ -164,18 +164,15 @@ test "R-060 a request has thirty seconds in all" {
     assert wired.timeout.idle_ms == 30_000
 }
 
-test "the desktop layers give the time, identifiers and the zone name" {
-    assert zone_name(":Europe/Paris") == "Europe/Paris"
-    assert zone_name("/usr/share/zoneinfo/America/New_York") == "America/New_York"
+test "the desktop layers give the time and identifiers" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let name = local_zone()
-        provide { net.Time.Live(name), net.Ids.Live, net.Pause.Live } {
+        provide { net.Time.Live("UTC"), net.Ids.Live, net.Pause.Live } {
             let before = Time.now()
             Pause.sleep(20)
             let after = Time.now()
             assert after.ticks_ms - before.ticks_ms >= 20
             assert before.wall_ms > 1_700_000_000_000
-            assert Time.zone() == name && !name.is_empty()
+            assert Time.zone() == "UTC"
             assert Time.offset_s(before.wall_ms) % 900 == 0
             let id = Ids.uuid()
             assert id.len() == 36 && id != Ids.uuid()

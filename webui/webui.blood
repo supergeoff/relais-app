@@ -218,33 +218,18 @@ fn once<T: std.Clone>(find: () -> Result<Option<T>, net.Problem>, post: () -> Re
     fail lost
 }
 
-/// An id as one part of a path, encoded as Java's `URLEncoder` does.
+/// An id as one part of a path.
 fn segment(id: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for b in std.bytes.of_str(id) {
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-            || b == '.' || b == '-' || b == '*' || b == '_' {
-            out.push_byte(b)
-        } else if b == ' ' {
-            out.push_byte('+')
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex(b / 16))
-            out.push_byte(hex(b % 16))
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-fn hex(n: u8) -> u8 {
-    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+    let out = ""
+    std.url.encode_component(mut out, id)
+    out
 }
 
 fn chat_path(id: str) -> str { "/api/v1/chats/${segment(id)}" }
 
 /// A text without its outer spaces, when something remains.
 fn word(v: std.json.Value) -> Option<str> {
-    let s = trimmed(v.as_str()?)
+    let s = std.text.trim(v.as_str()?)
     if s.is_empty() { Option.None } else { Option.Some(s) }
 }
 
@@ -316,7 +301,7 @@ fn choice(entries: Map<str, std.json.Value>, choose: bool) -> Models needs { Web
         if chosen is .None {
             let server_defaults: Vec<str> = []
             for part in (word_at(config()?, "default_models") ?? "").split(",") {
-                let id = trimmed(part)
+                let id = std.text.trim(part)
                 if !id.is_empty() { server_defaults.push(id) }
             }
             chosen = first_usable(entries, server_defaults, mut discarded)
@@ -915,7 +900,7 @@ fn titled(chat_id: str, model: str, content: str) needs { Web } fails { net.Prob
     if account.string(chat(chat_id)?, "title") == .Some(NEW_TITLE) {
         let kept = match written {
             .Some(value) => value.clone(),
-            .None => taken(content, 100),
+            .None => content[0..content.floor_char_boundary(100)].clone(),
         }
         let _ = write(path, single("chat", single("title", string_value(kept))))?
     }

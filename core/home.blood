@@ -270,14 +270,6 @@ priv fn listed_at(chosen: Option<Chosen>, outputs: Vec<Output>) -> Option<u64> {
     }
     .None
 }
-/// The messages that were not there before, which alone are announced.
-pub fn new_messages(before: Vec<str>, now: Vec<str>) -> Vec<str> {
-    let added: Vec<str> = []
-    for message in now {
-        if !before.contains(message) { added.push(message.clone()) }
-    }
-    added
-}
 /// Whether a button at the end of a line goes under its text.
 pub fn stacked(font_scale: f32) -> bool {
     font_scale > 1.15

@@ -15,7 +15,7 @@ test "R-369 the limits of the badge" {
 
 test "R-370 an empty title or the one of a new chat is replaced, and a long one is cut" {
     assert titled(.None) == NEW_CONVERSATION
-    assert titled(.Some(" \u{A0}\n")) == "Nouvelle conversation"
+    assert titled(.Some(" \t\n")) == "Nouvelle conversation"
     assert titled(.Some("New Chat")) == "Nouvelle conversation"
     assert titled(.Some("New chat")) == "New chat"
     assert titled(.Some("Réservation du train de nuit pour Vienne en décembre")) == "Réservation du train de nuit pour Vienne"
@@ -34,7 +34,7 @@ test "R-371 the markdown that the badge shows badly is removed" {
     assert plain("[a](`x`) `y`") == "a y"
 }
 
-test "R-371 the expressions read spaces and letters as Android does" {
+test "R-371 accented letters and non-breaking spaces count as letters and spaces" {
     // A non-breaking space is a space, and an accented letter is part of a word.
     assert plain("\u{A0}# Été") == "Été"
     assert plain("é__x__") == "é__x__"
@@ -96,9 +96,10 @@ test "R-377 versions are compared by their numbers" {
 
 test "R-364 a sentence is compared without accents, case or punctuation" {
     assert spoken("  Vélo, à l'ÉCOLE ! ") == "velo a l ecole"
-    assert spoken("İstanbul ½ Ⓐ 🎄 2x") == "istanbul ½ 2x"
+    assert spoken("İstanbul ½ Ⓐ 🎄 2x") == "istanbul ½ ⓐ 2x"
     assert spoken("e\u{301}te\u{301}") == "ete"
     assert spoken("?!") == ""
+    assert spoken("한국") == spoken("\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}")
 }
 test "R-283 a long first word is cut at the limit, the blank that opens it kept" {
     assert shorten(" abcdefgh", 4).text == " abc"

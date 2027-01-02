@@ -1,4 +1,4 @@
-/// Reads the frames of the server as kotlinx does.
+/// Reads the frames of the server.
 namespace webui.live
 
 /// The delays that the opening announces, added. None when they cannot be read.
@@ -38,7 +38,7 @@ priv fn accepted(frame: str) -> Option<bool> {
     .Some(std.buf.get(items, 0) is .Object { .. })
 }
 
-/// An event whose name is not quoted, as in `42[events,{…}]`, is ignored: a bare word is no string here.
+/// Nothing for an event that cannot be read.
 priv fn changed(frame: str) -> Option<Signal> {
     let json = arguments(frame)?
     let .List { items } = json else { return .None }

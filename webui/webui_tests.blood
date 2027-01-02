@@ -62,9 +62,8 @@ test "R-104 R-105 a refusal keeps its status, a 401 is not the end of the sessio
         }
         on("GET /api/config", ["{\"a\":1} z"])
         assert failure(try config()) == "http 200"
-        // As kotlinx, a bare word is a value: it holds nothing.
         on("GET /api/config", ["x"])
-        assert compact(config()?) == "{}"
+        assert failure(try config()) == "http 200"
         // A GET whose reply is lost is sent once more.
         Server.plan("GET /api/config", [.Lost, .Lost, status(401)])
         assert failure(try config()) == "lost"
@@ -74,9 +73,9 @@ test "R-104 R-105 a refusal keeps its status, a 401 is not the end of the sessio
     }
 }
 
-test "R-106 ids in a path are encoded as Java encodes them" {
+test "R-106 ids in a path are encoded" {
     provide { Server.Fake, Memory.Live("en-US") } {
-        on("GET /api/v1/chats/c+2%2F%C3%A9-a.b*_%7E", ["{}"])
+        on("GET /api/v1/chats/c%202%2F%C3%A9-a.b%2A_~", ["{}"])
         assert compact(chat("c 2/é-a.b*_~")?) == "{}"
     }
 }

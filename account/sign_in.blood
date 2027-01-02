@@ -51,7 +51,7 @@ pub fn begin(address: str, name: str, back: str) -> Attempt needs { net.Http, ne
         let url = "$server/api/v1/auths/sessions/requests"
         let id = named(send(net.Request { method: .Post, url, body: .Some(body) })?, "session_id")?
         // Only a UUID goes into the address handed to the browser.
-        if !is_uuid(id) { fail net.Problem.Server { status: 200 } }
+        if (try std.Uuid.parse(id)) is .Err(_) { fail net.Problem.Server { status: 200 } }
         Attempt {
             url: "$server/auth/sessions/$id",
             server: server.clone(),
@@ -72,16 +72,6 @@ const LIFETIME_MS: i64 = 600_000
 /// 32 random bytes as 43 characters.
 fn secret() -> str needs { Secrets } {
     std.enc.base64_str(Secrets.bytes(32).view_of(), .UrlNoPad)
-}
-
-/// 32 hexadecimal digits, in groups of 8, 4, 4, 4 and 12.
-fn is_uuid(text: str) -> bool {
-    if text.len() != 36 { return false }
-    for i in 0..text.len() {
-        let dash = i == 8 || i == 13 || i == 18 || i == 23
-        if dash && text.byte(i) != '-' || !dash && hex_value(text.byte(i)) == 16 { return false }
-    }
-    true
 }
 
 /// Whether the wait must go on. The host may give up a sign-in from another thread.
@@ -167,16 +157,10 @@ fn callback_query(line: str, state: str) -> Option<str> {
     if same { Option.Some(query) } else { Option.None }
 }
 
-/// The first value of this name, decoded. Nothing when it is absent or has no `=`.
+/// The first value of this name, decoded. Nothing when the query cannot be read.
 fn parameter(query: str, name: str) -> Option<str> {
-    for pair in query.split("&") {
-        let equals = try { pair.find("=")? } catch { std.NotFound {} => pair.len() }
-        if percent_decode(pair[0..equals], true) == name {
-            if equals == pair.len() { return .None }
-            return .Some(percent_decode(pair[equals + 1..], true))
-        }
-    }
-    .None
+    let value: Option<str> = try std.url.query_param(query, name)
+    value
 }
 
 fn page(text: str) -> str {

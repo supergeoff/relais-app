@@ -8,11 +8,11 @@ priv const PROOFS: str = "docs/blood/preuves.md"
 priv const COUNTS: [(str, u64); 3] = [("relay", 380), ("app", 280), ("outils", 6)]
 
 /// Files that are not Blood and stay.
-priv const KEPT: [str; 6] = ["app/AndroidManifest.xml", "LICENSE", "README.md", ".gitignore", "mise.toml", "package.lock"]
+priv const KEPT: [str; 7] = ["AGENTS.md", "app/AndroidManifest.xml", "LICENSE", "README.md", ".gitignore", "mise.toml", "package.lock"]
 /// The folders that keep other files, and what these may be.
 priv const FOLDERS: [(str, str); 6] = [
     ("app/res/", ".xml .ttf .pcm"), ("docs/", ".md .html"), ("design/", ".bleed"), ("licenses/", ".txt .md"),
-    ("link/testdata/", ".txt"), (".github/workflows/", ".yml"),
+    ("link/testdata/", ".txt"), (".github/", ".yml .toml"),
 ]
 /// The day with the badge over Robolectric.
 priv const DAY: [str; 2] = ["fini RoboJourney.day\n", "fini RoboBadge.journey\n"]
@@ -193,6 +193,7 @@ test "the two ways of an inventory to describe a behaviour" {
 test "only the listed files may not be Blood" {
     assert !stray("app/res/raw/open.pcm")
     assert !stray("core/home.blood")
+    for path in ["AGENTS.md", ".github/blood-accepted.toml", ".github/workflows/release.yml"] { assert !stray(path) }
     assert !stray("design/relais-app.bleed")
     for path in ["docs/Old.kt", "LICENSE.sh", "app/res/Old.java", "fakes/run.sh", "host/a.c"] { assert stray(path) }
     assert stray("scripts/apk.sh")

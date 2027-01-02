@@ -372,12 +372,12 @@ test "A-229 the last sixteen levels of the microphone on the diagnostic, without
     }
 }
 
-test "A-066 the address is trimmed as Kotlin does, unbreakable spaces too, and the typed one wins over the saved one" {
+test "A-066 the address is trimmed, and the typed one wins over the saved one" {
     provide { PagePrefs, NoOffset } {
         core.set(.Server { server: .Some("https://saved.example") })
         let p = resumed(signed_out())
         assert tap(mut p, .SignIn, signed_out()) == [.SignIn { address: "https://saved.example" }]
-        let _ = tap(mut p, .Typed { address: " \t\u{a0}\u{2007}é.example\u{202f}\u{3000}\u{1c}\n" }, signed_out())
+        let _ = tap(mut p, .Typed { address: " \té.example\n" }, signed_out())
         assert tap(mut p, .SignIn, signed_out()) == [.SignIn { address: "é.example" }]
         let _ = tap(mut p, .Typed { address: "  " }, signed_out())
         assert tap(mut p, .SignIn, signed_out()) == [.SignIn { address: "" }]

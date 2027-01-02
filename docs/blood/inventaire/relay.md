@@ -107,7 +107,7 @@ R-085. `revoke` : révoque une session hors stockage, sans la renouveler — acc
 ## 6. Connexion au compte, PKCE (account/SignIn.kt)
 
 R-086. Adresse acceptée : HTTPS, ou HTTP vers `127.0.0.1` seulement (`localhost` refusé) ; ni identifiants, ni `?`, ni `#` ; sinon BAD_ADDRESS — account/SignIn.kt:87-95 ; T:account/SignInTest.kt:186
-R-087. Adresse normalisée par HttpUrl, barres obliques finales retirées, préfixe de chemin gardé — account/SignIn.kt:94
+R-087. Adresse normalisée par `std.url`, barres obliques finales retirées, préfixe de chemin gardé — account/SignIn.kt:94
 R-088. Écoute locale : 127.0.0.1, port éphémère, file de 8 ; redirect `http://127.0.0.1:{port}/callback` — account/SignIn.kt:58-60
 R-089. verifier et state : 32 octets aléatoires sûrs, base64url sans bourrage (43 caractères) ; challenge = base64url(SHA-256(verifier)) — account/SignIn.kt:61,83-85
 R-090. POST `/api/v1/auths/sessions/requests` `{name, redirect_uri, state, code_challenge}` ; lit `session_id`, qui doit être un UUID, sinon ServerError(200) — account/SignIn.kt:62-75 ; T:account/SignInTest.kt:195
@@ -129,7 +129,7 @@ R-103. L'écoute est fermée à la fin de `await`, réussie ou non — account/S
 
 R-104. Chaque requête porte `Authorization: Bearer` ; réponse ≠ 200 → ServerError(code) ; JSON illisible → ServerError(200) — webui/WebUi.kt:105-117
 R-105. Un 401 de l'API n'entraîne ni renouvellement ni SessionExpired : c'est aussi la réponse d'un chat inexistant — webui/WebUi.kt:87-89,111
-R-106. Identifiants de chemin encodés par URLEncoder (espace → `+`) — webui/WebUi.kt:177
+R-106. Identifiants de chemin encodés en pourcentages (espace → `%20`) — webui/WebUi.kt:177
 R-107. GET `/api/config` ; GET `/api/v1/users/user/settings` (clé `ui`) ; GET `/api/models` (clé `data`, par `id`) ; GET `/api/v1/auths/` — webui/WebUi.kt:179-185,488
 R-108. Échec « passager » : pas de réponse, ou code ≥ 500 — webui/WebUi.kt:175
 R-109. Écriture idempotente (`delivered`) : après échec passager, relecture ; si absente, même corps renvoyé une fois ; relecture impossible → rien de renvoyé — webui/WebUi.kt:123-146 ; T:webui/WebUiTest.kt:479
@@ -187,7 +187,7 @@ R-157. Appel sans résultat en pending, queued ou requires_approval, ou nommé a
 R-158. `done` + appel `incomplete` → Cancelled ; appel en cours ou non `done` → Working ; sinon Completed — webui/History.kt:71-74
 R-159. Appels rejected, cancelled, failed : ignorés — webui/History.kt:54,65
 R-160. Texte visible : messages de `output` joints par saut de ligne, sinon `content` sans blocs `<details>` (casse ignorée), rogné — webui/History.kt:78-88
-R-161. Contexte vocal : 100 derniers messages, 32 000 caractères par message, 64 000 au total, les plus récents d'abord servis — webui/History.kt:90-104 ; T:webui/HistoryTest.kt:144
+R-161. Contexte vocal : 100 derniers messages, 32 000 octets par message, 64 000 au total, les plus récents d'abord servis — webui/History.kt:90-104 ; T:webui/HistoryTest.kt:144
 R-162. Libellés envoyés à la voix, en anglais : `[Chat model; message_id=…; state=…]` ou `[Historical voice transcript, not current task status; …]` ; contenu seulement si completed — webui/History.kt:106-122
 R-163. Cancelled est présenté comme `completed` à la voix — webui/History.kt:117-118
 R-164. Plusieurs modèles : plus d'une entrée non vide dans chat.models, même répétée — webui/History.kt:125-126 ; T:webui/HistoryTest.kt:77
@@ -265,7 +265,7 @@ R-226. bridge.ping toutes les 10 s ; sans pong depuis plus de 45 s → perte NET
 R-227. Une seule réponse à la fois ; la suivante attend la fin du son, des prises et des transcriptions en cours — call/Call.kt:567-579 ; T:call/CallTest.kt:280,481,513
 R-228. Répondre : faux si l'item n'a pas été entendu par cet appel ; deux demandes pour un item n'en envoient qu'une ; la plus récente remplace les anciennes — call/Call.kt:261-279
 R-229. Contexte renvoyé juste avant une réponse s'il a changé ; mêmes bornes 100 / 32 000 / 64 000 — call/Call.kt:582-592
-R-230. Résultat délégué : réponse coupée à 100 000 caractères, envoyé une fois par call_id ; il retire les annonces en attente — call/Call.kt:289-297
+R-230. Résultat délégué : réponse coupée à 100 000 octets, envoyé une fois par call_id ; il retire les annonces en attente — call/Call.kt:289-297
 R-231. Couper (`mute`) ne prévient pas le serveur ; un second mute de la même réponse garde la première position — call/Call.kt:306-311
 R-232. Interrompre : response.cancel de la réponse en cours, ou dès sa création ; son ensuite ignoré — call/Call.kt:317-347,668-671,679
 R-233. Interrompre moins de 1 s après un mute : truncate par item avec audio_end_ms = échantillons × 1000 / 24000, borné au son reçu — call/Call.kt:91,326-338
@@ -460,7 +460,9 @@ B-15. Attente de 5 s dépassée (`bounded`) : l'action n'est pas annulée. La qu
 B-16. Question avec `allow_other:false` et sans option : aucune réponse possible depuis le badge. Au-delà de 12 options, les suivantes ne se choisissent qu'à la voix — Alerts.kt:616,658,690-699.
 B-17. Les coupes par `take(n)` peuvent séparer une paire de substitution (emoji) — webui/WebUi.kt:732 ; webui/History.kt:90-104 ; call/Call.kt:289-297.
 
-## (b) API JVM, OkHttp et coroutines dont dépend le portage
+## (b) API JVM, OkHttp et coroutines de l'original
+
+Cette section décrit l'original et n'oblige à rien.
 
 L-01. Un seul fil logique : chaque classe (Phone, Alerts, Call, Conversation) a une file illimitée et une coroutine propriétaire ; les hôtes lancent tout sur `Dispatchers.Default.limitedParallelism(1)` (mac/src/main/kotlin/relay/mac/Run.kt:96, app/src/main/java/top/supergeoff/relais/App.kt:45). Une boucle d'événements unique convient ; l'ordre de dépôt doit être gardé.
 L-02. `CoroutineStart.UNDISPATCHED` : endTake est déposé avant tout `start` suivant (Phone.kt:580,816). À reproduire par un appel synchrone.

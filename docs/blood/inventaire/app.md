@@ -91,7 +91,7 @@ Code de la version 2.3. Fichiers Kotlin cités par leur nom : dans `app/src/main
 - **A-072** Erreur : « La session n'a pas pu être enregistrée sur ce téléphone. Recommence. » — `Engine.kt:655`
 - **A-073** Erreur : « Le serveur ne répond pas. Réessaie plus tard. » — `Engine.kt:657`
 - **A-074** Erreur : « Le serveur a répondu de façon inattendue (HTTP <code>). » — `Engine.kt:658`
-- **A-075** Erreur : « Erreur inattendue (<classe Java>). » : le nom de classe Kotlin est visible, donc à reproduire ou à décider — `Engine.kt:660`
+- **A-075** Erreur : « La connexion a échoué. Recommence. » pour une erreur interne — `Engine.kt:660`
 - **A-076** Après connexion, l'ancienne session est révoquée et les notifications sont effacées — `Engine.kt:495-498`
 - **A-077** Un autre serveur, ou un autre nom de compte, efface `model` et `alertsSeen` — `Engine.kt:501-506, Engine.kt:529-534`
 - **A-078** Tant que le compte n'est pas confirmé par son nom, `alertsSeen` n'est ni lu ni écrit — `Engine.kt:193-203, Engine.kt:511`

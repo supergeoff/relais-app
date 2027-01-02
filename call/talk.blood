@@ -1253,7 +1253,7 @@ fn Talk.keep(mut t: Talk, turn: u64, voice: u64) {
 fn Talk.reply(mut t: Talk, turn: u64, voice: u64, status: str, mut out: Vec<Effect>) {
     let v = t.voice_at(voice)
     let text = joined(t.voices[v])
-    if call.trimmed(text).is_empty() {
+    if std.text.trim(text).is_empty() {
         if t.voices[v].interrupted {
             t.end(turn, .Some(.Replaced), mut out)
         } else {

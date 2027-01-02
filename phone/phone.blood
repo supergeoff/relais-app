@@ -83,10 +83,8 @@ priv const NO_NEWS_MS: i64 = 180000
 priv const JUST_ANSWERED_MS: i64 = 15000
 /// Five minutes of PCM 16 bit mono at 24 kHz.
 priv const HELD_LIMIT: u64 = 5 * 60 * 48000
-/// The first and last seconds of the dates of the original, years -999999999 to 999999999.
-priv const FIRST_DATE_S: i64 = -31557014135596800
-priv const LAST_DATE_S: i64 = 31556889832780799
-priv const ZONE_LIMIT_S: i64 = 9000000000
+/// The dates of the server are kept within these seconds, about 285 years around 1970.
+priv const DATE_LIMIT_S: i64 = 9000000000
 /// The numbers of the jobs and delays: below `OWN` those of the call, then of the phone, then of the alerts.
 /// The conversation numbers its own delays above those.
 priv const OWN: u64 = 1u64 << 60
@@ -1322,17 +1320,15 @@ fn Phone.refresh(mut p: Phone, now: net.Now, mut out: Vec<Effect>) needs { Aroun
 fn Phone.refreshed(mut p: Phone, read: u64, move chats: Option<Vec<webui.ChatSummary>>, move chat: Option<std.json.Value>, now: net.Now, mut out: Vec<Effect>) needs { Around } {
     // Only the last read started counts.
     if read != p.reads { return }
-    // A date that cannot be written fails the whole list: the old one stays.
-    if chats is .Some(found) && found.all({ s => s.updated_at >= FIRST_DATE_S && s.updated_at <= LAST_DATE_S }) {
+    if chats is .Some(found) {
         let items: Vec<link.Conversation> = []
         let offset = net.Time.offset_s(now.wall_ms)
         for summary in found {
-            // The zone is only asked about dates that its clock can hold.
-            let zoned_ms = std.num.min(std.num.max(summary.updated_at, -ZONE_LIMIT_S), ZONE_LIMIT_S) * 1000
+            let updated_ms = std.num.min(std.num.max(summary.updated_at, -DATE_LIMIT_S), DATE_LIMIT_S) * 1000
             items.push(link.Conversation {
                 id: summary.id.clone(),
                 title: titled(.Some(summary.title.clone())),
-                when: when_label_s(summary.updated_at, net.Time.offset_s(zoned_ms), now.wall_ms, offset),
+                when: when_label(updated_ms, net.Time.offset_s(updated_ms), now.wall_ms, offset),
             })
         }
         p.list = move items
