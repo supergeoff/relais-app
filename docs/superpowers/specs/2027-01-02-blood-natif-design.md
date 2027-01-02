@@ -1,6 +1,6 @@
 # RELAIS en Blood natif : retirer l'imitation de Kotlin
 
-Statut : proposé, en attente d'accord.
+Statut : approuvé le 2 janvier 2027.
 
 ## But
 
@@ -56,6 +56,12 @@ Les commentaires qui n'expliquent le code que par l'original sont réécrits dan
 - Un titre illisible est remplacé par le début de la question, comme aujourd'hui.
 - Des arguments mal formés pendant un appel vocal coupent déjà l'appel. Cela arrivera aussi pour les écritures que seul kotlinx acceptait, comme un saut de ligne brut dans un texte.
 - Avant de toucher à `link`, la façon dont le firmware écrit son JSON est lue dans `relais-esp`. S'il produit autre chose que du JSON standard, cette partie du lot est abandonnée.
+
+Constats faits pendant la réalisation :
+
+- Le firmware écrit son JSON avec `std.json.encode` (`badge/wire.blood`), donc la lecture stricte lui convient.
+- Une question `ask_user` dont les arguments ne sont pas du JSON standard, par exemple avec `True` ou `None` à la façon de Python, n'est plus lue. Le badge ne l'annonce donc plus, alors qu'il l'annonçait auparavant.
+- Une adresse de serveur tapée avec une espace insécable est refusée.
 
 **Adresse.** `account/address.blood` utilise `std.url.parse`, puis refuse tout ce qui n'est pas HTTPS ou HTTP vers `127.0.0.1`, ainsi qu'un utilisateur, un `?` ou un `#`. La barre finale est retirée. L'adresse n'est lue qu'à la connexion, donc une session déjà enregistrée n'est pas touchée. `https://exemple.fr:+80` et les adresses IPv4 écrites en IPv6 ne reçoivent plus de traitement particulier. `percent_decode`, qu'utilise aussi `account/sign_in.blood`, est remplacé par les fonctions de `std.url`.
 
