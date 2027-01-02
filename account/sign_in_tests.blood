@@ -248,13 +248,6 @@ test "R-093 R-103 a broken listener ends the wait" {
     }
 }
 
-test "R-086 R-087 an IPv4-mapped address and a signed port are read as OkHttp does" {
-    assert server_address("https://[::ffff:127.0.0.1]") == .Some("https://127.0.0.1")
-    assert server_address("http://[::ffff:127.0.0.1]:8080") == .Some("http://127.0.0.1:8080")
-    assert server_address("https://c.com:+80") == .Some("https://c.com:80")
-    assert server_address("https://c.com:-80") == .None
-}
-
 test "R-086 only HTTPS or the loopback address is accepted" {
     for address in ["http://example.com", "http://localhost:3000", "ftp://x", "https://u:p@example.com", "https://example.com?a=1", "https://example.com?", "https://example.com/#", "nothing", "https://", "https://exa mple.com", "https://example.com:0", "https://example.com:99999", "https://a..b", "https://%5B", "https://%5Bé", "https://[::1"] {
         assert server_address(address) == .None
@@ -265,7 +258,7 @@ test "R-086 only HTTPS or the loopback address is accepted" {
     }
 }
 
-test "R-087 the address is normalized as HttpUrl does it" {
+test "R-087 the address is normalized" {
     assert server_address("  HTTPS://Example.COM:443/  ") == .Some("https://example.com")
     assert server_address("https://example.com:8443/Open/WebUI///") == .Some("https://example.com:8443/Open/WebUI")
     assert server_address("https:example.com") == .Some("https://example.com")

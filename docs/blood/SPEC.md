@@ -4,7 +4,7 @@ Point de départ : la version 2.3.
 
 ## But
 
-`main` contient l'application Android RELAIS écrite en Blood. Son comportement est celui de la version 2.3, aux écarts et aux corrections près listés ici.
+`main` contient l'application Android RELAIS écrite en Blood. Ses fonctions sont celles de la version 2.3, aux écarts et aux corrections près listés ici. Il est écrit de façon native en Blood : il n'imite ni Kotlin, ni Java, ni OkHttp.
 
 ## Périmètre
 
@@ -27,8 +27,8 @@ Les inventaires font partie de cette spécification. Chaque ligne numérotée es
 | [`inventaire/app.md`](inventaire/app.md) | A-001 à A-280 | 280 |
 | [`inventaire/outils.md`](inventaire/outils.md) | O-001 à O-006 | 6 |
 
-- Quand l'inventaire et le code de l'original se contredisent, le code fait foi, et l'inventaire est corrigé avec la preuve.
-- Quand la JVM et Android diffèrent (expressions régulières, Unicode), Android fait foi.
+- L'inventaire fait foi. Les renvois au code de l'original disent seulement d'où vient un comportement.
+- Pour le texte, Unicode, JSON, les adresses et les nombres, la bibliothèque standard de Blood fait foi.
 - Les bugs B-01 à B-17 de `relay.md` et 1 à 7 de `app.md` ne sont plus reproduits depuis la version 2.4. Quand un inventaire décrit l'un d'eux, le tableau des corrections fait foi.
 - Un comportement interne qui n'existe que par Kotlin ou OkHttp (sections « API » des inventaires) se juge à son effet visible.
 
@@ -43,9 +43,19 @@ La mise à jour depuis la version 2.3 garde la session, les réglages et le badg
 | E-01 | HTTPS et WSS utilisent TLS 1.3 seulement. Le serveur doit l'accepter. |
 | E-02 | L'APK ne contient que l'architecture arm64. |
 | E-03 | Les WebSocket ne proposent pas la compression `permessage-deflate`. |
-| E-04 | Le nom de classe des messages « Erreur inattendue (…) » vient d'une table et peut différer dans un cas rare. |
+| E-04 | Une erreur interne de connexion dit « La connexion a échoué. Recommence. », sans nom de classe. |
 | E-05 | Les écrans sont dessinés par le paquet `ui` de Blood avec Vulkan. Les textes, l'ordre, les couleurs, les dimensions, la police et les actions sont identiques. Le lissage du texte, l'ombre, la forme de l'interrupteur, l'effet de défilement et les animations peuvent différer. |
-| E-06 | Les en-têtes HTTP automatiques d'OkHttp autres que `User-Agent` peuvent différer. |
+| E-06 | Les en-têtes HTTP automatiques d'OkHttp peuvent différer, et `User-Agent` est `RELAIS`. |
+
+### Écarts voulus par le passage au Blood natif
+
+| N° | Écart |
+| --- | --- |
+| E-07 | Un texte qui n'est pas du JSON standard n'est pas lu. Une autorisation montre alors ses arguments bruts, une question n'est pas annoncée au badge, et un titre est remplacé par le début de la question. |
+| E-08 | Les limites de 100, 32 000, 64 000 et 100 000 se comptent en octets. |
+| E-09 | Seuls les blancs ASCII sont retirés au bord d'un texte. |
+| E-10 | Une date impossible donnée par le serveur est ramenée dans les limites du téléphone, au lieu de faire garder l'ancienne liste. |
+| E-11 | L'adresse du serveur est normalisée par la règle WHATWG de `std.url`. |
 
 ## Corrections de la version 2.4
 

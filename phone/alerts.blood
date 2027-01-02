@@ -621,7 +621,7 @@ priv fn advance(a: Alerts, list: Vec<webui.ChatSummary>, time: i64) needs { Seen
     let to = time
     for summary in list {
         if a.settling.contains(summary.id) || a.due.contains(summary.id.clone()) || a.answering.contains(summary.id.clone()) {
-            to = std.num.min(to, std.i64.wrapping_sub(summary.updated_at, 1))
+            to = std.num.min(to, summary.updated_at.saturating_sub(1))
         }
     }
     Seen.set(std.num.max(Seen.get() ?? to, to))
@@ -705,8 +705,8 @@ priv fn took_long(chat: std.json.Value, updated_at: i64) -> bool {
         let .Some(time) = account.long(message, "timestamp") else { return false }
         // Seconds, or milliseconds as the web page writes them.
         let asked = if time > 100000000000 { time / 1000 } else { time }
-        // Wraps as the original does: these are numbers of the server.
-        return std.i64.wrapping_sub(updated_at, asked) > LONG_ANSWER
+        // These are numbers of the server: they may be anything.
+        return updated_at.saturating_sub(asked) > LONG_ANSWER
     }
     false
 }
@@ -1085,7 +1085,7 @@ priv fn dictate(mut a: Alerts, ticket: u64, id: str, question: i64, text: Option
     }
     received(mut a, i)
     let said = text.clone() ?? ""
-    if phone.trim_blank(said).is_empty() { return .Said { outcome: .Some(.NotUnderstood) } }
+    if std.text.trim(said).is_empty() { return .Said { outcome: .Some(.NotUnderstood) } }
     let .Some(picked) = heard(list[question.to_u64()], said) else { return .Said { outcome: .Some(.Choose) } }
     answer(mut a, i, list, picked.clone(), .Some(ticket), number, mut out)
 }
@@ -1106,7 +1106,7 @@ priv fn heard(question: webui.Question, text: str) -> Option<webui.Answer> {
         }
     }
     if chosen.is_none() {
-        if question.other { return .Some(.Other { text: phone.trim_blank(text) }) }
+        if question.other { return .Some(.Other { text: std.text.trim(text) }) }
         let named: Vec<u64> = []
         for i in 0..labels.len() {
             if !labels[i].is_empty() && " $said ".contains(" ${labels[i]} ") { named.push(i) }

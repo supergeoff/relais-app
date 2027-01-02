@@ -167,16 +167,9 @@ fn callback_query(line: str, state: str) -> Option<str> {
     if same { Option.Some(query) } else { Option.None }
 }
 
-/// The first value of this name, decoded. Nothing when it is absent or has no `=`.
+/// The first value of this name, decoded. Nothing when the query cannot be read.
 fn parameter(query: str, name: str) -> Option<str> {
-    for pair in query.split("&") {
-        let equals = try { pair.find("=")? } catch { std.NotFound {} => pair.len() }
-        if percent_decode(pair[0..equals], true) == name {
-            if equals == pair.len() { return .None }
-            return .Some(percent_decode(pair[equals + 1..], true))
-        }
-    }
-    .None
+    if (try std.url.query_param(query, name)) is .Ok(value) { .Some(value) } else { .None }
 }
 
 fn page(text: str) -> str {

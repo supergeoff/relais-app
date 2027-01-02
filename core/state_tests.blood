@@ -119,7 +119,7 @@ test "A-249 why a sign-in failed" {
     assert sign_in_error(.NotSaved) == "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
     assert sign_in_error(.Net { problem: .Unreachable { unsent: true } }) == "Le serveur ne répond pas. Réessaie plus tard."
     assert sign_in_error(.Net { problem: .Server { status: 502 } }) == "Le serveur a répondu de façon inattendue (HTTP 502)."
-    assert sign_in_error(.Net { problem: .Broken }) == "Erreur inattendue (Broken)."
+    assert sign_in_error(.Net { problem: .Broken }) == "La connexion a échoué. Recommence."
 }
 
 test "A-119 A-120 A-121 A-122 an alert says what it waits for, and its chat names it" {

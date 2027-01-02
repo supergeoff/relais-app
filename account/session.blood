@@ -94,7 +94,7 @@ pub layer account.Session.Live: account.Session needs { account.Store, net.Http,
     }
 
     fn ends_at() -> Option<i64> {
-        // A store that cannot be read gives no date, as in the original.
+        // A store that cannot be read gives no date.
         try {
             let stored = account.Store.load()?
             Option.Some(stored?.expires_at)

@@ -140,6 +140,7 @@ pub fn sign_in_rings(last: Option<Account>, now: Account) -> bool {
     let .Some(before) = last else { return false }
     now is .Expired && before is .In
 }
+priv const SIGN_IN_FAILED: str = "La connexion a échoué. Recommence."
 /// Why a sign-in failed, as said to the user.
 pub fn sign_in_error(failure: account.SignInFailed) -> str {
     match failure {
@@ -147,14 +148,13 @@ pub fn sign_in_error(failure: account.SignInFailed) -> str {
         .Refused => "La connexion a été refusée. Recommence."
         .TimedOut => "Aucune approbation reçue en 10 minutes. Recommence."
         .NotSaved => "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
-        // A cancelled sign-in is never shown.
-        .Cancelled => "Erreur inattendue (Cancelled)."
         .Net { problem } => match problem {
             .Unreachable { .. } => "Le serveur ne répond pas. Réessaie plus tard."
             .Server { status } => "Le serveur a répondu de façon inattendue (HTTP $status)."
-            .SessionExpired => "Erreur inattendue (SessionExpired)."
-            .Broken => "Erreur inattendue (Broken)."
+            .SessionExpired | .Broken => SIGN_IN_FAILED
         }
+        // A cancelled sign-in is never shown.
+        .Cancelled => SIGN_IN_FAILED
     }
 }
 /// An update stops the app: the service is then started again, as at boot.

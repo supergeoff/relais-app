@@ -1,8 +1,6 @@
 /// The voice link over its WebSocket, in a task of its own.
 namespace call
 
-/// The server already knows this `User-Agent`, which OkHttp 5.3.2 sends.
-priv const USER_AGENT: str = "okhttp/5.3.2"
 priv const PATH: str = "/api/v1/audio/realtime"
 /// Each address has 10 s to connect, and the whole opening 25 s. `http.WsConn.connect` has one limit for both:
 /// a server that does not answer would end the call instead of being tried again.
@@ -11,7 +9,7 @@ priv const OPENING_MS: u64 = 25000
 priv const WRITE_MS: u64 = 10000
 /// How long a read waits before the commands are looked at again.
 priv const READ_MS: u64 = 10
-/// A block of sound may be large, and the original set no limit.
+/// A block of sound may be large.
 priv const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
 
 fn after_ms(ms: u64) -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), ms) }
@@ -94,7 +92,7 @@ pub fn open(url: str) -> http.WsConn
     let random = drawn(16)?
     for i in 0..16 { nonce[i] = random[i] }
     let client = try {
-        http.WsClient.connect(host, parsed.target, nonce, [("User-Agent", USER_AGENT)], .None, limits)?
+        http.WsClient.connect(host, parsed.target, nonce, [("User-Agent", net.USER_AGENT)], .None, limits)?
     } catch { e => fail http.WsConnError.Protocol(e) }
     let fd = dial(parsed)?
     let socket = if secure { secured(move fd, parsed.host, deadline)? } else {

@@ -283,7 +283,7 @@ priv fn Relay.handle(mut r: Relay, move event: RelayEvent, now: net.Now, mut out
             r.publish()
         }
         .SignInRefused { attempt, failure } => if attempt == r.attempt() {
-            r.sign_in_error = .Some(said(failure))
+            r.sign_in_error = .Some(core.sign_in_error(failure))
             r.waiting = .None
             r.publish()
         }
@@ -569,11 +569,7 @@ priv fn Relay.to_phone(mut r: Relay, generation: u64, move event: phone.Event, n
 
 priv fn step_phone(mut c: Current, move event: phone.Event, reads: bool, writes: bool, now: net.Now, mut effects: Vec<phone.Effect>)
     needs { RelayAround } {
-    // The number of the server may be no date; then the end is not known, as `Instant` has it in the original.
-    let ends: Option<i64> = match c.access_ends_s {
-        .Some(s) => if s >= -31557014167219200 && s <= 31556889864403199 { .Some(s.saturating_mul(1000)) } else { .None }
-        .None => .None
-    }
+    let ends: Option<i64> = if c.access_ends_s is .Some(s) { .Some(s.saturating_mul(1000)) } else { .None }
     provide { app.Looks(reads, writes), app.PhoneSettings(idle_ms(), ends) } {
         c.phone.step(move event, now, mut effects)
     }
@@ -688,24 +684,6 @@ priv fn Relay.check(mut r: Relay, mut out: Vec<RelayEffect>) {
         r.restart(mut out)
     } else {
         out.push(.Work { generation: following.generation, work: .CheckLive { run: following.run } })
-    }
-}
-
-priv fn said(failure: account.SignInFailed) -> str {
-    match failure {
-        .BadAddress => "Adresse refusée : elle doit commencer par https://"
-        .Refused => "La connexion a été refusée. Recommence."
-        .TimedOut => "Aucune approbation reçue en 10 minutes. Recommence."
-        .NotSaved => "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."
-        // The task of a cancelled sign-in says nothing.
-        .Cancelled => "Erreur inattendue (CancellationException)."
-        .Net { problem } => match problem {
-            .Unreachable { .. } => "Le serveur ne répond pas. Réessaie plus tard."
-            .Server { status } => "Le serveur a répondu de façon inattendue (HTTP $status)."
-            // The classes that the original showed for a local failure.
-            .SessionExpired => "Erreur inattendue (SessionExpired)."
-            .Broken => "Erreur inattendue (IOException)."
-        }
     }
 }
 
