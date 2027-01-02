@@ -222,14 +222,15 @@ pub fn visible_text(message: Option<std.json.Value>) -> str {
         for piece in objects(field(item, "content")) {
             if text_at(piece, "text") is .Some(s) { part.push(s) }
         }
-        if !trimmed(part).is_empty() { parts.push(part) }
+        if !std.text.trim(part).is_empty() { parts.push(part) }
     }
     let output = std.text.join(parts, "\n")
     if !output.is_empty() { return output }
-    trimmed(without_details(text_at(m, "content") ?? ""))
+    std.text.trim(without_details(text_at(m, "content") ?? ""))
 }
 
 const MAX_LINES: u64 = 100
+/// In bytes, as the total.
 const MAX_LINE: u64 = 32_000
 const MAX_TOTAL: u64 = 64_000
 
@@ -242,8 +243,9 @@ pub fn voice_context(branch: Vec<std.json.Value>) -> Vec<Line> {
         let m = branch[branch.len() - 1 - i].clone()
         let role = text_at(m, "role") ?? ""
         if (role != "user" && role != "assistant") || budget == 0 { continue }
-        let content = taken(line(role, m), std.num.min(MAX_LINE, budget))
-        budget -= utf16_len(content)
+        let whole = line(role, m)
+        let content: str = whole[0..whole.floor_char_boundary(std.num.min(MAX_LINE, budget))].clone()
+        budget -= content.len()
         if !content.is_empty() { newest_first.push(Line { role, content }) }
     }
     let out: Vec<Line> = []
@@ -299,7 +301,7 @@ fn same_member(a: std.json.Value, b: std.json.Value, name: str) -> bool {
 pub fn has_several_models(chat: std.json.Value) -> bool {
     let count: u64 = 0
     for model in texts(field(field(chat, "chat"), "models")) {
-        if !trimmed(model).is_empty() { count += 1 }
+        if !std.text.trim(model).is_empty() { count += 1 }
     }
     count > 1
 }
@@ -414,15 +416,14 @@ fn ask_of(call: std.json.Value) -> Option<Ask> {
     let name = if named.is_empty() { "?" } else { named }
     let sent = field(call, "arguments")
     let written = sent.as_str()
-    let absent = sent is .Null || (written is .Some(s) && trimmed(s).is_empty())
+    let absent = sent is .Null || (written is .Some(s) && std.text.trim(s).is_empty())
     // No arguments only when there are none: what cannot be read is shown as it is.
     let arguments: Option<std.json.Value> = .None
     if absent {
         arguments = .Some(empty_object())
     } else {
         let read = match written {
-            // A permission shows each value as it was written.
-            .Some(s) => if name == "ask_user" { net.read_json(s) } else { net.read_json_shown(s) },
+            .Some(s) => net.read_json(s),
             .None => Option.Some(sent.clone()),
         }
         if read is .Some(value) {

@@ -770,25 +770,13 @@ test "R-322 forgetting the phone asks no response that waited" {
     }
 }
 
-test "R-320 R-323 a date that cannot be written keeps the old list, also after a new connection" {
+test "R-320 an impossible date of the server is listed with the others" {
     provide { Device.Fake } {
-        let r = linked()
-        lists_read(mut r, [summary("old", 100000)])
-        receive(mut r, .Awake { on: true })
-        r.badge.clear()
-        lists_read(mut r, [summary("new", 100000), summary("far", 1798027200000000000)])
-        assert r.badge.is_empty()
-        connect(mut r)
-        lists_read(mut r, [summary("far", 1798027200000000000)])
-        assert r.phone.list.len() == 1 && r.phone.list[0].id == "old"
-    }
-}
-
-test "R-320 a date too far for the clock of the zone is still listed" {
-    provide { Device.Fake } {
-        let r = linked()
-        lists_read(mut r, [summary("far", 10000000000000000)])
-        assert r.phone.list.len() == 1
+        for date in [10000000000000000i64, 1798027200000000000, std.i64.MAX, -10000000000000000, std.i64.MIN] {
+            let r = linked()
+            lists_read(mut r, [summary("usual", 100000), summary("far", date)])
+            assert r.phone.list.len() == 2 && r.phone.list[1].id == "far"
+        }
     }
 }
 
@@ -1389,24 +1377,6 @@ test "R-299 a conversation left still asks the response that waited" {
         a_response_waits(mut r)
         receive(mut r, .NewConversation)
         assert asked_to_respond(r) == 1
-    }
-}
-
-test "R-320 a date too far in the past keeps the old list" {
-    provide { Device.Fake } {
-        let r = linked()
-        lists_read(mut r, [summary("old", 100000)])
-        receive(mut r, .Awake { on: true })
-        lists_read(mut r, [summary("far", -1798027200000000000)])
-        assert r.phone.list[0].id == "old"
-    }
-}
-
-test "R-320 a date far in the past is still listed" {
-    provide { Device.Fake } {
-        let r = linked()
-        lists_read(mut r, [summary("far", -10000000000000000)])
-        assert r.phone.list.len() == 1
     }
 }
 

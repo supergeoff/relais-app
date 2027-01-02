@@ -443,7 +443,7 @@ test "R-222 segments are joined in the order of the microphone" {
     r.stopped("a")
     r.started("b")
     r.stopped("b")
-    r.transcribed("b", "  the second half\u{a0}")
+    r.transcribed("b", "  the second half\\n")
     let ticket = r.end()
     r.pass(1000)
     assert r.result_of(ticket) == .None
@@ -574,7 +574,7 @@ test "R-217 R-218 a take started during an open segment is held and the segment 
     assert r.result_of(second) == .Some(understood_as("second", "b"))
 }
 
-test "R-232 sound is base64 as the JVM reads it: padding may be left out, not written wrong" {
+test "R-232 sound is base64: padding may be left out, not written wrong" {
     // Missing padding, then whole padding.
     for (text, bytes) in [("", 0u64), ("AB", 1u64), ("ABC", 2u64), ("AA==", 1u64), ("AAA=", 2u64)] {
         let read: Result<Vec<u8>, std.NotFound> = try sound_of(text)

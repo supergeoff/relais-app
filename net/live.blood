@@ -1,10 +1,10 @@
 /// The layers of the running program, over the machine's network, clock and random source.
 namespace net
 
-/// The `User-Agent` of OkHttp 5.3.2, which the server already knows.
-const USER_AGENT: str = "okhttp/5.3.2"
+/// The name of the application in its requests.
+pub const USER_AGENT: str = "RELAIS"
 
-/// As in OkHttp, no limit: the body grows as it arrives, nothing is reserved ahead.
+/// No limit: the body grows as it arrives, nothing is reserved ahead.
 const MAX_REPLY_BYTES: u64 = std.u64.MAX
 
 /// One exchange: no redirect, no cookie, TLS 1.3 only. Cleartext goes to `127.0.0.1` only. The client around
@@ -29,7 +29,7 @@ pub layer net.Http.Live: net.Http needs { http.Client } {
     }
 }
 
-/// The settings of the one client of the program. As in OkHttp, five idle connections are kept for five minutes.
+/// The settings of the one client of the program. Five idle connections are kept for five minutes.
 pub fn client_config() -> http.ClientReactorConfig {
     http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 5, idle_pool_timeout_ms: 300_000 }
 }
@@ -67,21 +67,7 @@ fn never_left(error: http.ClientError) -> bool {
     }
 }
 
-/// The name of the desktop's time zone: `TZ`, then the target of `/etc/localtime`.
-pub fn local_zone() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("TZ") is .Some(name) {
-        if !name.is_empty() { return zone_name(name) }
-    }
-    try {
-        zone_name(std.sys.Fs.read_link("/etc/localtime")?)
-    } catch {
-        // A copied file has no name: Java then says UTC.
-        std.sys.IoError {} => "UTC",
-    }
-}
-
-/// The desktop clock. `name` is what `zone` answers, usually `local_zone()`. Its ticks stop while the
-/// machine sleeps: Android brings its own layer.
+/// The desktop clock, for the tests: Android brings its own layer. `name` is what `zone` answers.
 pub layer net.Time.Live(name: str): net.Time needs { std.sys.Clock } {
     fn now() -> Now {
         Now {
@@ -103,17 +89,6 @@ pub layer net.Time.Live(name: str): net.Time needs { std.sys.Clock } {
 
     fn zone() -> str {
         name.clone()
-    }
-}
-
-/// `Europe/Paris` from `:Europe/Paris` or from the path of its zone file.
-fn zone_name(text: str) -> str {
-    let marker = "zoneinfo/"
-    try {
-        let at = text.find(marker)?
-        text[at + marker.len()..].clone()
-    } catch {
-        std.NotFound {} => if text.starts_with(":") { text[1..].clone() } else { text.clone() },
     }
 }
 

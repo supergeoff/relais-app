@@ -518,7 +518,7 @@ priv fn act(mut a: ActivityState, mut wants: bool, move action: core.Action, now
             a.no_browser = false
             wants = true
             let address = if a.address is .Some(typed) { typed.clone() } else { core.Settings.read().server ?? "" }
-            out.push(.SignIn { address: trimmed(address) })
+            out.push(.SignIn { address: std.text.trim(address) })
             // The button says at once that it is working.
             show(mut a, mut wants, now, mut out)
         }
@@ -577,27 +577,4 @@ priv fn act(mut a: ActivityState, mut wants: bool, move action: core.Action, now
         .TryLink => out.push(.TryLink)
         .AppSettings => out.push(.Open { activity: a.id, target: .AppSettings })
     }
-}
-
-/// `String.trim` of Kotlin: its white space takes the unbreakable spaces too.
-priv fn trimmed(text: str) -> str {
-    let from: Option<u64> = .None
-    let to: u64 = 0
-    let at: u64 = 0
-    for c in text.chars() {
-        let code: u32 = c
-        let next: u64 = at + if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
-        if !is_space(code) {
-            if from.is_none() { from = .Some(at) }
-            to = next
-        }
-        at = next
-    }
-    let .Some(start) = from else { return "" }
-    text[start..to].clone()
-}
-
-priv fn is_space(c: u32) -> bool {
-    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
-        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
 }

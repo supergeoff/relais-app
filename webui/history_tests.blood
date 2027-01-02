@@ -92,7 +92,7 @@ test "R-155 the branch runs from the root to the current message and stops on a 
 test "R-164 a chat with several models is known before any writing" {
     assert has_several_models(json(r#"{"chat":{"models":["a","b"]}}"#))
     assert has_several_models(json(r#"{"chat":{"models":["a","a"]}}"#))
-    assert !has_several_models(json(r#"{"chat":{"models":["a",""," \u00a0",3]}}"#))
+    assert !has_several_models(json(r#"{"chat":{"models":["a",""," \t",3]}}"#))
     assert !has_several_models(json(r#"{"chat":{}}"#))
 }
 
@@ -149,7 +149,7 @@ fn repeated(piece: str, times: u64) -> str {
     out
 }
 
-test "R-161 the voice context is bounded in messages and in UTF-16 units" {
+test "R-161 the voice context is bounded in messages and in bytes" {
     let many: Vec<std.json.Value> = []
     for i in 1..=150 { many.push(said("$i")) }
     let kept = voice_context(many)
@@ -162,9 +162,9 @@ test "R-161 the voice context is bounded in messages and in UTF-16 units" {
     assert long[0].content == repeated("2", 32_000)
     assert long[1].content == repeated("3", 32_000)
 
-    // A pair of UTF-16 units is never cut.
-    let cut = voice_context([said("a${repeated("😀", 16_000)}")])
-    assert cut[0].content == "a${repeated("😀", 15_999)}"
+    // A character is never cut.
+    let cut = voice_context([said("a${repeated("😀", 8_000)}")])
+    assert cut[0].content == "a${repeated("😀", 7_999)}"
 }
 
 fn pending_of(messages: str, current: str, owner: str) -> Option<WaitingRequest> {
@@ -267,20 +267,9 @@ test "R-170 an unreadable or empty question is passed over and the search goes o
     }
 }
 
-test "R-169 R-171 arguments written as Python does, or with a raw line break, are read" {
-    let question = "{\"allow_other\":False,\"questions\":[{\"id\":\"q\",\"question\":\"Deux\nlignes\"}]}"
-    let .Some(request) = pending(asking("c", "pending", question, "ask_user")) else {
-        assert false
-        return
-    }
-    assert request.ask == .Questions { list: [Question { id: "q", header: "", text: "Deux\nlignes", options: [], other: true }] }
-    let permission = pending(asking("c", "pending", "{\"to\":\"a\nb\",\"ok\":True,\"cc\":None,\"n\":05}", "send_mail"))
-    assert arguments_of(permission) == "send_mail(to=a\nb, ok=True, cc=None, n=05)"
-}
-
-test "R-169 every bare word of a permission is shown as it was written" {
-    let written = "{\\\"path\\\":/etc/x,\\\"when\\\":2026-12-28,\\\"n\\\":NaN,\\\"ok\\\":True,\\\"m\\\":05}"
-    assert shown_as("\"$written\"") == "n(path=/etc/x, when=2026-12-28, n=NaN, ok=True, m=05)"
+test "R-169 a permission that is not JSON is shown as it was written" {
+    let written = "{\"to\":\"a\nb\",\"ok\":True,\"when\":2026-12-28}"
+    assert arguments_of(pending(asking("c", "pending", written, "send_mail"))) == "send_mail(arguments=$written)"
 }
 
 test "R-170 an unreadable question on the current message leaves an older request visible" {

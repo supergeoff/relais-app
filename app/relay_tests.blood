@@ -587,7 +587,7 @@ test "A-067 A-069 A-070 A-071 A-072 A-073 A-074 A-075 each failure of a sign-in 
             (.NotSaved, "La session n'a pas pu être enregistrée sur ce téléphone. Recommence."),
             (.Net { problem: .Unreachable { unsent: true } }, "Le serveur ne répond pas. Réessaie plus tard."),
             (.Net { problem: .Server { status: 502 } }, "Le serveur a répondu de façon inattendue (HTTP 502)."),
-            (.Net { problem: .Broken }, "Erreur inattendue (IOException)."),
+            (.Net { problem: .Broken }, "La connexion a échoué. Recommence."),
         ]
         let attempt: u64 = 0
         for case in cases {
@@ -1135,8 +1135,7 @@ priv fn renewed_when(soon: i64) needs { std.sys.Clock, std.sys.Random } {
         let (generation, link) = exchange(mut r, at, 1, mut out)
         step(mut r, .SpeakerIdle, mut out)
         let now_s = net.Time.now().wall_ms / 1000
-        let far = 31556889864403199 - now_s
-        for (left, renewed) in [(3600i64, false), (far, false), (1798027200000000000, false), (-1798027200000000000, false), (soon, true)] {
+        for (left, renewed) in [(3600i64, false), (1798027200000000000, false), (soon, true)] {
             step(mut r, .Opening { generation, access_ends_s: .Some(now_s + left) }, mut out)
             out.clear()
             r.receive(at, .Awake { on: true }, net.Time.now(), mut out)
@@ -1154,8 +1153,8 @@ priv fn renewed_when(soon: i64) needs { std.sys.Clock, std.sys.Random } {
 test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the end told at its opening" {
     provide { std.sys.Host } {
         renewed_when(100)
-        // Near the first date there is: its milliseconds do not fit.
-        renewed_when(-31557014167219200 + 1000000)
+        renewed_when(-3600)
+        renewed_when(-1798027200000000000)
     }
 }
 

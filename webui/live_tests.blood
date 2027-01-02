@@ -149,7 +149,7 @@ test "R-175 R-180 a ping is answered and no heartbeat is sent" {
 }
 
 test "R-177 a join answered without the account cuts" {
-    for answer in ["430[]", "430[null]", r#"430["x"]"#, "430[x]"] {
+    for answer in ["430[]", "430[null]", r#"430["x"]"#] {
         let (h, _) = started()
         frame(mut h, OPEN)
         given(mut h, "t")
@@ -214,7 +214,6 @@ test "R-182 R-183 R-184 R-185 each signal is translated" {
         ("chat:active", r#"{"active":"FALSE"}"#, "Change.Finished"),
         ("chat:completion", r#"{"done":true,"output":[]}"#, "Change.Finished"),
         ("chat:completion", r#"{"done":false,"output":null}"#, "Change.Output"),
-        ("chat:completion", r#"{"output":[],"usage":NaN}"#, "Change.Output"),
         ("chat:list", "{}", "Change.Finished"),
         ("chat:list", "null", "Change.Finished"),
         ("chat:list", r#"{"last_read_at":null}"#, "Change.Read"),

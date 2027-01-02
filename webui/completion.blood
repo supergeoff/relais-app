@@ -110,7 +110,7 @@ fn stop_tokens(stop: std.json.Value) -> Option<std.json.Value> {
         .List { .. } => tokens = texts(stop),
         .Str { value } => {
             if value.is_empty() { return .None }
-            for part in value.split(",") { tokens.push(trimmed(part)) }
+            for part in value.split(",") { tokens.push(std.text.trim(part)) }
         },
         _ => return .None,
     }
@@ -132,7 +132,7 @@ fn unescaped(token: str) -> str {
 
 fn is_raster_image(content_type: str) -> bool {
     let parts = content_type.split(";")
-    let kind = std.text.ascii_lower_str(trimmed(parts[0]))
+    let kind = std.text.ascii_lower_str(std.text.trim(parts[0]))
     kind.starts_with("image/") && kind != "image/svg+xml"
 }
 

@@ -1,8 +1,5 @@
-/// What the pages add to Stack UI: the fonts of the app and its launcher icon.
+/// What the pages add to Stack UI: the fonts of the app.
 namespace screens
-
-/// The background of the launcher icon, the same in both themes.
-pub const LAUNCHER_BACKGROUND: u32 = 0xFF0A0A0Au32
 
 /// Where the app must package the variable Figtree of `res/font/figtree_variable.ttf`: an APK asset,
 /// stored uncompressed.

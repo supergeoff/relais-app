@@ -42,7 +42,7 @@ test "R-150 R-153 the JSON of the system model, with any quote, else the questio
     provide { Server.Fake, Memory.Live("en-US") } {
         assert titled_as("{‘title’: ’Mer`}") == "\"Mer\""
         assert titled_as("{\"title\":\"L'été\"}") == "\"L'été\""
-        let question: str = "\"${taken(long_question(), 100)}\""
+        let question: str = "\"${long_question()[0..100]}\""
         for unreadable in ["} {", "{\"title\":\"  \"}", "", "no brace", "{\"title\":3}"] {
             assert titled_as(unreadable) == question
         }
@@ -53,7 +53,7 @@ test "R-150 without automatic title, or with one that fails, the question stands
     provide { Server.Fake, Memory.Live("en-US") } {
         untitled(r#"{"title":{"auto":false},"autoTags":false}"#, "")
         title("c", "m", "${repeated("a", 98)}éb😀 fin")
-        assert sent(POST_C, "chat.title") == "\"${repeated("a", 98)}éb\""
+        assert sent(POST_C, "chat.title") == "\"${repeated("a", 98)}é\""
         title("c", "m", "${repeated("a", 99)}😀")
         assert sent(POST_C, "chat.title") == "\"${repeated("a", 99)}\""
         assert Server.count(TITLE) == 0
@@ -87,13 +87,12 @@ test "R-151 R-154 a title chosen meanwhile is kept and every failure stays quiet
     }
 }
 
-test "R-153 the system model may write its JSON as Python does, or with a raw line break" {
+test "R-153 the system model may write its JSON with simple quotes" {
     provide { Server.Fake, Memory.Live("en-US") } {
-        assert titled_as("{'title': 'Ciel', 'emoji': None}") == "\"Ciel\""
-        assert titled_as("{\"title\": \"Deux\nlignes\"}") == r#""Deux\nlignes""#
+        assert titled_as("{'title': 'Ciel'}") == "\"Ciel\""
         untitled("{}", "{'title': 'Ciel'}")
-        on(TAGS, [wrote("{'tags': ['a', None, 'b\nc', True]}")])
+        on(TAGS, [wrote("{'tags': ['a', 'b c']}")])
         title("c", "m", "Why?")
-        assert Server.bodies(TAG) == [r#"{"name":"a"}"#, r#"{"name":"b\nc"}"#]
+        assert Server.bodies(TAG) == [r#"{"name":"a"}"#, r#"{"name":"b c"}"#]
     }
 }

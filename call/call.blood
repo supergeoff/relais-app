@@ -83,7 +83,7 @@ priv const MUTE_THEN_START: i64 = 1000
 priv const MAX_ANSWER: u64 = 100000
 priv const CONTEXT_LINES: u64 = 100
 priv const CONTEXT_LINE: u64 = 32000
-priv const CONTEXT_UNITS: u64 = 64000
+priv const CONTEXT_BYTES: u64 = 64000
 
 struct Segment {
     item_id: str
@@ -415,29 +415,13 @@ pub fn Call.respond(mut c: Call, last_item_id: str, now: net.Now, mut out: Vec<E
 /// Whether the call under way heard this item: a response can only be asked for then.
 pub fn Call.knows(c: Call, item_id: str) -> bool { c.connected && c.conn.heard.contains(item_id.clone()) }
 
-/// The first `units` UTF-16 code units of a text, without half a character.
-fn take_units(text: str, units: u64) -> str {
-    let out: str = ""
-    let used: u64 = 0
-    for c in text.chars() {
-        let size: u64 = if c >= 0x10000 { 2 } else { 1 }
-        if used + size > units { break }
-        out.push_char(c)
-        used += size
-    }
-    out
-}
-
-fn units_of(text: str) -> u64 {
-    let n: u64 = 0
-    for c in text.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
-    n
-}
+/// The first bytes of a text, `limit` at most, without half a character.
+fn clipped(text: str, limit: u64) -> str { text[0..text.floor_char_boundary(limit)].clone() }
 
 /// Answers `FunctionRequested`. The status is `completed`, `failed`, `cancelled` or `deferred`.
 pub fn Call.result(mut c: Call, call_id: str, status: str, answer: str, speak: bool, now: net.Now, mut out: Vec<Effect>) {
     if !c.connected || !c.conn.functions.remove(call_id.clone()) { return }
-    c.send(.Result { call_id: call_id.clone(), status: status.clone(), answer: take_units(answer, MAX_ANSWER) }, mut out)
+    c.send(.Result { call_id: call_id.clone(), status: status.clone(), answer: clipped(answer, MAX_ANSWER) }, mut out)
     // What announced the work under way is out of date.
     c.conn.queue.retain({ q => !(q is .Status { .. }) })
     if speak { c.conn.queue.push(.RespondResult { call_id: call_id.clone() }) }
@@ -693,14 +677,14 @@ fn Call.flush(mut c: Call, mut out: Vec<Effect>) {
 
 /// The voice knows the conversation only through this snapshot, within the server's bounds.
 fn Call.sync_context(mut c: Call, mut out: Vec<Effect>) {
-    let budget = CONTEXT_UNITS
+    let budget = CONTEXT_BYTES
     let lines: Vec<webui.Line> = []
     let first = c.context.len() - std.num.min(c.context.len(), CONTEXT_LINES)
     let i = c.context.len()
     while i > first {
         i -= 1
-        let content = take_units(c.context[i].content, std.num.min(CONTEXT_LINE, budget))
-        budget -= units_of(content)
+        let content = clipped(c.context[i].content, std.num.min(CONTEXT_LINE, budget))
+        budget -= content.len()
         if !content.is_empty() { lines.push(webui.Line { role: c.context[i].role.clone(), content }) }
     }
     lines.reverse()
@@ -765,28 +749,7 @@ fn Call.segment(mut c: Call, item_id: str, stopped: bool, transcript: Option<(st
     }
 }
 
-/// The white space that Kotlin's `trim` removes.
-fn is_space(c: u32) -> bool {
-    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
-        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
-}
-
-fn trimmed(text: str) -> str {
-    let out: str = ""
-    let pending: str = ""
-    for c in text.chars() {
-        if is_space(c) {
-            if !out.is_empty() { pending.push_char(c) }
-        } else {
-            out.push(pending)
-            pending = ""
-            out.push_char(c)
-        }
-    }
-    out
-}
-
-/// The bytes of the sound of one delta, read as `Base64.getDecoder()` reads it: padding may be left out, but
+/// The bytes of the sound of one delta, read as base64: padding may be left out, but
 /// when written it completes the last group of four and ends the text.
 fn sound_of(delta: str) -> Vec<u8> fails { std.NotFound } {
     // `.Lenient` stops at the first `=`, so what follows it is checked here.
@@ -829,7 +792,7 @@ fn Call.handle(mut c: Call, event: std.json.Value, now: net.Now, mut out: Vec<Ef
         || kind == "conversation.item.input_audio_transcription.failed" {
         let id = required(event, "item_id")?
         let failed = kind.ends_with("failed")
-        let text: str = if failed { "" } else { trimmed(required(event, "transcript")?) }
+        let text: str = if failed { "" } else { std.text.trim(required(event, "transcript")?) }
         let _ = c.conn.hearing.remove(id.clone())
         c.conn.late.retain({ l => l.item_id != id })
         c.release(now, mut out)
