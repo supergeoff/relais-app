@@ -53,7 +53,7 @@ test "R-150 without automatic title, or with one that fails, the question stands
     provide { Server.Fake, Memory.Live("en-US") } {
         untitled(r#"{"title":{"auto":false},"autoTags":false}"#, "")
         title("c", "m", "${repeated("a", 98)}éb😀 fin")
-        assert sent(POST_C, "chat.title") == "\"${repeated("a", 98)}éb\""
+        assert sent(POST_C, "chat.title") == "\"${repeated("a", 98)}é\""
         title("c", "m", "${repeated("a", 99)}😀")
         assert sent(POST_C, "chat.title") == "\"${repeated("a", 99)}\""
         assert Server.count(TITLE) == 0

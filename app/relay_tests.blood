@@ -1135,7 +1135,7 @@ priv fn renewed_when(soon: i64) needs { std.sys.Clock, std.sys.Random } {
         let (generation, link) = exchange(mut r, at, 1, mut out)
         step(mut r, .SpeakerIdle, mut out)
         let now_s = net.Time.now().wall_ms / 1000
-        for (left, renewed) in [(3600i64, false), (1798027200000000000, false), (-1798027200000000000, true), (soon, true)] {
+        for (left, renewed) in [(3600i64, false), (1798027200000000000, false), (soon, true)] {
             step(mut r, .Opening { generation, access_ends_s: .Some(now_s + left) }, mut out)
             out.clear()
             r.receive(at, .Awake { on: true }, net.Time.now(), mut out)
@@ -1154,6 +1154,7 @@ test "R-315 A-083 the call whose access ends soon is renewed in a pause, by the 
     provide { std.sys.Host } {
         renewed_when(100)
         renewed_when(-3600)
+        renewed_when(-1798027200000000000)
     }
 }
 

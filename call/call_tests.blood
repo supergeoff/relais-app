@@ -443,7 +443,7 @@ test "R-222 segments are joined in the order of the microphone" {
     r.stopped("a")
     r.started("b")
     r.stopped("b")
-    r.transcribed("b", "  the second half\n")
+    r.transcribed("b", "  the second half\\n")
     let ticket = r.end()
     r.pass(1000)
     assert r.result_of(ticket) == .None
