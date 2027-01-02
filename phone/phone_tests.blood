@@ -772,7 +772,7 @@ test "R-322 forgetting the phone asks no response that waited" {
 
 test "R-320 an impossible date of the server is listed with the others" {
     provide { Device.Fake } {
-        for date in [10000000000000000, 1798027200000000000, std.i64.MAX, -10000000000000000, std.i64.MIN] {
+        for date in [10000000000000000i64, 1798027200000000000, std.i64.MAX, -10000000000000000, std.i64.MIN] {
             let r = linked()
             lists_read(mut r, [summary("usual", 100000), summary("far", date)])
             assert r.phone.list.len() == 2 && r.phone.list[1].id == "far"
