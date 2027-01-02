@@ -2,7 +2,7 @@
 
 **But :** retirer le code qui imite Kotlin, en quatre lots testés séparément.
 
-**Spec :** `docs/superpowers/specs/2027-01-02-blood-natif-design.md`
+**Spec :** `docs/archive/specs/2027-01-02-blood-natif-design.md`
 
 **Exécution :** directe, dans une seule session. Chaque lot se termine par `blood check`, `blood lint` et `blood test`.
 
