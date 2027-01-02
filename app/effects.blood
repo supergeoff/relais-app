@@ -205,7 +205,7 @@ fn Engine.relay_did(mut e: Engine, move out: Vec<RelayEffect>) needs { Machine, 
             .Changed => e.relay_changed()
             .Badge { at, message } => for one in e.served {
                 if one.at == at {
-                    // Behind what already waits, as the original posted it.
+                    // Behind what already waits.
                     match one.side {
                         .Badge { link: number } => post(e.handle, .Ble { event: .Send { link: number, message: message.clone() } })
                         .Trial { run } => post(e.handle, .Trial { event: .FromPhone { run, message: message.clone() } })
@@ -432,7 +432,6 @@ fn Engine.link_did(mut e: Engine, move out: Vec<droid.ble.Out>) needs { Machine,
                 e.relay_did(move did)
             }
             .After { ms, id } => e.after(ms, .Ble { instance, id })
-            .Post { id } => post(e.handle, .Ble { event: .Posted { id } })
             // The settings already say that the badge is to be paired again.
             .Forgotten => e.changed = true
             // Done by the link itself.

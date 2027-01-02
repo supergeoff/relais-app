@@ -133,7 +133,6 @@ fn heard(mut l: Link, move event: Event, mut ids: Vec<str>) needs { Radio, core.
     let out: Vec<Out> = []
     l.step(move event, 1000, mut out)
     for item in out {
-        if item is .Post { id } { heard(mut l, .Posted { id }, mut ids) }
         if item is .Receive { message, .. } && message is .Select { id: chosen } { ids.push(chosen.clone()) }
     }
 }

@@ -518,9 +518,6 @@ struct BlePhone {
 fn send(mut l: Link, move event: Event) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     l.step(move event, 1000, mut out)
-    for item in out {
-        if item is .Post { id } { send(mut l, .Posted { id }) }
-    }
 }
 
 fn act_ble(mut p: BlePhone, a: Act, before: Ble) needs { Radio, core.Prefs } {
@@ -587,9 +584,6 @@ fn act_ble(mut p: BlePhone, a: Act, before: Ble) needs { Radio, core.Prefs } {
                 }
             }
         }
-    }
-    for item in out {
-        if item is .Post { id } { send(mut p.l, .Posted { id }) }
     }
 }
 

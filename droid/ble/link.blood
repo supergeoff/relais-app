@@ -1,6 +1,5 @@
 /// The Bluetooth link with the badge: a machine that one thread drives with [Link.step] and its actions. What
-/// Kotlin posted to its handler goes through the queue of the host ([Out.Post]), so that the callbacks already
-/// waiting there come first.
+/// the session asks to write starts once the event that asked for it is handled, in the same step.
 namespace droid.ble
 
 /// What happens to the link. A callback of Android carries the number of its connection or of its search: one
@@ -20,8 +19,6 @@ pub enum Event {
     KeyMissing { address: str }
     /// Asked by [Out.After].
     Timer { id: u64 }
-    /// Asked by [Out.Post].
-    Posted { id: u64 }
     /// From the engine, for the link of this number.
     Send { link: u64, message: link.FromPhone }
     /// The voice of the answer.
@@ -53,8 +50,8 @@ priv const NOT_STARTED: i32 = -2
 
 priv struct Gatt { id: u64, address: str }
 
-/// What Kotlin posted to its handler.
-priv enum Post {
+/// What the session asked, left for the end of the step.
+priv enum Left {
     Write { connection: u64, bytes: Vec<u8> }
     Voice { connection: u64, bytes: Vec<u8> }
     NeedsRepair
@@ -68,8 +65,6 @@ priv enum Op {
     Message { bytes: Vec<u8> }
     Voice { bytes: Vec<u8> }
 }
-
-priv struct Waiting { id: u64, post: Post }
 
 @derive(Copy)
 priv struct Refused { id: u64, connection: u64 }
@@ -88,8 +83,8 @@ pub struct Link {
     priv destroyed: bool
     priv waiting: Vec<Op>
     priv current: Option<Op>
-    priv posts: Vec<Waiting>
-    /// The last number given to a timer or a post.
+    priv left: Vec<Left>
+    /// The last number given to a timer.
     priv numbers: u64
     priv retry: Option<u64>
     priv scan_timer: Option<u64>
@@ -99,7 +94,7 @@ pub struct Link {
     priv refused: Vec<Refused>
 }
 
-/// Listens to Bluetooth. Links, timers and posts are numbered after `after`: [Link.last_number] of the link
+/// Listens to Bluetooth. Links and timers are numbered after `after`: [Link.last_number] of the link
 /// before, so that what the host still holds for it is ignored.
 pub fn Link.new(after: u64 = 0) -> Link needs { Radio } {
     Radio.watch()
@@ -115,7 +110,7 @@ pub fn Link.new(after: u64 = 0) -> Link needs { Radio } {
         destroyed: false
         waiting: []
         current: .None
-        posts: []
+        left: []
         numbers: after
         retry: .None
         scan_timer: .None
@@ -138,6 +133,7 @@ pub fn Link.step(mut l: Link, move event: Event, now_ms: i64, mut out: Vec<Out>)
         return
     }
     handle(mut l, move event, now_ms, mut out)
+    settle(mut l, now_ms, mut out)
 }
 
 /// Waits for the badge, unless the link is already there or not wanted.
@@ -153,7 +149,6 @@ pub fn Link.stop(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, cor
 pub fn Link.destroy(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
     Radio.unwatch()
     stop(mut l, now_ms, mut out)
-    l.posts.clear()
     l.retry = .None
     l.test_timer = .None
     l.refused.clear()
@@ -190,12 +185,14 @@ pub fn Link.r#test(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, c
     relay(mut l, move said, mut out)
     l.test_timer = .Some(after(mut l, TEST_TIMER_MS, mut out))
     open(mut l, now_ms, mut out)
+    settle(mut l, now_ms, mut out)
 }
 
 pub fn Link.settings_changed(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
     let said: Vec<Out> = []
     l.session.settings_changed(mut said)
     relay(mut l, move said, mut out)
+    settle(mut l, now_ms, mut out)
 }
 
 priv fn handle(mut l: Link, move event: Event, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
@@ -228,7 +225,6 @@ priv fn handle(mut l: Link, move event: Event, now_ms: i64, mut out: Vec<Out>) n
         .BondState { address, state } => bond_changed(mut l, address, state, now_ms, mut out)
         .KeyMissing { address } => key_missing(mut l, address, now_ms, mut out)
         .Timer { id } => timer(mut l, id, now_ms, mut out)
-        .Posted { id } => posted(mut l, id, now_ms, mut out)
         .Send { link: number, message } => {
             let said: Vec<Out> = []
             l.session.send_from(number, move message, now_ms, mut said)
@@ -252,13 +248,13 @@ priv fn relay(mut l: Link, move said: Vec<Out>, mut out: Vec<Out>) needs { Radio
     for item in move said {
         match item {
             .Write { bytes } => {
-                if l.gatt is .Some(g) { post(mut l, .Write { connection: g.id, bytes: bytes.clone() }, mut out) }
+                if l.gatt is .Some(g) { l.left.push(.Write { connection: g.id, bytes: bytes.clone() }) }
             }
             .WriteVoice { bytes } => {
-                if l.gatt is .Some(g) { post(mut l, .Voice { connection: g.id, bytes: bytes.clone() }, mut out) }
+                if l.gatt is .Some(g) { l.left.push(.Voice { connection: g.id, bytes: bytes.clone() }) }
             }
             .Forgotten => {
-                post(mut l, .NeedsRepair, mut out)
+                l.left.push(.NeedsRepair)
                 out.push(.Forgotten)
             }
             .Stay { ms } => Radio.hold(.Session, ms)
@@ -268,27 +264,15 @@ priv fn relay(mut l: Link, move said: Vec<Out>, mut out: Vec<Out>) needs { Radio
     }
 }
 
-/// What Kotlin gave to `handler.post`.
-priv fn post(mut l: Link, move what: Post, mut out: Vec<Out>) {
-    l.numbers += 1
-    out.push(.Post { id: l.numbers })
-    l.posts.push(Waiting { id: l.numbers, post: move what })
-}
-
-/// The host comes back to what [post] left. What it cleared since is not there any more.
-priv fn posted(mut l: Link, id: u64, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
-    let due: Option<Post> = .None
-    let rest: Vec<Waiting> = []
-    for waiting in move std.mem.take(mut l.posts) {
-        let Waiting { id: number, post: what } = move waiting
-        if number == id { due = .Some(move what) } else { rest.push(Waiting { id: number, post: move what }) }
+/// Does what was left, oldest first, and what it leaves in turn. A loop: a link may refuse many frames in a row.
+priv fn settle(mut l: Link, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    while !l.left.is_empty() {
+        for what in move std.mem.take(mut l.left) { run(mut l, move what, now_ms, mut out) }
     }
-    l.posts = move rest
-    if move due is .Some(what) { run_post(mut l, move what, now_ms, mut out) }
 }
 
-priv fn run_post(mut l: Link, move post: Post, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
-    match move post {
+priv fn run(mut l: Link, move what: Left, now_ms: i64, mut out: Vec<Out>) needs { Radio, core.Prefs } {
+    match move what {
         .Write { connection, bytes } => {
             if !is_current(l, connection) { return }
             if !Radio.has(connection, link.TO_BADGE) {
