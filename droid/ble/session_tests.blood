@@ -50,7 +50,7 @@ priv fn b_take(mut b: Bench, move out: Vec<Out>) {
                 b.events.push("voice $turn")
                 b.pcm.push(pcm.len())
             }
-            .After { .. } | .Post { .. } | .Ended | .Problem { .. } | .ClearProblem { .. } => assert false
+            .After { .. } | .Ended | .Problem { .. } | .ClearProblem { .. } => assert false
         }
     }
 }

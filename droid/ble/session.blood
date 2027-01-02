@@ -3,7 +3,7 @@
 /// happen is added to `out`. The times are wall milliseconds.
 namespace droid.ble
 
-/// What the badge link asks of its host. A `Session` never makes the last five.
+/// What the badge link asks of its host. A `Session` never makes the last four.
 @derive(Eq)
 pub enum Out {
     /// One fragment to write, whose end is told by [Session.written].
@@ -28,8 +28,6 @@ pub enum Out {
     Voice { link: u64, turn: u32, pcm: Vec<u8> }
     /// [Event.Timer] with this `id` is wanted after `ms`.
     After { ms: i64, id: u64 }
-    /// [Event.Posted] with this `id` is wanted, behind what already waits in the queue of the host.
-    Post { id: u64 }
     /// An association ended, or a link that will not come back.
     Ended { failed: bool }
     /// Why the last thing asked of the badge failed, as said to the user.

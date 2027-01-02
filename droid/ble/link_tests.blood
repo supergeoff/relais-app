@@ -132,9 +132,6 @@ priv struct Run {
     said: Vec<str> = []
     /// The timers asked, newest last.
     timers: Vec<(u64, i64)> = []
-    /// The posts that the host still holds, which [step] delivers unless `busy`.
-    posts: Vec<u64> = []
-    busy: bool = false
     cleared: Vec<str> = []
 }
 
@@ -160,7 +157,6 @@ priv fn tell(mut r: Run, move out: Vec<Out>) {
             .After { ms, id } => r.timers.push((id, ms))
             .Ended { failed } => r.said.push(if failed { "failed" } else { "ended" })
             .Problem { text } => r.said.push("problem ${text ?? ""}")
-            .Post { id } => r.posts.push(id)
             .ClearProblem { text } => r.cleared.push(text.clone())
             .Write { .. } | .WriteVoice { .. } | .Stay { .. } | .Log { .. } => assert false
         }
@@ -171,56 +167,36 @@ priv fn step(mut r: Run, move event: Event) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     r.l.step(move event, r.now, mut out)
     tell(mut r, move out)
-    if !r.busy { deliver(mut r) }
-}
-
-/// Comes back to the posts, oldest first.
-priv fn deliver(mut r: Run) needs { Radio, core.Prefs } {
-    loop {
-        if r.posts.is_empty() { break }
-        r.posts.reverse()
-        let next = r.posts.try_pop()
-        r.posts.reverse()
-        let .Some(id) = next else { break }
-        let out: Vec<Out> = []
-        r.l.step(.Posted { id }, r.now, mut out)
-        tell(mut r, move out)
-    }
 }
 
 priv fn open_link(mut r: Run) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     r.l.open(r.now, mut out)
     tell(mut r, move out)
-    deliver(mut r)
 }
 
 priv fn stop_link(mut r: Run) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     r.l.stop(r.now, mut out)
     tell(mut r, move out)
-    deliver(mut r)
 }
 
 priv fn associate_link(mut r: Run) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     r.l.request_association(r.now, mut out)
     tell(mut r, move out)
-    deliver(mut r)
 }
 
 priv fn cancel(mut r: Run) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     r.l.cancel_association(r.now, mut out)
     tell(mut r, move out)
-    deliver(mut r)
 }
 
 priv fn try_link(mut r: Run) needs { Radio, core.Prefs } {
     let out: Vec<Out> = []
     r.l.r#test(r.now, mut out)
     tell(mut r, move out)
-    deliver(mut r)
 }
 
 /// Fires the newest timer of this length.
@@ -741,7 +717,7 @@ test "A-145 A-161 forgetting ends the link then removes the pairing, and a destr
     }
 }
 
-test "A-157 a timer or a post of a destroyed link does nothing to the next one" {
+test "A-157 a timer of a destroyed link does nothing to the next one" {
     provide { MemoryPrefs, FakeRadio } {
         let old = new_run()
         greeted(mut old)
@@ -762,31 +738,36 @@ test "A-157 a timer or a post of a destroyed link does nothing to the next one" 
     }
 }
 
-test "A-171 a write waits behind what is already queued, so a cut drops it" {
+test "A-171 a write starts in the step that asked for it, and a cut drops the next one" {
     provide { MemoryPrefs, FakeRadio } {
         let r = new_run()
         ready(mut r)
-        r.busy = true
-        greet(mut r)
-        assert r.posts.len() == 1
-        assert !Rig.calls().contains("write 4")
-        step(mut r, state_of(r, 1, 19, 0))
         let _ = Rig.calls()
-        deliver(mut r)
+        greet(mut r)
+        assert count(Rig.calls(), "write 4") == 1
+        step(mut r, state_of(r, 1, 19, 0))
+        step(mut r, .Written { connection: 1, status: 0 })
         assert !Rig.calls().contains("write 4")
     }
 }
 
-test "A-176 the repair of a forgotten phone waits behind what is already queued" {
+test "A-176 a forgotten phone is repaired after the badge has left, in the same step" {
     provide { MemoryPrefs, FakeRadio } {
         let r = new_run()
         greeted(mut r)
         let _ = told(mut r)
-        r.busy = true
         notify(mut r, "{\"type\":\"forget_phone\"}")
-        assert told(mut r) == ["leave 1", "detach", "forgotten"]
-        deliver(mut r)
-        assert told(mut r) == ["status LinkStatus.Repair", "ended"]
+        assert told(mut r) == ["leave 1", "detach", "forgotten", "status LinkStatus.Repair", "ended"]
+    }
+}
+
+test "A-156 a stop refused until it is given up leaves the link open" {
+    provide { MemoryPrefs, FakeRadio } {
+        let r = new_run()
+        greeted(mut r)
+        Rig.lose(link.SPEAKER)
+        for _ in 0..1000u64 { step(mut r, .Hush { stream: 1, stop: .Some(Vec.filled(9, 1u8)) }) }
+        assert !Rig.calls().contains("close 1")
     }
 }
 
